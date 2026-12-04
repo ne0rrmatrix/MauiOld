@@ -8,7 +8,7 @@
     can choose, then runs `ilwarn.py gate`, which fails on toolkit and toolkit-api warnings that allow.tsv does not list.
 
     One command per leg: -Repo packs a checkout first (into <OutRoot>\feed); -Feed uses the nupkgs that a CI pack step left in a folder
-    (the four libraries, one version each, other files are ignored). Then it publishes the Sample (unpackaged, self-contained) in Release
+    (the five libraries, one version each, other files are ignored). Then it publishes the Sample (unpackaged, self-contained) in Release
     against those nupkgs instead of the toolkit projects, with the variant's trim settings (Directory.Build.targets), into
     <OutRoot>\windows-<Variant>\: publish\ (the app), build.binlog, build.log, warnings.log, assets.json (the restore's project.assets.json),
     linked-sizes.txt, result.json, assets-check.txt, warnings-unique.tsv, warnings-summary.txt, warnings-counts.json, gate-output.txt (the gate's
@@ -134,7 +134,7 @@ try {
             & dotnet build (Join-Path $sourceRepo "src\$name\$name.csproj") -c Release -v q -nologo
             if ($LASTEXITCODE -ne 0) { Exit-WithAuditError "packing failed: building $name" 5 }
         }
-        foreach ($name in 'CommunityToolkit.Maui.Core', 'CommunityToolkit.Maui', 'CommunityToolkit.Maui.Camera', 'CommunityToolkit.Maui.MediaElement') {
+        foreach ($name in 'CommunityToolkit.Maui.Core', 'CommunityToolkit.Maui', 'CommunityToolkit.Maui.Camera', 'CommunityToolkit.Maui.MediaElement', 'CommunityToolkit.Maui.MediaElement.PlayReady') {
             & dotnet pack (Join-Path $sourceRepo "src\$name\$name.csproj") -c Release "-p:Version=$Version" "-p:PackageVersion=$Version" -o $feedFolder -nologo
             if ($LASTEXITCODE -ne 0) { Exit-WithAuditError "packing failed: packing $name" 5 }
         }
@@ -150,17 +150,18 @@ try {
     $versionCore = Get-FeedVersion 'CommunityToolkit.Maui.Core'
     $versionCamera = Get-FeedVersion 'CommunityToolkit.Maui.Camera'
     $versionMediaElement = Get-FeedVersion 'CommunityToolkit.Maui.MediaElement'
+    $versionMediaElementPlayReady = Get-FeedVersion 'CommunityToolkit.Maui.MediaElement.PlayReady'
 }
 catch { Exit-WithAuditError "$_" }
 $coreVersion = $versionCore
-$versionOf = @{ 'CommunityToolkit.Maui' = $versionMaui; 'CommunityToolkit.Maui.Core' = $versionCore; 'CommunityToolkit.Maui.Camera' = $versionCamera; 'CommunityToolkit.Maui.MediaElement' = $versionMediaElement }
+$versionOf = @{ 'CommunityToolkit.Maui' = $versionMaui; 'CommunityToolkit.Maui.Core' = $versionCore; 'CommunityToolkit.Maui.Camera' = $versionCamera; 'CommunityToolkit.Maui.MediaElement' = $versionMediaElement; 'CommunityToolkit.Maui.MediaElement.PlayReady' = $versionMediaElementPlayReady }
 
 $nuget = Join-Path $OutRoot 'nuget'
 $packages = Join-Path $nuget 'packages'
 $config = Join-Path $nuget 'NuGet.config'
 New-Item -ItemType Directory -Force $packages | Out-Null
 $userCache = Join-Path $env:USERPROFILE '.nuget\packages'
-$ids = 'CommunityToolkit.Maui', 'CommunityToolkit.Maui.Core', 'CommunityToolkit.Maui.Camera', 'CommunityToolkit.Maui.MediaElement'
+$ids = 'CommunityToolkit.Maui', 'CommunityToolkit.Maui.Core', 'CommunityToolkit.Maui.Camera', 'CommunityToolkit.Maui.MediaElement', 'CommunityToolkit.Maui.MediaElement.PlayReady'
 # Same layout as audit.sh: only the audit feed may serve the toolkit ids; the user cache is a read-only feed for everything else.
 $lines = @('<?xml version="1.0" encoding="utf-8"?>', '<configuration>',
     "  <config><add key=`"globalPackagesFolder`" value=`"$packages`" /></config>",
@@ -187,13 +188,14 @@ $frameworks = (& dotnet msbuild $sample -nologo -getProperty:TargetFrameworks) -
 $tfm = $frameworks | Where-Object { $_ -match '^net[\d.]+-windows' } | Select-Object -First 1
 if (-not $tfm) { Exit-WithAuditError 'the Sample has no Windows target framework on this machine' }
 
-$publishAot = if ($Variant -eq 'aot') { @('-p:PublishAot=true') } else { @() }
+# An if that returns a one-element array returns its element: @(...) around it keeps an array, which @publishAot splats as one argument
+$publishAot = @(if ($Variant -eq 'aot') { '-p:PublishAot=true' })
 $start = Get-Date
 "trim audit: windows $Variant $tfm $RuntimeIdentifier packages $coreVersion (feed $feedFolder) MAUI $MauiVersion SuppressTrimAnalysisWarnings=false -> $out"
 & dotnet publish $sample -c Release -f $tfm -r $RuntimeIdentifier -p:SelfContained=true -p:SuppressTrimAnalysisWarnings=false -o (Join-Path $out 'publish') `
     "-p:DirectoryBuildPropsPath=$here\Directory.Build.props" "-p:DirectoryBuildTargetsPath=$here\Directory.Build.targets" `
     "-p:CtmTrimAuditPackageVersion=$coreVersion" "-p:CtmTrimAuditNuGetConfig=$config" "-p:CtmTrimAuditPackagesPath=$packages" `
-    "-p:CtmTrimAuditVersionMaui=$versionMaui" "-p:CtmTrimAuditVersionCore=$versionCore" "-p:CtmTrimAuditVersionCamera=$versionCamera" "-p:CtmTrimAuditVersionMediaElement=$versionMediaElement" `
+    "-p:CtmTrimAuditVersionMaui=$versionMaui" "-p:CtmTrimAuditVersionCore=$versionCore" "-p:CtmTrimAuditVersionCamera=$versionCamera" "-p:CtmTrimAuditVersionMediaElement=$versionMediaElement" "-p:CtmTrimAuditVersionMediaElementPlayReady=$versionMediaElementPlayReady" `
     @publishAot `
     "-p:CtmTrimAuditMode=$Variant" "-p:CtmTrimAuditOutput=$out" "-p:CtmTrimAuditMauiVersion=$MauiVersion" `
     -nodeReuse:false "-bl:$out\build.binlog" "-flp1:logfile=$out\warnings.log;warningsonly" "-flp2:logfile=$out\build.log;verbosity=normal" `

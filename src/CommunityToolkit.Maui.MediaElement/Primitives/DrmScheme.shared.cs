@@ -11,7 +11,7 @@ public enum DrmScheme
 	/// <summary>Google Widevine (CENC). Used on Android.</summary>
 	Widevine = 1,
 
-	/// <summary>Microsoft PlayReady. Used on Android.</summary>
+	/// <summary>Microsoft PlayReady. Used on Windows and Android.</summary>
 	PlayReady = 2,
 
 	/// <summary>Apple FairPlay Streaming. Used on iOS and macOS.</summary>

@@ -47,7 +47,7 @@ public sealed partial class UriMediaSource : MediaSource
 	/// <see cref="DrmConfiguration"/> that it holds does not: assign the configuration again to apply them.</para>
 	/// <para><b>Platform support:</b></para>
 	/// <list type="bullet">
-	/// <item><description><b>Windows:</b> not supported: the source fails with <see cref="MediaElement.MediaFailed"/></description></item>
+	/// <item><description><b>Windows:</b> <see cref="DrmScheme.PlayReady"/>, with the CommunityToolkit.Maui.MediaElement.PlayReady package</description></item>
 	/// <item><description><b>Android:</b> <see cref="DrmScheme.Widevine"/>, <see cref="DrmScheme.PlayReady"/></description></item>
 	/// <item><description><b>iOS / macOS:</b> <see cref="DrmScheme.FairPlay"/></description></item>
 	/// </list>

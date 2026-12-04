@@ -74,6 +74,7 @@ public static class MauiProgram
 								{
 									options.SetDefaultAndroidViewType(AndroidViewType.TextureView);
 								})
+								.UseMauiCommunityToolkitMediaElementPlayReady()
 								.ConfigureMauiHandlers(static handlers =>
 								{
 #if IOS || MACCATALYST

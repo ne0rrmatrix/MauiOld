@@ -12,6 +12,7 @@
     <CtmTrimAuditVersionCore Condition="'$(CtmTrimAuditVersionCore)' == ''">$(CtmTrimAuditPackageVersion)</CtmTrimAuditVersionCore>
     <CtmTrimAuditVersionCamera Condition="'$(CtmTrimAuditVersionCamera)' == ''">$(CtmTrimAuditPackageVersion)</CtmTrimAuditVersionCamera>
     <CtmTrimAuditVersionMediaElement Condition="'$(CtmTrimAuditVersionMediaElement)' == ''">$(CtmTrimAuditPackageVersion)</CtmTrimAuditVersionMediaElement>
+    <CtmTrimAuditVersionMediaElementPlayReady Condition="'$(CtmTrimAuditVersionMediaElementPlayReady)' == ''">$(CtmTrimAuditPackageVersion)</CtmTrimAuditVersionMediaElementPlayReady>
   </PropertyGroup>
 
   <!-- The repo's props turn every IL2xxx/IL3xxx/IL4xxx code into an error, and a project reads WarningsAsErrors while it evaluates, so the codes

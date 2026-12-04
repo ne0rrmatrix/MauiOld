@@ -8,7 +8,7 @@ namespace CommunityToolkit.Maui.Core;
 /// <para>Assign an instance of this class to UriMediaSource.DrmConfiguration
 /// to enable DRM-protected playback on all supported platforms:</para>
 /// <list type="bullet">
-/// <item><description><b>Windows:</b> not supported: the source fails with MediaFailed</description></item>
+/// <item><description><b>Windows:</b> PlayReady, with the CommunityToolkit.Maui.MediaElement.PlayReady package (Widevine is not supported on Windows)</description></item>
 /// <item><description><b>Android:</b> Widevine / PlayReady via ExoPlayer <c>MediaItem.DrmConfiguration</c></description></item>
 /// <item><description><b>iOS / macOS:</b> FairPlay Streaming via <c>AVContentKeySession</c></description></item>
 /// </list>
@@ -24,8 +24,8 @@ public sealed class DrmConfiguration
 	/// Must be set to a value other than <see cref="DrmScheme.Unknown"/> for DRM to be active.
 	/// Platform support:
 	/// <list type="bullet">
-	/// <item><description><see cref="DrmScheme.PlayReady"/>: Android</description></item>
-	/// <item><description><see cref="DrmScheme.Widevine"/>: Android</description></item>
+	/// <item><description><see cref="DrmScheme.PlayReady"/>: Windows, Android</description></item>
+	/// <item><description><see cref="DrmScheme.Widevine"/>: Android only (not supported on Windows)</description></item>
 	/// <item><description><see cref="DrmScheme.FairPlay"/>: iOS, macOS</description></item>
 	/// </list>
 	/// </remarks>

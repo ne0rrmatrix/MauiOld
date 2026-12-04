@@ -1,0 +1,120 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Every TFM of MediaElement, so that an app can reference this package from all its targets; only Windows has code. -->
+  <PropertyGroup>
+    <TargetFrameworks>$(NetVersion);$(NetVersion)-android;$(NetVersion)-ios;$(NetVersion)-maccatalyst</TargetFrameworks>
+    <TargetFrameworks Condition="$([MSBuild]::IsOSPlatform('windows'))">$(TargetFrameworks);$(NetVersion)-windows10.0.19041.0</TargetFrameworks>
+    <SingleProject>true</SingleProject>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IsAotCompatible>true</IsAotCompatible>
+    <!-- Microsoft.Maui.Controls turns the trim analyzer off unless TrimMode is full (xamarin/xamarin-macios#21351).
+         TrimMode only changes analysis and feature-switch defaults here; none of it reaches the package. -->
+    <TrimMode>full</TrimMode>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AllowMissingPrunePackageData>true</AllowMissingPrunePackageData>
+
+    <SupportedOSPlatformVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'ios'">15.0</SupportedOSPlatformVersion>
+    <SupportedOSPlatformVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'maccatalyst'">17.0</SupportedOSPlatformVersion>
+    <SupportedOSPlatformVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'">26.0</SupportedOSPlatformVersion>
+    <SupportedOSPlatformVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'windows'">10.0.17763.0</SupportedOSPlatformVersion>
+    <TargetPlatformMinVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'windows'">10.0.17763.0</TargetPlatformMinVersion>
+    <RootNamespace>CommunityToolkit.Maui</RootNamespace>
+    <AndroidGenerateResourceDesigner>false</AndroidGenerateResourceDesigner>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <GitInfoReportImportance>high</GitInfoReportImportance>
+    <PackageId>CommunityToolkit.Maui.MediaElement.PlayReady</PackageId>
+    <Summary>PlayReady playback of protected media for MediaElement on Windows.</Summary>
+    <Authors>Microsoft</Authors>
+    <Owners>Microsoft</Owners>
+    <NeutralLanguage>en</NeutralLanguage>
+    <Copyright>© Microsoft Corporation. All rights reserved.</Copyright>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/CommunityToolkit/Maui</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/CommunityToolkit/Maui</RepositoryUrl>
+    <PackageReleaseNotes>See https://github.com/CommunityToolkit/Maui/releases</PackageReleaseNotes>
+    <UseFullSemVerForNuGet>false</UseFullSemVerForNuGet>
+    <Title>.NET MAUI MediaElement PlayReady</Title>
+    <Description>Plays PlayReady-protected DASH media in MediaElement on Windows, where MediaPlayerElement cannot render protected media. Call UseMauiCommunityToolkitMediaElementPlayReady after UseMauiCommunityToolkitMediaElement. Android and Apple platforms play protected media with MediaElement alone.</Description>
+    <PackageIcon>icon.png</PackageIcon>
+    <Product>$(AssemblyName) ($(TargetFramework))</Product>
+    <Version>1.0.0-pre1</Version>
+    <PackageVersion>$(Version)$(VersionSuffix)</PackageVersion>
+    <PackageRequireLicenseAcceptance>true</PackageRequireLicenseAcceptance>
+    <PackageTags>dotnet,maui,toolkit,kit,communitytoolkit,dotnetcommunitytoolkit,mediaelement,mediaplayer,video,drm,playready</PackageTags>
+    <Configurations>Debug;Release</Configurations>
+    <WarningsAsErrors>$(WarningsAsErrors);CS1591</WarningsAsErrors>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\build\nuget.png" PackagePath="icon.png" Pack="true" />
+    <None Include="ReadMe.txt" Pack="true" PackagePath="." />
+    <!-- The native component is adapted from fluent-gpu (MIT); its notice ships with it -->
+    <None Include="Native\PlayReadyNative\LICENSE-fluent-gpu.txt" PackagePath="LICENSE-fluent-gpu.txt" Pack="true" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\CommunityToolkit.Maui.MediaElement\CommunityToolkit.Maui.MediaElement.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Maui.Controls" Version="$(MauiPackageVersion)" />
+    <PackageReference Include="Microsoft.SourceLink.GitHub" Version="10.0.401" Condition=" '$(Configuration)'=='Release' " PrivateAssets="All" />
+  </ItemGroup>
+
+  <!--
+    The native PlayReady component (PlayReadyNativePlayer.windows.cs calls it) is built from source with Visual Studio's MSBuild,
+    found with vswhere: the MSBuild of the .NET SDK cannot build a vcxproj (MSB4278 when it evaluates one), so it is not a
+    ProjectReference. Both Windows architectures are built, for the package; the C++ tools are required on Windows.
+  -->
+  <PropertyGroup>
+    <_IsPlayReadyNativeBuild Condition="$(TargetFramework.Contains('-windows')) and $([MSBuild]::IsOSPlatform('windows'))">true</_IsPlayReadyNativeBuild>
+    <_PlayReadyNativeProject>$(MSBuildProjectDirectory)\Native\PlayReadyNative\PlayReadyNative.vcxproj</_PlayReadyNativeProject>
+    <_PlayReadyNativeOutput>$(MSBuildProjectDirectory)\Native\PlayReadyNative\bin</_PlayReadyNativeOutput>
+  </PropertyGroup>
+
+  <Target Name="LocateVisualStudioMSBuildForPlayReadyNative" Condition="'$(_IsPlayReadyNativeBuild)' == 'true'">
+    <Exec Condition="'$(PlayReadyNativeMSBuildPath)' == '' and Exists('$(MSBuildProgramFiles32)\Microsoft Visual Studio\Installer\vswhere.exe')"
+          Command="&quot;$(MSBuildProgramFiles32)\Microsoft Visual Studio\Installer\vswhere.exe&quot; -latest -prerelease -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find &quot;MSBuild\**\Bin\MSBuild.exe&quot;"
+          ConsoleToMSBuild="true" StandardOutputImportance="low" IgnoreExitCode="true" EchoOff="true">
+      <Output TaskParameter="ConsoleOutput" ItemName="_PlayReadyNativeMSBuildCandidate" />
+    </Exec>
+    <PropertyGroup Condition="'$(PlayReadyNativeMSBuildPath)' == ''">
+      <PlayReadyNativeMSBuildPath>%(_PlayReadyNativeMSBuildCandidate.Identity)</PlayReadyNativeMSBuildPath>
+    </PropertyGroup>
+    <Error Condition="'$(PlayReadyNativeMSBuildPath)' == '' or !Exists('$(PlayReadyNativeMSBuildPath)')"
+           Code="CTMPLAYREADY001"
+           Text="Building CommunityToolkit.Maui.MediaElement.PlayReady for Windows needs Visual Studio with the C++ tools (the &quot;Desktop development with C++&quot; workload, component Microsoft.VisualStudio.Component.VC.Tools.x86.x64): they build its native PlayReady component. Install them, or set PlayReadyNativeMSBuildPath to a Visual Studio MSBuild.exe that has them." />
+  </Target>
+
+  <Target Name="BuildPlayReadyNative" BeforeTargets="Build" DependsOnTargets="LocateVisualStudioMSBuildForPlayReadyNative" Condition="'$(_IsPlayReadyNativeBuild)' == 'true'">
+    <Exec Command="&quot;$(PlayReadyNativeMSBuildPath)&quot; &quot;$(_PlayReadyNativeProject)&quot; /p:Configuration=Release /p:Platform=x64 /v:minimal /nologo" />
+    <Exec Command="&quot;$(PlayReadyNativeMSBuildPath)&quot; &quot;$(_PlayReadyNativeProject)&quot; /p:Configuration=Release /p:Platform=ARM64 /v:minimal /nologo" />
+  </Target>
+
+  <!-- NuGet asks each TFM's inner build for its own files through TargetsForTfmSpecificContentInPackage -->
+  <PropertyGroup Condition="$(TargetFramework.Contains('-windows'))">
+    <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);AddPlayReadyNativeToPackage</TargetsForTfmSpecificContentInPackage>
+  </PropertyGroup>
+
+  <Target Name="AddPlayReadyNativeToPackage" DependsOnTargets="BuildPlayReadyNative">
+    <ItemGroup>
+      <TfmSpecificPackageFile Include="$(_PlayReadyNativeOutput)\x64\Release\CommunityToolkit.Maui.MediaElement.PlayReady.Native.dll" PackagePath="runtimes/win-x64/native/" />
+      <TfmSpecificPackageFile Include="$(_PlayReadyNativeOutput)\ARM64\Release\CommunityToolkit.Maui.MediaElement.PlayReady.Native.dll" PackagePath="runtimes/win-arm64/native/" />
+    </ItemGroup>
+  </Target>
+
+  <!-- A project that references this one (the Sample, for example) gets the DLL of the machine's architecture next to its own output.
+       In a target: the DLL only exists once BuildPlayReadyNative has run. -->
+  <Target Name="AddPlayReadyNativeToOutput" DependsOnTargets="BuildPlayReadyNative" BeforeTargets="AssignTargetPaths;GetCopyToOutputDirectoryItems" Condition="'$(_IsPlayReadyNativeBuild)' == 'true'">
+    <PropertyGroup>
+      <_PlayReadyNativeArchitecture Condition="'$(PROCESSOR_ARCHITECTURE)' == 'ARM64'">ARM64</_PlayReadyNativeArchitecture>
+      <_PlayReadyNativeArchitecture Condition="'$(PROCESSOR_ARCHITECTURE)' != 'ARM64'">x64</_PlayReadyNativeArchitecture>
+    </PropertyGroup>
+    <ItemGroup>
+      <None Include="$(_PlayReadyNativeOutput)\$(_PlayReadyNativeArchitecture)\Release\CommunityToolkit.Maui.MediaElement.PlayReady.Native.dll" Link="CommunityToolkit.Maui.MediaElement.PlayReady.Native.dll" CopyToOutputDirectory="PreserveNewest" Visible="false" />
+    </ItemGroup>
+  </Target>
+
+</Project>
