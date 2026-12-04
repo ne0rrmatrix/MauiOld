@@ -26,8 +26,13 @@ public partial class MauiMediaElement : Grid, IDisposable
 	readonly Grid fullScreenGrid = new();
 	readonly MediaPlayerElement mediaPlayerElement;
 	readonly CustomTransportControls? customTransportControls;
+
+	// The view of an IProtectedMediaPlayer, shown in place of mediaPlayerElement while protected (DRM) media plays
+	Microsoft.UI.Xaml.FrameworkElement? protectedMediaView;
+
 	bool doesNavigationBarExistBeforeFullScreen;
 	bool isDisposed;
+
 	/// <summary>
 	/// Initializes a new instance of the <see cref="MauiMediaElement"/> class.
 	/// </summary>
@@ -53,6 +58,52 @@ public partial class MauiMediaElement : Grid, IDisposable
 	/// </summary>
 	protected static Page CurrentPage =>
 		PageExtensions.GetCurrentPage(Application.Current?.Windows.FirstOrDefault()?.Page ?? throw new InvalidOperationException($"{nameof(Page)} cannot be null."));
+
+	/// <summary>
+	/// Gets the style of the transport controls, for the transport controls of an <see cref="IProtectedMediaPlayer"/>.
+	/// </summary>
+	internal Microsoft.UI.Xaml.Style? TransportControlsStyle =>
+		Resources.TryGetValue("customTransportcontrols", out var style) ? style as Microsoft.UI.Xaml.Style : null;
+
+	/// <summary>
+	/// Shows the view of an <see cref="IProtectedMediaPlayer"/> in place of the <see cref="MediaPlayerElement"/>, which cannot
+	/// render protected media. The view takes the player's place in full screen too.
+	/// </summary>
+	internal void ShowProtectedMediaView(Microsoft.UI.Xaml.FrameworkElement view)
+	{
+		RemoveProtectedMediaView();
+
+		var isInFullScreen = fullScreenGrid.Children.Remove(mediaPlayerElement);
+		Children.Remove(mediaPlayerElement);
+		(isInFullScreen ? fullScreenGrid.Children : Children).Add(view);
+
+		protectedMediaView = view;
+	}
+
+	/// <summary>
+	/// Removes the view of an <see cref="IProtectedMediaPlayer"/> and shows the <see cref="MediaPlayerElement"/> again, in full screen if the view was.
+	/// </summary>
+	internal void RemoveProtectedMediaView()
+	{
+		if (protectedMediaView is null)
+		{
+			return;
+		}
+
+		var wasInFullScreen = fullScreenGrid.Children.Remove(protectedMediaView);
+		Children.Remove(protectedMediaView);
+		protectedMediaView = null;
+
+		if (!Children.Contains(mediaPlayerElement) && !fullScreenGrid.Children.Contains(mediaPlayerElement))
+		{
+			(wasInFullScreen ? fullScreenGrid.Children : Children).Add(mediaPlayerElement);
+		}
+	}
+
+	/// <summary>
+	/// Toggles full screen. An <see cref="IProtectedMediaPlayer"/> calls it from its transport controls.
+	/// </summary>
+	internal void ToggleFullScreen() => OnFullScreenButtonClick(this, new RoutedEventArgs());
 
 	/// <summary>
 	/// Releases the managed and unmanaged resources used by the <see cref="MauiMediaElement"/>.
@@ -87,6 +138,8 @@ public partial class MauiMediaElement : Grid, IDisposable
 
 		if (disposing)
 		{
+			RemoveProtectedMediaView();
+
 			// The button is a XAML object: only Dispose(true) may touch it, Dispose(false) runs on the finalizer thread
 			if (customTransportControls?.FullScreenButton is not null)
 			{
@@ -195,14 +248,19 @@ public partial class MauiMediaElement : Grid, IDisposable
 		return temp;
 	}
 
+	/// <summary>
+	/// Toggles full screen for the view that is shown: the view of an <see cref="IProtectedMediaPlayer"/> while protected
+	/// media plays, otherwise <see cref="mediaPlayerElement"/>.
+	/// </summary>
 	void OnFullScreenButtonClick(object sender, RoutedEventArgs e)
 	{
 		var appWindow = GetAppWindowOfThisElement() ?? GetAppWindowForCurrentWindow();
 		var currentPage = GetCurrentPageOfWindow(appWindow);
+		FrameworkElement activeSurface = protectedMediaView ?? mediaPlayerElement;
 
 		// The window can also enter or leave full screen without this button (F11, the app, the user), so the element and the navigation bar
 		// are only changed when they are not already as the new presenter needs them.
-		var isElementInFullScreenPopup = fullScreenGrid.Children.Contains(mediaPlayerElement);
+		var isElementInFullScreenPopup = fullScreenGrid.Children.Contains(activeSurface);
 
 		if (appWindow.Presenter.Kind is AppWindowPresenterKind.FullScreen)
 		{
@@ -218,11 +276,13 @@ public partial class MauiMediaElement : Grid, IDisposable
 			popup.IsOpen = false;
 			popup.Child = null;
 			fullScreenGrid.Children.Clear();
-			Children.Add(mediaPlayerElement);
+			fullScreenGrid.ClearValue(WidthProperty);
+			fullScreenGrid.ClearValue(HeightProperty);
+			Children.Add(activeSurface);
 
-			var parent = mediaPlayerElement.Parent as FrameworkElement;
-			mediaPlayerElement.Width = parent?.Width ?? mediaPlayerElement.Width;
-			mediaPlayerElement.Height = parent?.Height ?? mediaPlayerElement.Height;
+			var parent = activeSurface.Parent as FrameworkElement;
+			activeSurface.Width = parent?.Width ?? activeSurface.Width;
+			activeSurface.Height = parent?.Height ?? activeSurface.Height;
 		}
 		else
 		{
@@ -239,18 +299,25 @@ public partial class MauiMediaElement : Grid, IDisposable
 			Shell.SetNavBarIsVisible(currentPage, false);
 
 			var displayInfo = DeviceDisplay.Current.MainDisplayInfo;
-			mediaPlayerElement.Width = displayInfo.Width / displayInfo.Density;
-			mediaPlayerElement.Height = displayInfo.Height / displayInfo.Density;
+			var fullScreenWidth = displayInfo.Width / displayInfo.Density;
+			var fullScreenHeight = displayInfo.Height / displayInfo.Density;
+			activeSurface.Width = fullScreenWidth;
+			activeSurface.Height = fullScreenHeight;
+
+			// A Popup measures its child without a limit, so the grid gets the display's size too
+			fullScreenGrid.Width = fullScreenWidth;
+			fullScreenGrid.Height = fullScreenHeight;
 
 			Children.Clear();
-			fullScreenGrid.Children.Add(mediaPlayerElement);
+			fullScreenGrid.Children.Add(activeSurface);
 
-			popup.XamlRoot = mediaPlayerElement.XamlRoot;
+			// The grid has the display's size, so pinning it at the top left of the root covers the screen
+			popup.XamlRoot = activeSurface.XamlRoot;
 			popup.HorizontalOffset = 0;
 			popup.VerticalOffset = 0;
 			popup.ShouldConstrainToRootBounds = false;
-			popup.VerticalAlignment = Microsoft.UI.Xaml.VerticalAlignment.Center;
-			popup.HorizontalAlignment = Microsoft.UI.Xaml.HorizontalAlignment.Center;
+			popup.VerticalAlignment = Microsoft.UI.Xaml.VerticalAlignment.Top;
+			popup.HorizontalAlignment = Microsoft.UI.Xaml.HorizontalAlignment.Left;
 			popup.Child = fullScreenGrid;
 
 			if (!popup.IsOpen)
