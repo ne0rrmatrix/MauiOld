@@ -1,7 +1,7 @@
 using CommunityToolkit.Maui.Core;
 using Xunit;
 
-namespace CommunityToolkit.Maui.UnitTests.Views.MediaElement;
+namespace CommunityToolkit.Maui.UnitTests.Views;
 
 public class DrmSchemeTests
 {

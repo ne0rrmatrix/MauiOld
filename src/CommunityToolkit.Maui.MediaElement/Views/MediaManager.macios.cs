@@ -1,11 +1,11 @@
 ﻿using AVFoundation;
 using AVKit;
+using CommunityToolkit.Maui.Media.Services;
 using CommunityToolkit.Maui.Views;
 using CoreFoundation;
 using CoreGraphics;
 using CoreMedia;
 using Foundation;
-using MediaPlayer;
 using Microsoft.Extensions.Logging;
 using System.Runtime.InteropServices;
 using UIKit;
@@ -21,14 +21,20 @@ public partial class MediaManager : IDisposable
 	[DllImport("/usr/lib/libobjc.dylib", EntryPoint = "sel_registerName")]
 	static extern IntPtr sel_registerName(string name);
 
+	const string playableKey = "playable";
+	const string tracksKey = "tracks";
+	const string noTracksToPlayMessage = "The media has no tracks to play.";
+
 	Metadata? metaData;
 	StreamAssetResourceLoader? streamResourceLoader;
+	CancellationTokenSource? playerItemCancellationTokenSource;
 	FairPlayContentKeySessionDelegate? fairPlayKeyDelegate;
 	AVContentKeySession? fairPlayKeySession;
 
-	// Media would still start playing when Speed was set although ShouldAutoPlay=False
-	// This field was added to overcome that.
-	bool isInitialSpeedSet;
+	float? previousSpeed;
+
+	bool hasMediaOpened;
+	bool hasMediaFailed;
 
 	static void Log(string message)
 	{
@@ -42,7 +48,7 @@ public partial class MediaManager : IDisposable
 	protected NSKeyValueObservingOptions ValueObserverOptions => NSKeyValueObservingOptions.Initial | NSKeyValueObservingOptions.New;
 
 	/// <summary>
-	/// Observer that tracks when an error has occurred in the playback of the current item.
+	/// Observer that tracks the status of the current item, both when it becomes ready to play and when it fails.
 	/// </summary>
 	protected IDisposable? CurrentItemErrorObserver { get; set; }
 
@@ -104,14 +110,18 @@ public partial class MediaManager : IDisposable
 	/// <summary>
 	/// Creates the corresponding platform view of <see cref="MediaElement"/> on iOS and macOS.
 	/// </summary>
+	/// <remarks>After a failed source, the next source gets a new <see cref="AVPlayer"/>; <see cref="PlayerViewController"/>.Player always holds the current one. Calling it again disposes the current <see cref="AVPlayer"/>, with its observers, remote-command targets and Now Playing info.</remarks>
 	/// <returns>The platform native counterpart of <see cref="MediaElement"/>.</returns>
 	public (PlatformMediaElement Player, AVPlayerViewController PlayerViewController) CreatePlatformView()
 	{
+		ReleasePreviousPlayer();
+
 		Player = new();
 		PlayerViewController = new()
 		{
 			Player = Player
 		};
+		PlayerViewController.ShowsPlaybackControls = MediaElement.ShouldShowPlaybackControls;
 
 		// Pre-initialize Volume and Muted properties to the player object
 		Player.Muted = MediaElement.ShouldMute;
@@ -132,7 +142,8 @@ public partial class MediaManager : IDisposable
 		avSession.SetCategory(AVAudioSessionCategory.Playback);
 		avSession.SetActive(true);
 
-		AddStatusObservers();
+		AddPlayerObservers(ValueObserverOptions);
+		RateObserver = AVPlayer.Notifications.ObserveRateDidChange(RateChanged);
 		AddPlayedToEndObserver();
 		AddErrorObservers();
 
@@ -150,12 +161,13 @@ public partial class MediaManager : IDisposable
 
 	protected virtual partial void PlatformPlay()
 	{
-		if (Player?.CurrentTime == PlayerItem?.Duration)
+		// Media that played to its end has nothing left to play: Play() starts it again from its start, as on Android.
+		if (Player is not null && PlayerItem is not null && Player.CurrentTime == PlayerItem.Duration)
 		{
-			return;
+			Player.Seek(CMTime.Zero);
 		}
 
-		Player?.Play();
+		PlayAtSpeed();
 	}
 
 	protected virtual partial void PlatformPause()
@@ -179,24 +191,16 @@ public partial class MediaManager : IDisposable
 			throw new InvalidOperationException($"{nameof(AVPlayer)}.{nameof(AVPlayer.Status)} must first be set to {AVPlayerStatus.ReadyToPlay}");
 		}
 
-		var ranges = Player.CurrentItem.SeekableTimeRanges;
-		var seekToTime = new CMTime(Convert.ToInt64(position.TotalMilliseconds), 1000);
-		foreach (var range in ranges.Select(r => r.CMTimeRangeValue))
+		// AVPlayer moves the playhead to a nearby key frame, which for the end of the media is one before the end: the end is sought without a
+		// tolerance before it, so SeekTo(Duration) goes to the end.
+		var (seekToTime, isEnd) = ClampToSeekableTimeRanges(Player.CurrentItem, position);
+		Player.Seek(seekToTime, isEnd ? CMTime.Zero : CMTime.PositiveInfinity, CMTime.PositiveInfinity, _ =>
 		{
-			if (seekToTime >= range.Start && seekToTime < (range.Start + range.Duration))
-			{
-				Player.Seek(seekToTime, complete =>
-				{
-					if (!complete)
-					{
-						throw new InvalidOperationException("Seek Failed");
-					}
-
-					seekTaskCompletionSource.SetResult();
-				});
-				break;
-			}
-		}
+			// AVPlayer reports a seek that something else interrupted (Stop(), another seek, the scrubber of the playback controls, a remote
+			// command or the restart of a looping media) as not finished. The seek has ended all the same: like on Android, SeekTo completes and
+			// raises SeekCompleted
+			seekTaskCompletionSource.TrySetResult();
+		});
 
 		await seekTaskCompletionSource.Task.WaitAsync(token);
 
@@ -227,14 +231,20 @@ public partial class MediaManager : IDisposable
 		};
 	}
 
-	protected virtual async partial ValueTask PlatformUpdateSource()
+	protected virtual partial ValueTask PlatformUpdateSource()
 	{
 		MediaElement.CurrentStateChanged(MediaElementState.Opening);
 
-		AVAsset? asset = null;
 		if (Player is null)
 		{
-			return;
+			return ValueTask.CompletedTask;
+		}
+
+		// A failed AVPlayer cannot play again (AVPlayer.status). Before iOS 17 an AVPlayer whose item failed never readies another item either
+		if (Player.Status is AVPlayerStatus.Failed
+			|| (!OperatingSystem.IsIOSVersionAtLeast(17) && Player.CurrentItem?.Status is AVPlayerItemStatus.Failed))
+		{
+			ReplacePlayer(Player);
 		}
 
 		// Clean up previous stream resource loader if switching sources
@@ -244,251 +254,127 @@ public partial class MediaManager : IDisposable
 			streamResourceLoader = null;
 		}
 
-		metaData ??= new(Player);
+		// Metadata is retained for the app's lifetime by the shared MPRemoteCommandCenter, so pass a weak-reference
+		// playback callback. Passing PlayAtSpeed directly would give Metadata a strong reference to this MediaManager and,
+		// through it, its MediaElement and MauiContext, keeping them (and their managed view trees) alive after disposal.
+		metaData ??= new(Player, CreatePlaybackCallback(new WeakReference<MediaManager>(this)));
+
+		static Action CreatePlaybackCallback(WeakReference<MediaManager> manager)
+		{
+			return () =>
+			{
+				if (manager.TryGetTarget(out var target))
+				{
+					target.PlayAtSpeed();
+				}
+			};
+		}
 		Metadata.ClearNowPlaying();
 		PlayerViewController?.ContentOverlayView?.Subviews.FirstOrDefault()?.RemoveFromSuperview();
 
-		if (MediaElement.Source is UriMediaSource uriMediaSource)
+		// Only a failure to create the asset or the item of the source is a failure of the source (below: MediaFailed). The events that the update
+		// raises (StateChanged, also from the observers of the player while its item is replaced) are not in this part: the MediaElement catches the
+		// exceptions of their handlers and reports them once the update has ended (UpdateSource), so they do not stop the update
+		Exception? sourceException = null;
+		try
 		{
-			var uri = uriMediaSource.Uri;
-			if (!string.IsNullOrWhiteSpace(uri?.AbsoluteUri))
-			{
-				var nsUrl = new NSUrl(uri.AbsoluteUri);
-				var headers = uriMediaSource.HttpHeaders;
-				var hasHeaders = headers.Count > 0;
-
-				// Check for FairPlay DRM configuration.
-				if (uriMediaSource.DrmConfiguration is { Scheme: DrmScheme.FairPlay } drmConfig && drmConfig.LicenseServerUrl is not null)
-				{
-					Log($"MediaElement [Apple DRM] PlatformUpdateSource — FairPlay DRM config: LicenseUrl={drmConfig.LicenseServerUrl}, Headers={drmConfig.LicenseRequestHeaders.Count}");
-
-					// Clean up previous session
-					fairPlayKeyDelegate?.Dispose();
-					fairPlayKeyDelegate = null;
-					fairPlayKeySession?.Dispose();
-					fairPlayKeySession = null;
-
-					// Create the AVContentKeySession FIRST so we can pass its
-					// ContentProtectionSessionIdentifier when creating the AVURLAsset.
-					fairPlayKeySession = FairPlayHelper.CreateFairPlayKeySession(
-						drmConfig.LicenseServerUrl,
-						drmConfig.LicenseRequestHeaders,
-						drmConfig.FairPlayCertificateUrl,
-						out fairPlayKeyDelegate);
-
-					// Build AVURLAsset options: HTTP headers + content protection session identifier
-					var contentProtectionKey = new NSString("AVURLAssetContentProtectionSessionIdentifierKey");
-					var sessionId = fairPlayKeySession.ContentProtectionSessionIdentifier;
-					Log($"MediaElement [Apple DRM] Session ID: {sessionId}");
-
-					if (sessionId is null)
-					{
-						Log($"MediaElement [Apple DRM] WARNING: ContentProtectionSessionIdentifier is null, cannot configure DRM on asset");
-						asset = hasHeaders
-							? new AVUrlAsset(nsUrl, new AVUrlAssetOptions(new NSDictionary(
-								"AVURLAssetHTTPHeaderFieldsKey",
-								NSDictionary.FromObjectsAndKeys(
-									[.. headers.Select(p => (NSObject)new NSString(p.Value))],
-									[.. headers.Select(p => (NSObject)new NSString(p.Key))]))))
-							: new AVUrlAsset(nsUrl);
-					}
-					else if (hasHeaders)
-					{
-						var pairs = headers.ToArray();
-						var nativeHeaders = NSDictionary.FromObjectsAndKeys(
-							[.. pairs.Select(p => p.Value)],
-							[.. pairs.Select(p => p.Key)]);
-						var optionsDict = NSDictionary.FromObjectsAndKeys(
-							[nativeHeaders, sessionId],
-							[new NSString("AVURLAssetHTTPHeaderFieldsKey"), contentProtectionKey]);
-						asset = new AVUrlAsset(nsUrl, new AVUrlAssetOptions(optionsDict));
-					}
-					else
-					{
-						var optionsDict = NSDictionary.FromObjectAndKey(sessionId, contentProtectionKey);
-						asset = new AVUrlAsset(nsUrl, new AVUrlAssetOptions(optionsDict));
-					}
-
-					Log($"MediaElement [Apple DRM] AVUrlAsset created with ContentProtectionSessionIdentifier");
-
-					// Also call addContentKeyRecipient: via P/Invoke to ensure
-					// AVFoundation associates the key session with this asset.
-					if (asset is AVUrlAsset urlAsset && fairPlayKeySession is not null)
-					{
-						try
-						{
-							var selector = sel_registerName("addContentKeyRecipient:");
-							objc_msgSend_IntPtr(fairPlayKeySession.Handle, selector, urlAsset.Handle);
-							Log($"MediaElement [Apple DRM] addContentKeyRecipient: called successfully via P/Invoke");
-						}
-						catch (Exception ex)
-						{
-							Log($"MediaElement [Apple DRM] addContentKeyRecipient: P/Invoke failed: {ex.Message}");
-						}
-					}
-				}
-				else if (uriMediaSource.DrmConfiguration is not null)
-				{
-					Log($"MediaElement [Apple DRM] PlatformUpdateSource — DRM config present but scheme is {uriMediaSource.DrmConfiguration.Scheme} (not FairPlay). Only FairPlay is supported on Apple platforms.");
-
-					if (hasHeaders)
-					{
-						var pairs = headers.ToArray();
-						var nativeHeaders = NSDictionary.FromObjectsAndKeys(
-							[.. pairs.Select(p => p.Value)],
-							[.. pairs.Select(p => p.Key)]);
-						var options = new NSDictionary("AVURLAssetHTTPHeaderFieldsKey", nativeHeaders);
-						asset = new AVUrlAsset(nsUrl, new AVUrlAssetOptions(options));
-					}
-					else
-					{
-						asset = AVAsset.FromUrl(nsUrl);
-					}
-				}
-				else
-				{
-					Log($"MediaElement [Apple DRM] PlatformUpdateSource — No DRM configuration on UriMediaSource for URL: {uri.AbsoluteUri}");
-
-					if (hasHeaders)
-					{
-						var pairs = headers.ToArray();
-						var nativeHeaders = NSDictionary.FromObjectsAndKeys(
-							[.. pairs.Select(p => p.Value)],
-							[.. pairs.Select(p => p.Key)]);
-						var options = new NSDictionary("AVURLAssetHTTPHeaderFieldsKey", nativeHeaders);
-						asset = new AVUrlAsset(nsUrl, new AVUrlAssetOptions(options));
-					}
-					else
-					{
-						asset = AVAsset.FromUrl(nsUrl);
-					}
-				}
-			}
+			PlayerItem = CreateAsset() is AVAsset asset ? new AVPlayerItem(asset) : null;
+		}
+		catch (Exception exception)
+		{
+			// The source cannot be applied: it fails (below) instead of the previous media staying in the player
+			sourceException = exception;
+			PlayerItem = null;
 		}
 
-		else if (MediaElement.Source is FileMediaSource fileMediaSource)
-		{
-			var uri = fileMediaSource.Path;
+		metaData.SetMetadata(PlayerItem, MediaElement);
+		DestroyPlayerItemStatusObserver();
 
-			if (!string.IsNullOrWhiteSpace(uri))
-			{
-				asset = AVAsset.FromUrl(NSUrl.CreateFileUrl(uri));
-			}
+		hasMediaOpened = false;
+		hasMediaFailed = false;
+
+		var playerItem = PlayerItem;
+		Player.ReplaceCurrentItemWithPlayerItem(playerItem);
+
+		// A StateChanged handler raised during the `ReplaceCurrentItemWithPlayerItem` can change the source or disconnect the handler
+		if (Player is null || !ReferenceEquals(PlayerItem, playerItem))
+		{
+			return ValueTask.CompletedTask;
 		}
-		else if (MediaElement.Source is ResourceMediaSource resourceMediaSource)
+
+		if (playerItem is null)
 		{
-			var path = resourceMediaSource.Path;
-
-			if (!string.IsNullOrWhiteSpace(path) && Path.HasExtension(path))
+			if (sourceException is not null)
 			{
-				string directory = Path.GetDirectoryName(path) ?? "";
-				string filename = Path.GetFileNameWithoutExtension(path);
-				string extension = Path.GetExtension(path)[1..];
-				var url = NSBundle.MainBundle.GetUrlForResource(filename,
-					extension, directory);
-
-				if (url is not null)
-				{
-					asset = AVAsset.FromUrl(url);
-				}
-				else
-				{
-					Logger.LogWarning("Resource file was not found.");
-				}
+				ReportMediaFailure(sourceException.Message, sourceException);
 			}
 			else
 			{
-				Logger.LogWarning("Invalid file path for ResourceMediaSource.");
+				MediaElement.MediaWidth = MediaElement.MediaHeight = 0;
+
+				MediaElement.CurrentStateChanged(MediaElementState.None);
 			}
 		}
-		else if (MediaElement.Source is StreamMediaSource streamMediaSource)
+		else
 		{
-			if (streamMediaSource.Stream is not null)
+			// Bind the callback to the observed item and its token, which is canceled when the source changes or the player is disposed
+			playerItemCancellationTokenSource = new();
+			var token = playerItemCancellationTokenSource.Token;
+
+			var observer = playerItem.AddObserver("status", ValueObserverOptions,
+				_ => DispatchQueue.MainQueue.DispatchAsync(() => PlayerItemStatusChanged(playerItem, token).SafeFireAndForget(OnPlayerItemStatusChangedException, continueOnCapturedContext: true)));
+
+			// The initial notification runs before `AddObserver` returns, and an event handler it raises can change the source or disconnect the handler
+			if (Player is null || !ReferenceEquals(PlayerItem, playerItem))
 			{
-				// Create a custom URL scheme for the stream
-				var streamUrl = new NSUrl("stream://media");
-
-				// Create an AVURLAsset with the custom scheme
-				var urlAsset = new AVUrlAsset(streamUrl);
-
-				// Create and set up the resource loader
-				streamResourceLoader?.Dispose();
-				streamResourceLoader = new StreamAssetResourceLoader(streamMediaSource.Stream, GetStreamContentType(streamMediaSource.Stream));
-
-				// Assign the resource loader delegate to a serial background queue to avoid blocking the UI thread
-				var resourceLoaderQueue = new DispatchQueue("CommunityToolkit.Maui.MediaElement.StreamResourceLoader");
-				urlAsset.ResourceLoader.SetDelegate(streamResourceLoader, resourceLoaderQueue);
-
-				asset = urlAsset;
-			}
-		}
-
-		Log($"MediaElement [Apple DRM] PlatformUpdateSource — Creating AVPlayerItem from asset (Duration: {asset?.Duration.Seconds ?? -1}s, Playable: {asset?.Playable})");
-
-		PlayerItem = asset is not null
-			? new AVPlayerItem(asset)
-			: null;
-
-		metaData.SetMetadata(PlayerItem, MediaElement);
-		CurrentItemErrorObserver?.Dispose();
-
-		Player.ReplaceCurrentItemWithPlayerItem(PlayerItem);
-
-		CurrentItemErrorObserver = PlayerItem?.AddObserver("error",
-			ValueObserverOptions, change =>
-			{
-				if (Player.CurrentItem?.Error is null)
-				{
-					return;
-				}
-
-				var message = $"{Player.CurrentItem?.Error?.LocalizedDescription} - " +
-							  $"{Player.CurrentItem?.Error?.LocalizedFailureReason}";
-
-				Log($"MediaElement [Apple DRM] AVPlayerItem error observer fired — Code: {Player.CurrentItem?.Error?.Code}, Domain: {Player.CurrentItem?.Error?.Domain}, Description: {Player.CurrentItem?.Error?.LocalizedDescription}, Reason: {Player.CurrentItem?.Error?.LocalizedFailureReason}");
-
-				MediaElement.MediaFailed(
-					new MediaFailedEventArgs(message));
-
-				Logger.LogError("{LogMessage}", message);
-			});
-
-		if (PlayerItem is not null && PlayerItem.Error is null)
-		{
-			MediaElement.MediaOpened();
-
-			(MediaElement.MediaWidth, MediaElement.MediaHeight) = await GetVideoDimensions(PlayerItem);
-
-			if (MediaElement.ShouldAutoPlay)
-			{
-				Player.Play();
+				observer.Dispose();
+				return ValueTask.CompletedTask;
 			}
 
-			await SetPoster();
+			CurrentItemErrorObserver = observer;
 		}
-		else if (PlayerItem is null)
-		{
-			MediaElement.MediaWidth = MediaElement.MediaHeight = 0;
 
-			MediaElement.CurrentStateChanged(MediaElementState.None);
-		}
+		return ValueTask.CompletedTask;
 	}
 
 	protected virtual partial void PlatformUpdateSpeed()
 	{
-		if (PlayerViewController?.Player is null)
+		if (PlayerViewController?.Player is not AVPlayer player)
 		{
 			return;
 		}
 
-		// First time we're getting a playback speed and should NOT auto play, do nothing.
-		if (!isInitialSpeedSet && !MediaElement.ShouldAutoPlay)
+		var speed = (float)MediaElement.Speed;
+		var previous = previousSpeed;
+		previousSpeed = speed;
+
+		// The playback controls of the AVPlayerViewController call AVPlayer.Play(), which starts at the default rate, so the default rate follows
+		// the Speed (setting it does not start playback). Before iOS 16 and Mac Catalyst 16 there is no default rate: the playback controls start
+		// playback at a rate of 1, which RateChanged reports as the Speed.
+		if (speed > 0 && OperatingSystem.IsIOSVersionAtLeast(16))
 		{
-			isInitialSpeedSet = true;
+			player.DefaultRate = speed;
+		}
+
+		// RateChanged copies the player's rate into Speed, so don't send it back: setting the rate again starts a new rate change, and when
+		// two rates are set in the same main-loop turn AVPlayer reports the earlier one again afterwards, so the two would keep replacing each other.
+		// Skip only when the requested rate (as the same float AVPlayer last stored, Rate was set to (float)Speed) matches the native rate
+		// within a 0.005 rounding margin to handle floating point math.
+		if (Math.Abs(speed - player.Rate) < .005)
+		{
 			return;
 		}
 
-		PlayerViewController.Player.Rate = (float)MediaElement.Speed;
+		// Setting the rate starts playback: it changes while the media plays (a Speed of 0 pauses it), and a positive Speed that
+		// follows a Speed of 0 resumes playback, as on Android and Windows; any other change waits for the next start of playback.
+		if (player.Rate is not 0)
+		{
+			player.Rate = speed;
+		}
+		else if (previous is 0 && speed > 0)
+		{
+			PlayAtSpeed();
+		}
 	}
 
 	protected virtual partial void PlatformUpdateShouldShowPlaybackControls()
@@ -513,7 +399,7 @@ public partial class MediaManager : IDisposable
 		{
 			if (PlayerItem.Duration == CMTime.Indefinite)
 			{
-				var range = PlayerItem.SeekableTimeRanges?.LastOrDefault();
+				var range = PlayerItem.SeekableTimeRanges.LastOrDefault();
 
 				if (range?.CMTimeRangeValue is not null)
 				{
@@ -601,6 +487,11 @@ public partial class MediaManager : IDisposable
 	{
 		if (disposing)
 		{
+			// Disposed before Pause(), which raises the time control status observer even for a player that is already paused: it would publish this
+			// player's Now Playing info again, and Metadata.Dispose would then clear it while another MediaElement's media is shown
+			metaData?.Dispose();
+			metaData = null;
+
 			if (Player is not null)
 			{
 				Player.Pause();
@@ -616,22 +507,11 @@ public partial class MediaManager : IDisposable
 				RateObserver?.Dispose();
 				RateObserver = null;
 
-				CurrentItemErrorObserver?.Dispose();
-				CurrentItemErrorObserver = null;
+				DestroyPlayerItemStatusObserver();
 
 				Player.ReplaceCurrentItemWithPlayerItem(null);
 
-				MutedObserver?.Dispose();
-				MutedObserver = null;
-
-				VolumeObserver?.Dispose();
-				VolumeObserver = null;
-
-				StatusObserver?.Dispose();
-				StatusObserver = null;
-
-				TimeControlStatusObserver?.Dispose();
-				TimeControlStatusObserver = null;
+				RemovePlayerObservers();
 
 				Player.Dispose();
 				Player = null;
@@ -644,15 +524,170 @@ public partial class MediaManager : IDisposable
 			fairPlayKeySession = null;
 			streamResourceLoader = null;
 
+			// An event handler raised above (for example a StateChanged handler of the Pause()) can have set a source, whose update created a
+			// new Metadata
+			metaData?.Dispose();
+			metaData = null;
+
 			PlayerViewController?.Dispose();
 			PlayerViewController = null;
 		}
 	}
 
+	AVUrlAsset CreateFairPlayAsset(NSUrl nsUrl, IDictionary<string, string> headers, DrmConfiguration drmConfig, Uri licenseServerUrl)
+	{
+		Log($"MediaElement [Apple DRM] CreateAsset — FairPlay DRM config: LicenseUrl={licenseServerUrl}, Headers={drmConfig.LicenseRequestHeaders.Count}");
+
+		fairPlayKeyDelegate?.Dispose();
+		fairPlayKeyDelegate = null;
+		fairPlayKeySession?.Dispose();
+		fairPlayKeySession = null;
+
+		// The AVContentKeySession comes first: its ContentProtectionSessionIdentifier goes into the options of the AVURLAsset
+		fairPlayKeySession = FairPlayHelper.CreateFairPlayKeySession(
+			licenseServerUrl,
+			drmConfig.LicenseRequestHeaders,
+			drmConfig.FairPlayCertificateUrl,
+			out fairPlayKeyDelegate);
+
+		var keys = new List<NSObject>();
+		var values = new List<NSObject>();
+
+		if (headers.Count > 0)
+		{
+			var pairs = headers.ToArray();
+			keys.Add(new NSString("AVURLAssetHTTPHeaderFieldsKey"));
+			values.Add(NSDictionary.FromObjectsAndKeys(
+				pairs.Select(p => p.Value).ToArray<object>(),
+				pairs.Select(p => p.Key).ToArray<object>()));
+		}
+
+		var sessionId = fairPlayKeySession.ContentProtectionSessionIdentifier;
+		if (sessionId is null)
+		{
+			Log("MediaElement [Apple DRM] WARNING: ContentProtectionSessionIdentifier is null, cannot configure DRM on asset");
+		}
+		else
+		{
+			keys.Add(new NSString("AVURLAssetContentProtectionSessionIdentifierKey"));
+			values.Add(sessionId);
+		}
+
+		var urlAsset = keys.Count > 0
+			? new AVUrlAsset(nsUrl, new AVUrlAssetOptions(NSDictionary.FromObjectsAndKeys(values.ToArray(), keys.ToArray())))
+			: new AVUrlAsset(nsUrl);
+
+		// addContentKeyRecipient: is not bound in .NET: it makes AVFoundation associate the key session with this asset
+		try
+		{
+			objc_msgSend_IntPtr(fairPlayKeySession.Handle, sel_registerName("addContentKeyRecipient:"), urlAsset.Handle);
+		}
+		catch (Exception ex)
+		{
+			Log($"MediaElement [Apple DRM] addContentKeyRecipient: P/Invoke failed: {ex.Message}");
+		}
+
+		return urlAsset;
+	}
+
+	AVAsset? CreateAsset()
+	{
+		AVAsset? asset = null;
+		if (MediaElement.Source is UriMediaSource uriMediaSource)
+		{
+			var uri = uriMediaSource.Uri;
+			if (!string.IsNullOrWhiteSpace(uri?.AbsoluteUri))
+			{
+				var nsUrl = new NSUrl(uri.AbsoluteUri);
+				var headers = uriMediaSource.HttpHeaders;
+				if (uriMediaSource.DrmConfiguration is { Scheme: DrmScheme.FairPlay, LicenseServerUrl: Uri licenseServerUrl } drmConfig)
+				{
+					asset = CreateFairPlayAsset(nsUrl, headers, drmConfig, licenseServerUrl);
+				}
+				else if (headers.Count > 0)
+				{
+					var pairs = headers.ToArray();
+					var nativeHeaders = NSDictionary.FromObjectsAndKeys(
+						pairs.Select(p => p.Value).ToArray<object>(),
+						pairs.Select(p => p.Key).ToArray<object>());
+					var options = new NSDictionary("AVURLAssetHTTPHeaderFieldsKey", nativeHeaders);
+					asset = new AVUrlAsset(nsUrl, new AVUrlAssetOptions(options));
+				}
+				else
+				{
+					asset = AVAsset.FromUrl(nsUrl);
+				}
+			}
+		}
+		else if (MediaElement.Source is FileMediaSource fileMediaSource)
+		{
+			var uri = fileMediaSource.Path;
+
+			if (!string.IsNullOrWhiteSpace(uri))
+			{
+				asset = AVAsset.FromUrl(NSUrl.CreateFileUrl(uri));
+			}
+		}
+		else if (MediaElement.Source is ResourceMediaSource resourceMediaSource)
+		{
+			var path = resourceMediaSource.Path;
+
+			if (!string.IsNullOrWhiteSpace(path) && Path.HasExtension(path))
+			{
+				string directory = Path.GetDirectoryName(path) ?? "";
+				string filename = Path.GetFileNameWithoutExtension(path);
+				string extension = Path.GetExtension(path)[1..];
+				var url = NSBundle.MainBundle.GetUrlForResource(filename,
+					extension, directory);
+
+				if (url is not null)
+				{
+					asset = AVAsset.FromUrl(url);
+				}
+				else
+				{
+					Logger.LogWarning("Resource file was not found.");
+				}
+			}
+			else
+			{
+				Logger.LogWarning("Invalid file path for ResourceMediaSource.");
+			}
+		}
+		else if (MediaElement.Source is StreamMediaSource streamMediaSource)
+		{
+			if (streamMediaSource.Stream is not null)
+			{
+				// Create a custom URL scheme for the stream
+				var streamUrl = new NSUrl("stream://media");
+
+				// Create an AVURLAsset with the custom scheme
+				var urlAsset = new AVUrlAsset(streamUrl);
+
+				// A stream that cannot be read throws here: the new source fails instead of the previous media staying in the player.
+				streamResourceLoader?.Dispose();
+				streamResourceLoader = null;
+				streamResourceLoader = new StreamAssetResourceLoader(streamMediaSource.Stream, GetStreamContentType(streamMediaSource.Stream));
+
+				// Assign the resource loader delegate to a serial background queue to avoid blocking the UI thread
+				var resourceLoaderQueue = new DispatchQueue("CommunityToolkit.Maui.MediaElement.StreamResourceLoader");
+				urlAsset.ResourceLoader.SetDelegate(streamResourceLoader, resourceLoaderQueue);
+
+				asset = urlAsset;
+			}
+		}
+		else if (MediaElement.Source is not null)
+		{
+			throw new NotSupportedException($"{MediaElement.Source.GetType().FullName} is not yet supported for {nameof(MediaElement.Source)}");
+		}
+
+		return asset;
+	}
+
 	static string GetStreamContentType(Stream stream)
 	{
-		// Try to detect content type from magic bytes
-		if (stream is not { CanSeek: true, Length: > 12 })
+		// The file type header is 12 bytes long.
+		if (stream is not { CanSeek: true, Length: >= 12 })
 		{
 			return StreamAssetResourceLoader.DefaultContentType;
 		}
@@ -662,7 +697,9 @@ public partial class MediaManager : IDisposable
 		{
 			stream.Position = 0;
 			var buffer = new byte[12];
-			var bytesRead = stream.Read(buffer, 0, 12);
+
+			// Stream.Read may return fewer bytes than requested before the end of the stream
+			var bytesRead = stream.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false);
 
 			if (bytesRead >= 12)
 			{
@@ -692,14 +729,35 @@ public partial class MediaManager : IDisposable
 
 	static TimeSpan ConvertTime(CMTime cmTime) => TimeSpan.FromSeconds(double.IsNaN(cmTime.Seconds) ? 0 : cmTime.Seconds);
 
-	static async Task<(int Width, int Height)> GetVideoDimensions(AVPlayerItem avPlayerItem)
+	// The seekable time ranges span the media, or the window of a live stream. Without any, only a position before the start of the media can
+	// be clamped, to the start.
+	static (CMTime Time, bool IsEnd) ClampToSeekableTimeRanges(AVPlayerItem item, TimeSpan position)
 	{
-		// Create an AVAsset instance with the video file URL
-		var asset = avPlayerItem.Asset;
+		var time = new CMTime(Convert.ToInt64(position.TotalMilliseconds), 1000);
+		var ranges = item.SeekableTimeRanges.Select(static value => value.CMTimeRangeValue).ToArray();
+		if (ranges.Length is 0)
+		{
+			return (time < CMTime.Zero ? CMTime.Zero : time, false);
+		}
 
-		// Retrieve the video track
-		var videoTrack = await GetTrack(asset);
+		var start = ranges[0].Start;
+		var end = ranges[0].Start + ranges[0].Duration;
+		foreach (var range in ranges.Skip(1))
+		{
+			var rangeEnd = range.Start + range.Duration;
+			start = range.Start < start ? range.Start : start;
+			end = rangeEnd > end ? rangeEnd : end;
+		}
 
+		// The Duration is the end as a TimeSpan (ConvertTime), which the whole milliseconds of time can round down to before the end (a media of
+		// 61061/30000 s, 2035.3667 ms, is sought as 2035 ms): a position at or after the end as a TimeSpan is the end too
+		var isEnd = time >= end || (end.IsNumeric && position >= ConvertTime(end));
+
+		return time < start ? (start, false) : isEnd ? (end, true) : (time, false);
+	}
+
+	static (int Width, int Height) GetVideoDimensions(AVPlayerItem avPlayerItem, AVAssetTrack? videoTrack)
+	{
 		if (videoTrack is null)
 		{
 			// HLS doesn't have tracks, try to get the dimensions this way
@@ -721,48 +779,100 @@ public partial class MediaManager : IDisposable
 		return ((int)width, (int)height);
 	}
 
-	static async Task<AVAssetTrack?> GetTrack(AVAsset asset)
+	static async Task<AVAssetTrack?> GetTrack(AVAsset asset, CancellationToken token)
 	{
-		if (!(OperatingSystem.IsMacCatalystVersionAtLeast(18)
-			  || OperatingSystem.IsIOSVersionAtLeast(18)))
-		{
-			// AVAsset.TracksWithMediaType is Obsolete on iOS 18+ and MacCatalyst 18+
-			return asset.TracksWithMediaType(AVMediaTypes.Video.GetConstant() ?? "0").FirstOrDefault();
-		}
-
-		var tracks = await asset.LoadTracksWithMediaTypeAsync(AVMediaTypes.Video.GetConstant() ?? "0");
+		var tracks = await asset.LoadTracksWithMediaTypeAsync(AVMediaTypes.Video.GetConstant() ?? "0").WaitAsync(token);
 
 		return tracks.Count <= 0 ? null : tracks[0];
 	}
 
-	void AddStatusObservers()
+	void AddPlayerObservers(NSKeyValueObservingOptions options)
 	{
 		if (Player is null)
 		{
 			return;
 		}
 
-		MutedObserver = Player.AddObserver("muted", ValueObserverOptions, MutedChanged);
-		VolumeObserver = Player.AddObserver("volume", ValueObserverOptions, VolumeChanged);
-		StatusObserver = Player.AddObserver("status", ValueObserverOptions, StatusChanged);
-		TimeControlStatusObserver = Player.AddObserver("timeControlStatus", ValueObserverOptions, TimeControlStatusChanged);
-		RateObserver = AVPlayer.Notifications.ObserveRateDidChange(RateChanged);
+		// Overwriting a live observer would only log "observer object was not disposed" and leave its registration on the old player
+		RemovePlayerObservers();
+
+		MutedObserver = Player.AddObserver("muted", options, MutedChanged);
+		VolumeObserver = Player.AddObserver("volume", options, VolumeChanged);
+		StatusObserver = Player.AddObserver("status", options, StatusChanged);
+		TimeControlStatusObserver = Player.AddObserver("timeControlStatus", options, TimeControlStatusChanged);
 	}
 
-	async Task SetPoster()
+	void RemovePlayerObservers()
 	{
-		if (PlayerItem is null || metaData is null)
+		MutedObserver?.Dispose();
+		MutedObserver = null;
+		VolumeObserver?.Dispose();
+		VolumeObserver = null;
+		StatusObserver?.Dispose();
+		StatusObserver = null;
+		TimeControlStatusObserver?.Dispose();
+		TimeControlStatusObserver = null;
+	}
+
+	void ReleasePreviousPlayer()
+	{
+		RateObserver?.Dispose();
+		RateObserver = null;
+		RemovePlayerObservers();
+
+		// Its remote command handlers target the player that is released below
+		metaData?.Dispose();
+		metaData = null;
+
+		if (Player is null)
 		{
 			return;
 		}
 
-		var videoTrack = await GetTrack(PlayerItem.Asset);
-		if (videoTrack is not null)
+		DestroyPlayerItemStatusObserver();
+		Player.ReplaceCurrentItemWithPlayerItem(null);
+		Player.Dispose();
+		Player = null;
+	}
+
+	void ReplacePlayer(AVPlayer unusablePlayer)
+	{
+		RemovePlayerObservers();
+
+		metaData?.Dispose();
+		metaData = null;
+
+		var player = new AVPlayer
+		{
+			Muted = unusablePlayer.Muted,
+			Volume = unusablePlayer.Volume
+		};
+		if (OperatingSystem.IsIOSVersionAtLeast(16))
+		{
+			player.DefaultRate = unusablePlayer.DefaultRate;
+		}
+
+		Player = player;
+		if (PlayerViewController is not null)
+		{
+			PlayerViewController.Player = player;
+		}
+
+		// The Initial notification of the new player's Unknown status would report Stopped while the source is Opening
+		AddPlayerObservers(NSKeyValueObservingOptions.New);
+
+		unusablePlayer.ReplaceCurrentItemWithPlayerItem(null);
+		unusablePlayer.Dispose();
+	}
+
+	void SetPoster(in AVPlayerItem playerItem)
+	{
+		if (metaData is null)
 		{
 			return;
 		}
 
-		if (PlayerItem.Asset.Tracks.Length == 0)
+		if (playerItem.Asset.Tracks.Length == 0)
 		{
 			// No video track found and no tracks found. This is likely an audio file. So we can't set a poster.
 			return;
@@ -770,7 +880,14 @@ public partial class MediaManager : IDisposable
 
 		if (PlayerViewController?.View is not null && PlayerViewController.ContentOverlayView is not null && !string.IsNullOrEmpty(MediaElement.MetadataArtworkUrl))
 		{
-			var image = UIImage.LoadFromData(NSData.FromUrl(new NSUrl(MediaElement.MetadataArtworkUrl))) ?? new UIImage();
+			// Artwork that cannot be read or decoded shows no poster (an image without a size has no aspect ratio to keep)
+			var artworkData = NSUrl.FromString(MediaElement.MetadataArtworkUrl) is NSUrl artworkUrl ? NSData.FromUrl(artworkUrl) : null;
+			var image = artworkData is null ? null : UIImage.LoadFromData(artworkData);
+			if (image is null || image.Size.Width <= 0 || image.Size.Height <= 0)
+			{
+				return;
+			}
+
 			var imageView = new UIImageView(image)
 			{
 				ContentMode = UIViewContentMode.ScaleAspectFit,
@@ -846,6 +963,153 @@ public partial class MediaManager : IDisposable
 		PlayedToEndObserver?.Dispose();
 	}
 
+	void DestroyPlayerItemStatusObserver()
+	{
+		CurrentItemErrorObserver?.Dispose();
+		CurrentItemErrorObserver = null;
+
+		playerItemCancellationTokenSource?.Cancel();
+		playerItemCancellationTokenSource?.Dispose();
+		playerItemCancellationTokenSource = null;
+	}
+
+
+	async ValueTask PlayerItemStatusChanged(AVPlayerItem playerItem, CancellationToken token)
+	{
+		token.ThrowIfCancellationRequested();
+
+		switch (playerItem.Status)
+		{
+			case AVPlayerItemStatus.ReadyToPlay:
+				if (hasMediaOpened || hasMediaFailed)
+				{
+					return;
+				}
+
+				hasMediaOpened = true;
+
+				// The video track is only used for the dimensions and the poster, so failing to load it must not prevent MediaOpened
+				AVAssetTrack? videoTrack = null;
+				var didLoadTracks = false;
+				try
+				{
+					videoTrack = await GetTrack(playerItem.Asset, token);
+					didLoadTracks = true;
+				}
+				catch (Exception ex) when (ex is not OperationCanceledException)
+				{
+					Logger.LogWarning(ex, "{LogMessage}", "Failed to load the video track; using the presentation size instead.");
+				}
+
+				token.ThrowIfCancellationRequested();
+
+				// iOS 16.4 can make the item of media without any track ReadyToPlay, though there is nothing to play
+				var hasNoTracksToPlay = didLoadTracks && videoTrack is null && await HasNoTracksToPlay(playerItem.Asset, token);
+
+				// The item can fail while its tracks are loading
+				if (Player is null || playerItem.Status is not AVPlayerItemStatus.ReadyToPlay)
+				{
+					return;
+				}
+
+				if (hasNoTracksToPlay)
+				{
+					ReportMediaFailure(noTracksToPlayMessage);
+					return;
+				}
+
+				// Event handlers raised below run synchronously and may change the source or disconnect the handler, which cancels the token
+				(MediaElement.MediaWidth, MediaElement.MediaHeight) = GetVideoDimensions(playerItem, videoTrack);
+
+				// Handles CMTime.Indefinite durations (e.g. HLS/live) via the seekable range
+				PlatformUpdatePosition();
+				token.ThrowIfCancellationRequested();
+
+				// Start playback before raising MediaOpened so a Pause(), Stop() or SeekTo() from a MediaOpened handler isn't overridden. A Speed
+				// of 0 pauses the media (PlatformUpdateSpeed): Play() would start it at the default rate, which RateChanged would make the Speed
+				if (MediaElement.ShouldAutoPlay && MediaElement.Speed is not 0)
+				{
+					// Start at the requested Speed with a single rate change. Play() followed by setting Rate changes the rate twice,
+					// and RateChanged, which copies the player's rate into Speed, then keeps switching Speed between 1 and the requested value
+					PlayAtSpeed();
+					token.ThrowIfCancellationRequested();
+				}
+
+				MediaElement.CurrentStateChanged(Player.TimeControlStatus switch
+				{
+					AVPlayerTimeControlStatus.Playing => MediaElementState.Playing,
+					AVPlayerTimeControlStatus.WaitingToPlayAtSpecifiedRate => MediaElementState.Buffering,
+					_ => MediaElementState.Paused
+				});
+				token.ThrowIfCancellationRequested();
+
+				MediaElement.MediaOpened();
+				token.ThrowIfCancellationRequested();
+
+				if (didLoadTracks && videoTrack is null)
+				{
+					SetPoster(playerItem);
+				}
+
+				break;
+
+			case AVPlayerItemStatus.Failed:
+				var error = playerItem.Error;
+				var message = error is not null
+					? $"{error.LocalizedDescription} - {error.LocalizedFailureReason}"
+					: "AVPlayerItem failed.";
+
+				ReportMediaFailure(message);
+				break;
+
+			case AVPlayerItemStatus.Unknown:
+				// Most iOS versions, including 15.5, 17 and 18, leave the item of media without any track Unknown (iOS 16.4 can make it ReadyToPlay), so such media
+				// would be neither opened nor failed. The tracks of media that cannot be read fail to load instead, and its item fails.
+				var hasNoTracks = await HasNoTracksToPlay(playerItem.Asset, token);
+
+				if (Player is not null && playerItem.Status is AVPlayerItemStatus.Unknown && hasNoTracks)
+				{
+					ReportMediaFailure(noTracksToPlayMessage);
+				}
+
+				break;
+		}
+	}
+
+	static async Task<bool> HasNoTracksToPlay(AVAsset asset, CancellationToken token)
+	{
+		await asset.LoadValuesTaskAsync([playableKey, tracksKey]).WaitAsync(token);
+		token.ThrowIfCancellationRequested();
+
+		// Playable is read first: reading Tracks creates the managed wrappers of the tracks, which only an asset that cannot play may get
+		// here (the video track of playable media is loaded with LoadTracksWithMediaTypeAsync once it is ready)
+		return asset.StatusOfValue(playableKey, out _) is AVKeyValueStatus.Loaded
+			&& asset.StatusOfValue(tracksKey, out _) is AVKeyValueStatus.Loaded
+			&& !asset.Playable
+			&& asset.Tracks.Length is 0;
+	}
+
+	void ReportMediaFailure(string message, Exception? exception = null)
+	{
+		hasMediaFailed = true;
+
+		// Only media that opens gets a size: a failed source must not keep the size of the previous media
+		MediaElement.MediaWidth = MediaElement.MediaHeight = 0;
+
+		MediaElement.MediaFailed(new MediaFailedEventArgs(message));
+		Logger.LogError(exception, "{LogMessage}", message);
+	}
+
+	void OnPlayerItemStatusChangedException(Exception exception)
+	{
+		// Cancellation means the source changed or the player was disposed, which is expected
+		if (exception is OperationCanceledException)
+		{
+			return;
+		}
+
+		Logger.LogError(exception, "{LogMessage}", "Failed to handle AVPlayerItem status change.");
+	}
 
 	void StatusChanged(NSObservedChange obj)
 	{
@@ -859,7 +1123,10 @@ public partial class MediaManager : IDisposable
 		var newState = Player.Status switch
 		{
 			AVPlayerStatus.Unknown => MediaElementState.Stopped,
-			AVPlayerStatus.ReadyToPlay => MediaElementState.Paused,
+
+			// The player can become ready after its item was removed (a cleared source) or while its item cannot be played (it failed,
+			// or it has no tracks, which iOS 16.4 reports as ready): only media that is ready to play is paused
+			AVPlayerStatus.ReadyToPlay when PlayerItem?.Status is AVPlayerItemStatus.ReadyToPlay && !hasMediaFailed => MediaElementState.Paused,
 			AVPlayerStatus.Failed => MediaElementState.Failed,
 			_ => MediaElement.CurrentState
 		};
@@ -899,6 +1166,12 @@ public partial class MediaManager : IDisposable
 	{
 		string message;
 
+		// The observers receive the notifications of every AVPlayerItem in the app: those of another player's item are not this media's
+		if (args.Notification?.Object is AVPlayerItem notifiedItem && !notifiedItem.Equals(Player?.CurrentItem))
+		{
+			return;
+		}
+
 		var error = Player?.CurrentItem?.Error;
 		if (error is not null)
 		{
@@ -917,7 +1190,7 @@ public partial class MediaManager : IDisposable
 
 			Log($"MediaElement [Apple DRM] ErrorOccurred (non-fatal) — Notification: {message}");
 
-			Logger?.LogWarning("{LogMessage}", message);
+			Logger.LogWarning("{LogMessage}", message);
 		}
 	}
 
@@ -932,7 +1205,7 @@ public partial class MediaManager : IDisposable
 		if (MediaElement.ShouldLoopPlayback)
 		{
 			PlayerViewController?.Player?.Seek(CMTime.Zero);
-			Player.Play();
+			PlayAtSpeed();
 		}
 		else
 		{
@@ -950,19 +1223,53 @@ public partial class MediaManager : IDisposable
 
 	void RateChanged(object? sender, NSNotificationEventArgs args)
 	{
+		// The observer receives the rate changes of every AVPlayer in the app
+		if (Player is not AVPlayer player || !ReferenceEquals(args.Notification?.Object, player))
+		{
+			return;
+		}
+
+		// The notification is disposed once this handler returns (NSNotificationCenter.AddObserver), so the dispatched update only uses the player
+		if (Dispatcher.IsDispatchRequired)
+		{
+			Dispatcher.Dispatch(() => UpdateSpeedFromRate(player));
+			return;
+		}
+
+		UpdateSpeedFromRate(player);
+	}
+
+	void UpdateSpeedFromRate(AVPlayer player)
+	{
+		// A dispatched update can run after the player was disposed. AVPlayer reports a rate of 0 while paused, that is not a change of the requested Speed
+		if (!ReferenceEquals(player, Player) || player.Rate is 0)
+		{
+			return;
+		}
+
+		if (!AreFloatingPointNumbersEqual(MediaElement.Speed, player.Rate))
+		{
+			MediaElement.Speed = player.Rate;
+		}
+
+		metaData?.PublishPlaybackRate(MediaElement.Speed);
+	}
+
+	void PlayAtSpeed()
+	{
 		if (Player is null)
 		{
 			return;
 		}
 
-		if (!AreFloatingPointNumbersEqual(MediaElement.Speed, Player.Rate))
+		// AVPlayer.Play() starts playback at its default rate (1 unless PlatformUpdateSpeed set it), setting the rate starts playback at the requested Speed
+		if (MediaElement.Speed is 0)
 		{
-			MediaElement.Speed = Player.Rate;
-			if (metaData is not null)
-			{
-				metaData.NowPlayingInfo.PlaybackRate = (float)MediaElement.Speed;
-				MPNowPlayingInfoCenter.DefaultCenter.NowPlaying = metaData.NowPlayingInfo;
-			}
+			Player.Play();
+		}
+		else
+		{
+			Player.Rate = (float)MediaElement.Speed;
 		}
 	}
 }

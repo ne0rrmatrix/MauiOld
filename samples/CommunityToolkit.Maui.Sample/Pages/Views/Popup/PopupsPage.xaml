@@ -11,7 +11,7 @@
         <ScrollView>
             <VerticalStackLayout Spacing="12">
                 <Button Text="Simple Popup" Clicked="HandleSimplePopupButtonClicked" />
-                
+
                 <Button Text="Self Closing Popup" Clicked="HandleSelfClosingPopupButtonClicked"/>
 
                 <Button Text="Button Popup" Clicked="HandleButtonPopupButtonClicked" />
@@ -35,7 +35,7 @@
                 <Button Text="Updating Popup" Command="{Binding UpdatingPopupCommand}" />
 
                 <Button Text="Show Popup content" Command="{Binding ShowPopupContentCommand}" />
-                
+
                 <Button Text="Show Popup in a Modal Page in a Custom Navigation Page" Clicked="HandleModalPopupInCustomNavigationPage" />
 
                 <Button Text="Custom Positioning Popup" Clicked="HandlePopupPositionButtonClicked" />
@@ -49,11 +49,26 @@
                 <Button Text="Popup Style Page" Clicked="HandleStylePopupButtonClicked" />
 
                 <Button Text="OnDisappearing Popup" Clicked="HandleOnDisappearingPopupClicked" />
-                
+
                 <Button Text="Complex Popup" Clicked="HandleComplexPopupClicked" />
-                
+
                 <Button Text="Collection View Popup" Clicked="HandleCollectionViewPopupClicked" />
-                
+
+                <Button Text="Software Input Keyboard Popup" Clicked="HandleSoftInputKeyboardPopupClicked" />
+
+                <Button Text="Popup App Theme Initialization" Clicked="HandlePopupAppThemeButtonClicked" />
+
+                <Button Text="Try Popup Methods Page" Clicked="HandleTryPopupMethodsButtonClicked" />
+
+                <Label Text="IPopupService Try Methods" FontAttributes="Bold" />
+
+                <Button Text="IPopupService.TryShowPopupAsync" Command="{Binding TryShowPopupWithPopupServiceCommand}" />
+
+                <Button Text="IPopupService.TryShowPopupAsync (Unregistered Popup)" Command="{Binding TryShowUnregisteredPopupWithPopupServiceCommand}" />
+
+                <Button Text="IPopupService.TryClosePopupAsync (No Popup)" Command="{Binding TryClosePopupWithPopupServiceCommand}" />
+
+                <Label Text="{Binding TryPopupServiceResultText}" />
             </VerticalStackLayout>
         </ScrollView>
     </ContentPage.Content>
