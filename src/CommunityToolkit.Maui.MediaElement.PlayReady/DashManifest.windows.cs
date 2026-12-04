@@ -2,7 +2,7 @@ using System.Globalization;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
 
-namespace CommunityToolkit.Maui.Core.Views;
+namespace CommunityToolkit.Maui.PlayReady;
 
 /// <summary>A single AdaptationSet+Representation resolved into the SegmentTemplate parts the native PlayReady
 /// player wants directly (BaseUrl+Prefix+Number+Suffix, no closure) — DASH $Number$-templated SegmentTemplate

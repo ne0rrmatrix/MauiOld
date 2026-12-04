@@ -59,7 +59,7 @@
 
   <!-- Selected by name, not by IsAotCompatible, so deleting IsAotCompatible from a package project cannot switch the gate off. -->
   <PropertyGroup>
-    <_IsTrimAndAotPackageProject Condition="'$(MSBuildProjectName)' == 'CommunityToolkit.Maui' OR '$(MSBuildProjectName)' == 'CommunityToolkit.Maui.Core' OR '$(MSBuildProjectName)' == 'CommunityToolkit.Maui.Camera' OR '$(MSBuildProjectName)' == 'CommunityToolkit.Maui.MediaElement'">true</_IsTrimAndAotPackageProject>
+    <_IsTrimAndAotPackageProject Condition="'$(MSBuildProjectName)' == 'CommunityToolkit.Maui' OR '$(MSBuildProjectName)' == 'CommunityToolkit.Maui.Core' OR '$(MSBuildProjectName)' == 'CommunityToolkit.Maui.Camera' OR '$(MSBuildProjectName)' == 'CommunityToolkit.Maui.MediaElement' OR '$(MSBuildProjectName)' == 'CommunityToolkit.Maui.MediaElement.PlayReady'">true</_IsTrimAndAotPackageProject>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(_IsTrimAndAotPackageProject)' == 'true' AND '$([MSBuild]::GetTargetPlatformIdentifier($(TargetFramework)))' == 'windows'">

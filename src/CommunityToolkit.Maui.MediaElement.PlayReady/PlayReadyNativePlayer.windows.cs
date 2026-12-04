@@ -1,7 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
-namespace CommunityToolkit.Maui.Core.Views;
+namespace CommunityToolkit.Maui.PlayReady;
 
 /// <summary>Native backend playback/error state, mirroring the native <c>FgPlayReadySnapshot.state</c> values.</summary>
 enum PlayReadyNativeState
@@ -38,7 +38,7 @@ sealed class PlayReadyOpenRequest
 	/// <summary>Axinom-issued test licenses (the only license server style this backend has been validated
 	/// against) carry <c>allow_persistence: true</c> and are rejected by a TEMPORARY CDM session with a TypeError
 	/// (0x80704005) — they need <c>MF_MEDIAKEYSESSION_TYPE_PERSISTENT_LICENSE</c>. Defaulted on rather than exposed
-	/// as a <see cref="DrmConfiguration"/> option because there is only one tested license issuer shape today;
+	/// as a <see cref="CommunityToolkit.Maui.Core.DrmConfiguration"/> option because there is only one tested license issuer shape today;
 	/// widen this if a temporary-license server needs supporting.</summary>
 	public bool RequiresPersistentLicense { get; init; } = true;
 }

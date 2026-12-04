@@ -3,7 +3,7 @@ using System.Runtime.InteropServices.Marshalling;
 using Microsoft.UI.Xaml.Controls;
 using WinRT;
 
-namespace CommunityToolkit.Maui.Core.Views;
+namespace CommunityToolkit.Maui.PlayReady;
 
 /// <summary>
 /// Shows a composition swap chain, given as a handle, in a <see cref="SwapChainPanel"/>: the native PlayReady player's

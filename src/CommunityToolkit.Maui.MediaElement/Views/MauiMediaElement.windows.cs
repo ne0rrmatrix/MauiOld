@@ -28,14 +28,8 @@ public partial class MauiMediaElement : Grid, IDisposable
 	readonly MediaPlayerElement mediaPlayerElement;
 	readonly CustomTransportControls? customTransportControls;
 
-	// The native PlayReady surface: drmHost holds the video (a SwapChainPanel showing the media engine's swap chain, in a
-	// Viewbox that applies the Aspect) and the transport overlay over it. It replaces mediaPlayerElement while DRM plays.
-	Grid? drmHost;
-	Viewbox? drmVideoBox;
-	SwapChainPanel? drmVideoPanel;
-	DrmTransportOverlay? drmOverlay;
-	ulong boundSurfaceHandle;
-	Aspect currentAspect = Aspect.AspectFit;
+	// The view of an IProtectedMediaPlayer, shown in place of mediaPlayerElement while protected (DRM) media plays
+	Microsoft.UI.Xaml.FrameworkElement? protectedMediaView;
 
 	bool doesNavigationBarExistBeforeFullScreen;
 	bool isDisposed;
@@ -67,87 +61,39 @@ public partial class MauiMediaElement : Grid, IDisposable
 		PageExtensions.GetCurrentPage(Application.Current?.Windows.FirstOrDefault()?.Page ?? throw new InvalidOperationException($"{nameof(Page)} cannot be null."));
 
 	/// <summary>
-	/// Swaps the child view to the native PlayReady DRM surface. WinUI 3's <see cref="MediaPlayerElement"/> cannot
-	/// render protected content, so the native media engine renders it into a windowless swap chain, whose handle
-	/// <see cref="BindNativeSurface"/> gives to a <see cref="SwapChainPanel"/>. The panel is part of the XAML tree:
-	/// XAML draws over it, clips it and moves it with the page.
+	/// Gets the style of the transport controls, for the transport controls of an <see cref="IProtectedMediaPlayer"/>.
 	/// </summary>
-	public void SwapToNativePlayReady(DrmTransportOverlay transportOverlay)
+	internal Microsoft.UI.Xaml.Style? TransportControlsStyle =>
+		Resources.TryGetValue("customTransportcontrols", out var style) ? style as Microsoft.UI.Xaml.Style : null;
+
+	/// <summary>
+	/// Shows the view of an <see cref="IProtectedMediaPlayer"/> in place of the <see cref="MediaPlayerElement"/>, which cannot
+	/// render protected media. The view takes the player's place in full screen too.
+	/// </summary>
+	internal void ShowProtectedMediaView(Microsoft.UI.Xaml.FrameworkElement view)
 	{
-		CleanupNativePlayReady();
-
-		drmOverlay = transportOverlay;
-		drmOverlay.HorizontalAlignment = Microsoft.UI.Xaml.HorizontalAlignment.Stretch;
-		drmOverlay.VerticalAlignment = Microsoft.UI.Xaml.VerticalAlignment.Stretch;
-
-		// Apply the custom transport controls style from the resource dictionary
-		if (Resources.TryGetValue("customTransportcontrols", out object styleObj) &&
-			styleObj is Microsoft.UI.Xaml.Style customStyle)
-		{
-			transportOverlay.Style = customStyle;
-		}
-
-		// The panel shows the swap chain at one swap chain pixel per DIP, so it is sized to the video's natural size
-		// (UpdateNativeVideoNaturalSize) and the Viewbox scales it to the host like MediaPlayerElement's Stretch
-		drmVideoPanel = new SwapChainPanel();
-		drmVideoBox = new Viewbox
-		{
-			Child = drmVideoPanel,
-			Stretch = GetStretch(currentAspect),
-			HorizontalAlignment = Microsoft.UI.Xaml.HorizontalAlignment.Center,
-			VerticalAlignment = Microsoft.UI.Xaml.VerticalAlignment.Center,
-			Visibility = Microsoft.UI.Xaml.Visibility.Collapsed,
-		};
-
-		drmHost = new Grid
-		{
-			Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Black),
-		};
-		drmHost.Children.Add(drmVideoBox);
-		drmHost.Children.Add(drmOverlay);
-		drmHost.SizeChanged += OnDrmHostSizeChanged;
+		RemoveProtectedMediaView();
 
 		var isInFullScreen = fullScreenGrid.Children.Remove(mediaPlayerElement);
 		Children.Remove(mediaPlayerElement);
-		(isInFullScreen ? fullScreenGrid.Children : Children).Add(drmHost);
+		(isInFullScreen ? fullScreenGrid.Children : Children).Add(view);
+
+		protectedMediaView = view;
 	}
 
 	/// <summary>
-	/// Shows the native backend's swap chain, given as the handle of its composition surface. A no-op when the
-	/// handle hasn't changed since the last bind, or when no DRM surface is shown.
+	/// Removes the view of an <see cref="IProtectedMediaPlayer"/> and shows the <see cref="MediaPlayerElement"/> again, in full screen if the view was.
 	/// </summary>
-	internal void BindNativeSurface(ulong handle)
+	internal void RemoveProtectedMediaView()
 	{
-		if (handle is 0 || handle == boundSurfaceHandle || drmVideoPanel is null)
+		if (protectedMediaView is null)
 		{
 			return;
 		}
 
-		SwapChainPanelInterop.SetSwapChainHandle(drmVideoPanel, (nint)handle);
-		boundSurfaceHandle = handle;
-	}
-
-	/// <summary>
-	/// Removes the DRM surface and its transport overlay, and restores the standard <see cref="MediaPlayerElement"/>
-	/// to the visual tree, in full screen if the DRM surface was.
-	/// </summary>
-	internal void CleanupNativePlayReady()
-	{
-		if (drmHost is null)
-		{
-			return;
-		}
-
-		drmHost.SizeChanged -= OnDrmHostSizeChanged;
-		var wasInFullScreen = fullScreenGrid.Children.Remove(drmHost);
-		Children.Remove(drmHost);
-		drmHost.Children.Clear();
-
-		drmHost = null;
-		drmVideoBox = null;
-		drmVideoPanel = null;
-		drmOverlay = null;
-		boundSurfaceHandle = 0;
+		var wasInFullScreen = fullScreenGrid.Children.Remove(protectedMediaView);
+		Children.Remove(protectedMediaView);
+		protectedMediaView = null;
 
 		if (!Children.Contains(mediaPlayerElement) && !fullScreenGrid.Children.Contains(mediaPlayerElement))
 		{
@@ -155,55 +101,8 @@ public partial class MauiMediaElement : Grid, IDisposable
 		}
 	}
 
-	/// <summary>Updates how the native video is scaled or cropped within the DRM surface.</summary>
-	internal void UpdateNativeAspect(Aspect aspect)
-	{
-		currentAspect = aspect;
-		drmVideoBox?.Stretch = GetStretch(aspect);
-	}
-
 	/// <summary>
-	/// Toggles the native video between fitting and filling the DRM surface, as the zoom button of
-	/// <see cref="MediaPlayerElement"/>'s transport controls does. Like that button, it leaves <see cref="Aspect"/> unchanged.
-	/// </summary>
-	internal void ToggleNativeZoom()
-	{
-		if (drmVideoBox is null)
-		{
-			return;
-		}
-
-		drmVideoBox.Stretch = drmVideoBox.Stretch is Microsoft.UI.Xaml.Media.Stretch.UniformToFill
-			? Microsoft.UI.Xaml.Media.Stretch.Uniform
-			: Microsoft.UI.Xaml.Media.Stretch.UniformToFill;
-	}
-
-	/// <summary>Sizes the video panel to the native backend's swap chain, the video's natural size.</summary>
-	internal void UpdateNativeVideoNaturalSize(int width, int height)
-	{
-		if (width <= 0 || height <= 0 || drmVideoPanel is null || drmVideoBox is null)
-		{
-			return;
-		}
-
-		drmVideoPanel.Width = width;
-		drmVideoPanel.Height = height;
-		drmVideoBox.Visibility = Microsoft.UI.Xaml.Visibility.Visible;
-	}
-
-	static Microsoft.UI.Xaml.Media.Stretch GetStretch(Aspect aspect) => aspect switch
-	{
-		Aspect.AspectFill => Microsoft.UI.Xaml.Media.Stretch.UniformToFill,
-		Aspect.Fill => Microsoft.UI.Xaml.Media.Stretch.Fill,
-		_ => Microsoft.UI.Xaml.Media.Stretch.Uniform,
-	};
-
-	// AspectFill makes the Viewbox larger than the host: clip it to the host
-	static void OnDrmHostSizeChanged(object sender, SizeChangedEventArgs e) =>
-		((UIElement)sender).Clip = new Microsoft.UI.Xaml.Media.RectangleGeometry { Rect = new(0, 0, e.NewSize.Width, e.NewSize.Height) };
-
-	/// <summary>
-	/// Toggles fullscreen mode. Called by the DRM transport overlay's fullscreen button.
+	/// Toggles full screen. An <see cref="IProtectedMediaPlayer"/> calls it from its transport controls.
 	/// </summary>
 	internal void ToggleFullScreen() => OnFullScreenButtonClick(this, new RoutedEventArgs());
 
@@ -240,7 +139,7 @@ public partial class MauiMediaElement : Grid, IDisposable
 
 		if (disposing)
 		{
-			CleanupNativePlayReady();
+			RemoveProtectedMediaView();
 
 			// The button is a XAML object: only Dispose(true) may touch it, Dispose(false) runs on the finalizer thread
 			if (customTransportControls?.FullScreenButton is not null)
@@ -351,14 +250,14 @@ public partial class MauiMediaElement : Grid, IDisposable
 	}
 
 	/// <summary>
-	/// Toggles full screen for the surface that is shown: the native DRM surface (<see cref="drmHost"/>) while
-	/// PlayReady plays, otherwise the standard <see cref="mediaPlayerElement"/>.
+	/// Toggles full screen for the view that is shown: the view of an <see cref="IProtectedMediaPlayer"/> while protected
+	/// media plays, otherwise <see cref="mediaPlayerElement"/>.
 	/// </summary>
 	void OnFullScreenButtonClick(object sender, RoutedEventArgs e)
 	{
 		var appWindow = GetAppWindowOfThisElement() ?? GetAppWindowForCurrentWindow();
 		var currentPage = GetCurrentPageOfWindow(appWindow);
-		FrameworkElement activeSurface = (FrameworkElement?)drmHost ?? mediaPlayerElement;
+		FrameworkElement activeSurface = protectedMediaView ?? mediaPlayerElement;
 
 		// The window can also enter or leave full screen without this button (F11, the app, the user), so the element and the navigation bar
 		// are only changed when they are not already as the new presenter needs them.

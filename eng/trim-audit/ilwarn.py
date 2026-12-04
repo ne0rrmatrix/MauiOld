@@ -60,7 +60,8 @@ import sys
 
 LINE = re.compile(
     r'^\s*(?:\d+(?::\d+)?>)?(?P<loc>.*?):\s+(?P<tool>Trim analysis |AOT analysis )?warning (?P<code>IL[234]\d{3}):\s*(?P<text>.*?)\s*(?:\[[^\]]*\])?\s*$')
-TOOLKIT_ASSEMBLIES = ('CommunityToolkit.Maui.Core', 'CommunityToolkit.Maui.Camera', 'CommunityToolkit.Maui.MediaElement', 'CommunityToolkit.Maui')
+TOOLKIT_ASSEMBLIES = ('CommunityToolkit.Maui.Core', 'CommunityToolkit.Maui.Camera', 'CommunityToolkit.Maui.MediaElement.PlayReady', 'CommunityToolkit.Maui.MediaElement',
+                      'CommunityToolkit.Maui')
 # Only the four toolkit packages: CommunityToolkit.Maui.Markup is a separate package, and the Sample's own code and MAUI's Binding(String, ...) are not toolkit APIs.
 TOOLKIT_API = re.compile(
     r"Using member '(CommunityToolkit\.Maui\.(?!Sample\b|DeviceTests\b|Markup\b)[^']+)' which has "
@@ -257,7 +258,7 @@ def toolkit_assembly_of(member, location, index):
 
 
 # Only the project's own obj folder or a non-obj source counts, so a clone under .../src/CommunityToolkit.Maui does not make the Sample's obj copy a toolkit one.
-TOOLKIT_SOURCE = re.compile(r'/src/CommunityToolkit\.Maui(?:\.Core|\.Camera|\.MediaElement)?/(?:obj/|(?!.*/obj/))')
+TOOLKIT_SOURCE = re.compile(r'/src/CommunityToolkit\.Maui(?:\.Core|\.Camera|\.MediaElement(?:\.PlayReady)?)?/(?:obj/|(?!.*/obj/))')
 # Roslyn names a generated file <base>/<generator assembly>/<generator type>/<hint>, so these folders hold code that the toolkit's own generators emit into an app.
 TOOLKIT_GENERATOR_FOLDERS = ('/CommunityToolkit.Maui.SourceGenerators/', '/CommunityToolkit.Maui.MediaElement.SourceGenerators/')
 TOOLKIT_GENERATOR_ASSEMBLIES = tuple(folder.strip('/') for folder in TOOLKIT_GENERATOR_FOLDERS)

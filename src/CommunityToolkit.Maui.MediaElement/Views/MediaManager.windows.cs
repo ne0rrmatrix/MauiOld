@@ -24,13 +24,9 @@ namespace CommunityToolkit.Maui.Core.Views;
 
 partial class MediaManager : IDisposable
 {
-	bool isUsingNativePlayReadyDrm;
-	PlayReadyNativePlayer? nativePlayReadyPlayer;
-	DrmTransportOverlay? drmTransportOverlay;
-	Microsoft.UI.Xaml.DispatcherTimer? nativeDrmPumpTimer;
-	PlayReadyNativeState lastNativeDrmState = PlayReadyNativeState.Idle;
-	bool nativeMediaOpenedFired;
-	long lastNativePositionMs;
+	// Protected (DRM) media plays in the player of an IProtectedMediaPlayerFactory (SetProtectedSource), not in the MediaPlayerElement
+	IProtectedMediaPlayer? protectedMediaPlayer;
+	ProtectedMediaPlayerHost? protectedMediaPlayerHost;
 
 	// States that allow changing position
 	readonly IReadOnlyList<MediaElementState> allowUpdatePositionStates =
@@ -85,7 +81,7 @@ partial class MediaManager : IDisposable
 	// not overwrite Failed.
 	volatile bool keepReportingFailed;
 
-	// Guards against late-arriving platform callbacks of the native PlayReady player after Dispose
+	// Guards against late-arriving platform callbacks, and reports of a protected media player, after Dispose
 	volatile bool isDisposed;
 
 	/// <summary>
@@ -150,9 +146,9 @@ partial class MediaManager : IDisposable
 			keepReportingStopped = isStopSettling = false;
 		}
 
-		if (isUsingNativePlayReadyDrm)
+		if (protectedMediaPlayer is not null)
 		{
-			nativePlayReadyPlayer?.Play();
+			protectedMediaPlayer.Play();
 		}
 		else
 		{
@@ -169,9 +165,9 @@ partial class MediaManager : IDisposable
 
 	protected virtual partial void PlatformPause()
 	{
-		if (isUsingNativePlayReadyDrm)
+		if (protectedMediaPlayer is not null)
 		{
-			nativePlayReadyPlayer?.Pause();
+			protectedMediaPlayer.Pause();
 		}
 		else
 		{
@@ -187,9 +183,10 @@ partial class MediaManager : IDisposable
 
 	protected virtual async partial Task PlatformSeek(TimeSpan position, CancellationToken token)
 	{
-		if (isUsingNativePlayReadyDrm)
+		if (protectedMediaPlayer is not null)
 		{
-			nativePlayReadyPlayer?.Seek(position);
+			token.ThrowIfCancellationRequested();
+			protectedMediaPlayer.Seek(position);
 			return;
 		}
 
@@ -252,12 +249,10 @@ partial class MediaManager : IDisposable
 
 	protected virtual partial void PlatformStop()
 	{
-		if (isUsingNativePlayReadyDrm)
+		if (protectedMediaPlayer is not null)
 		{
-			// Mirrors the non-DRM branch below: pause + rewind, not a full session teardown (that only happens
-			// when the source changes or the element is disposed — see CleanupNativePlayReadyDrm).
-			nativePlayReadyPlayer?.Pause();
-			nativePlayReadyPlayer?.Seek(TimeSpan.Zero);
+			// Pause and rewind, like the MediaPlayerElement below: the player stays until the source changes or the MediaElement is disposed
+			protectedMediaPlayer.Stop();
 			MediaElement.CurrentStateChanged(MediaElementState.Stopped);
 
 			if (displayActiveRequested)
@@ -303,11 +298,9 @@ partial class MediaManager : IDisposable
 
 	protected virtual partial void PlatformUpdateAspect()
 	{
-		if (isUsingNativePlayReadyDrm)
+		if (protectedMediaPlayer is not null)
 		{
-			// No native aspect/stretch export — the destination rectangle is scaled in managed code instead
-			// (see MauiMediaElement.UpdateNativeAspect).
-			mauiMediaElement?.UpdateNativeAspect(MediaElement.Aspect);
+			protectedMediaPlayer.SetAspect(MediaElement.Aspect);
 			return;
 		}
 
@@ -326,15 +319,15 @@ partial class MediaManager : IDisposable
 
 	protected virtual partial void PlatformUpdateSpeed()
 	{
-		if (isUsingNativePlayReadyDrm)
+		if (protectedMediaPlayer is not null)
 		{
 			if (IsZero<double>(MediaElement.Speed))
 			{
-				nativePlayReadyPlayer?.Pause();
+				protectedMediaPlayer.Pause();
 			}
 			else
 			{
-				nativePlayReadyPlayer?.SetRate(MediaElement.Speed);
+				protectedMediaPlayer.SetSpeed(MediaElement.Speed);
 			}
 			return;
 		}
@@ -372,8 +365,8 @@ partial class MediaManager : IDisposable
 
 	protected virtual partial void PlatformUpdatePosition()
 	{
-		// In native PlayReady DRM mode, position updates come from the snapshot poll loop (NativeDrmPumpTick)
-		if (isUsingNativePlayReadyDrm)
+		// A protected media player reports its position itself (IProtectedMediaPlayerHost.ReportPosition)
+		if (protectedMediaPlayer is not null)
 		{
 			return;
 		}
@@ -398,9 +391,9 @@ partial class MediaManager : IDisposable
 
 	protected virtual partial void PlatformUpdateVolume()
 	{
-		if (isUsingNativePlayReadyDrm)
+		if (protectedMediaPlayer is not null)
 		{
-			nativePlayReadyPlayer?.SetVolume(MediaElement.Volume);
+			protectedMediaPlayer.SetVolume(MediaElement.ShouldMute ? 0 : MediaElement.Volume);
 			return;
 		}
 
@@ -457,9 +450,9 @@ partial class MediaManager : IDisposable
 
 	protected virtual partial void PlatformUpdateShouldMute()
 	{
-		if (isUsingNativePlayReadyDrm)
+		if (protectedMediaPlayer is not null)
 		{
-			nativePlayReadyPlayer?.SetVolume(MediaElement.ShouldMute ? 0 : MediaElement.Volume);
+			protectedMediaPlayer.SetVolume(MediaElement.ShouldMute ? 0 : MediaElement.Volume);
 			return;
 		}
 
@@ -490,7 +483,7 @@ partial class MediaManager : IDisposable
 			return;
 		}
 
-		CleanupNativePlayReadyDrm();
+		CleanupProtectedMediaPlayer();
 
 		// The native states of a new source are reported as they come
 		lock (playbackStateLock)
@@ -571,6 +564,11 @@ partial class MediaManager : IDisposable
 
 	async ValueTask<bool> SetPlayerSource(MediaPlayerElement player, MediaSource source, int version)
 	{
+		if (source is UriMediaSource { DrmConfiguration: { Scheme: not DrmScheme.Unknown } drmConfiguration } protectedSource)
+		{
+			return await SetProtectedSource(player, protectedSource, drmConfiguration, version);
+		}
+
 		playerWasGivenMedia = true;
 
 		if (source is UriMediaSource uriMediaSource)
@@ -582,20 +580,6 @@ partial class MediaManager : IDisposable
 			}
 
 			var headers = uriMediaSource.HttpHeaders;
-			var drm = uriMediaSource.DrmConfiguration;
-
-			if (drm is { Scheme: DrmScheme.PlayReady, LicenseServerUrl: Uri licenseServerUrl })
-			{
-				MainThread.BeginInvokeOnMainThread(async () => await StartNativePlayReadyAsync(uri, licenseServerUrl, drm, headers));
-				return true;
-			}
-
-			if (drm is not null && drm.Scheme is not DrmScheme.Unknown)
-			{
-				// The native Windows backend only implements PlayReady. Widevine has no CDM outside a browser engine.
-				throw new NotSupportedException($"{drm.Scheme} is not supported on Windows. Only {nameof(DrmScheme.PlayReady)} is supported on this platform.");
-			}
-
 			if (headers.Count > 0)
 			{
 				await SetUriSourceWithHeaders(new Uri(uri), headers, version);
@@ -688,7 +672,7 @@ partial class MediaManager : IDisposable
 		{
 			isDisposed = true;
 
-			CleanupNativePlayReadyDrm();
+			CleanupProtectedMediaPlayer();
 			mauiMediaElement = null;
 
 			lock (sourceUpdateLock)
@@ -1165,202 +1149,149 @@ partial class MediaManager : IDisposable
 		MediaElement?.SeekCompleted();
 	}
 
-	async Task StartNativePlayReadyAsync(string manifestUrl, Uri licenseServerUrl, DrmConfiguration drm, IDictionary<string, string> segmentHeaders)
+	// MediaPlayerElement cannot render protected media: a player of the registered IProtectedMediaPlayerFactory (the
+	// CommunityToolkit.Maui.MediaElement.PlayReady package, for example) plays it and shows its own view in place of the MediaPlayerElement
+	async ValueTask<bool> SetProtectedSource(MediaPlayerElement player, UriMediaSource source, DrmConfiguration drmConfiguration, int version)
 	{
-		if (!PlayReadyNativePlayer.IsAvailable)
+		if (source.Uri is not Uri uri)
 		{
-			var message = "PlayReady is unavailable: the native component (FluentGpu.PlayReady.Native.dll) could not be loaded.";
-			MediaElement.MediaFailed(new MediaFailedEventArgs(message));
-			Logger?.LogError("{LogMessage}", message);
-			return;
+			return false;
 		}
 
-		DashManifest manifest;
-		try
+		var factory = MauiContext.Services.GetService<IProtectedMediaPlayerFactory>();
+		if (factory is null || !factory.CanPlay(drmConfiguration.Scheme))
 		{
-			// Deliberately NOT ConfigureAwait(false): everything after this line constructs/touches WinUI
-			// XAML objects (DrmTransportOverlay : MediaTransportControls, DispatcherTimer, MauiMediaElement's
-			// DirectComposition/HWND calls), which are UI-thread/STA-affine WinRT COM activations. Resuming on a
-			// thread-pool thread here throws a COMException out of MediaTransportControls' native factory.
-			using var manifestHttpClient = new System.Net.Http.HttpClient();
-			manifest = await DashManifest.LoadAsync(new Uri(manifestUrl), manifestHttpClient);
-		}
-		catch (Exception ex)
-		{
-			var message = $"Failed to parse DASH manifest '{manifestUrl}': {ex.Message}";
-			MediaElement.MediaFailed(new MediaFailedEventArgs(message));
-			Logger?.LogError("{LogMessage}", message);
-			return;
+			throw new NotSupportedException($"{drmConfiguration.Scheme} is not supported: no {nameof(IProtectedMediaPlayerFactory)} that plays it is registered. "
+				+ "For PlayReady, install CommunityToolkit.Maui.MediaElement.PlayReady and call UseMauiCommunityToolkitMediaElementPlayReady.");
 		}
 
-		isUsingNativePlayReadyDrm = true;
-		nativeMediaOpenedFired = false;
-		lastNativeDrmState = PlayReadyNativeState.Idle;
-		lastNativePositionMs = 0;
-
-		drmTransportOverlay = new DrmTransportOverlay();
-		WireDrmTransportOverlayEvents(drmTransportOverlay);
-		mauiMediaElement?.SwapToNativePlayReady(drmTransportOverlay);
-		mauiMediaElement?.UpdateNativeAspect(MediaElement.Aspect);
+		// The previous media leaves the MediaPlayerElement, whose place the protected player's view takes
+		ClearSource(player);
 
 		MediaElement.CurrentStateChanged(MediaElementState.Opening);
 
-		nativePlayReadyPlayer = new PlayReadyNativePlayer();
-		nativePlayReadyPlayer.Start(new PlayReadyOpenRequest
+		var host = new ProtectedMediaPlayerHost(this);
+		var request = new ProtectedMediaRequest(uri, drmConfiguration, new Dictionary<string, string>(source.HttpHeaders));
+		IProtectedMediaPlayer newPlayer;
+		try
 		{
-			InitUrl = manifest.Video.InitUrl.ToString(),
-			SegmentBaseUrl = manifest.Video.SegmentBaseUrl,
-			SegmentPrefix = manifest.Video.SegmentPrefix,
-			SegmentSuffix = manifest.Video.SegmentSuffix,
-			StartNumber = manifest.Video.StartNumber,
-			SegmentCount = manifest.Video.SegmentCount,
-			AudioInitUrl = manifest.Audio.InitUrl.ToString(),
-			AudioSegmentBaseUrl = manifest.Audio.SegmentBaseUrl,
-			AudioSegmentPrefix = manifest.Audio.SegmentPrefix,
-			AudioSegmentSuffix = manifest.Audio.SegmentSuffix,
-			LicenseServerUrl = licenseServerUrl,
-			LicenseRequestHeaders = drm.LicenseRequestHeaders,
-			SegmentRequestHeaders = segmentHeaders,
-		});
+			newPlayer = await factory.CreateAsync(request, host, CancellationToken.None);
+		}
+		catch
+		{
+			host.Detach();
+			throw;
+		}
 
-		nativeDrmPumpTimer = new Microsoft.UI.Xaml.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
-		nativeDrmPumpTimer.Tick += (_, _) => NativeDrmPumpTick();
-		nativeDrmPumpTimer.Start();
+		// A newer source update (or Dispose) started while the player opened: that one applies its source
+		if (!IsCurrentSourceUpdate(version) || isDisposed)
+		{
+			host.Detach();
+			newPlayer.Dispose();
+			return true;
+		}
+
+		protectedMediaPlayer = newPlayer;
+		protectedMediaPlayerHost = host;
+
+		mauiMediaElement?.ShowProtectedMediaView(newPlayer.View);
+		newPlayer.SetAspect(MediaElement.Aspect);
+		newPlayer.SetVolume(MediaElement.ShouldMute ? 0 : MediaElement.Volume);
+
+		return true;
 	}
 
-	void NativeDrmPumpTick()
+	void CleanupProtectedMediaPlayer()
 	{
-		if (isDisposed || nativePlayReadyPlayer is null)
+		if (protectedMediaPlayer is null)
 		{
 			return;
 		}
 
-		if (!nativePlayReadyPlayer.TryGetSnapshot(out var snapshot))
-		{
-			return;
-		}
+		protectedMediaPlayerHost?.Detach();
+		protectedMediaPlayerHost = null;
 
-		// Bind content BEFORE reporting the natural size: UpdateNativeVideoNaturalSize triggers a reposition that
-		// sets a scale transform on the DComp visual, and on the very first tick with real data both of these
-		// fire together — try content-then-transform first in case SetTransform is order-sensitive relative to
-		// SetContent on some driver/OS combination (unconfirmed; see the raw HRESULT this now logs either way).
-		if (snapshot.Handle != 0)
-		{
-			mauiMediaElement?.BindNativeSurface(snapshot.Handle);
-		}
+		protectedMediaPlayer.Dispose();
+		protectedMediaPlayer = null;
 
-		if (snapshot.Width > 0 && snapshot.Height > 0)
-		{
-			mauiMediaElement?.UpdateNativeVideoNaturalSize(snapshot.Width, snapshot.Height);
-		}
-
-		if (!nativeMediaOpenedFired && snapshot.Width > 0 && snapshot.Height > 0)
-		{
-			nativeMediaOpenedFired = true;
-			MediaElement.MediaWidth = snapshot.Width;
-			MediaElement.MediaHeight = snapshot.Height;
-			MediaElement.Duration = TimeSpan.FromMilliseconds(snapshot.DurationMs);
-			MediaElement.MediaOpened();
-		}
-
-		lastNativePositionMs = snapshot.PositionMs;
-		MediaElement.Position = TimeSpan.FromMilliseconds(snapshot.PositionMs);
-		if (snapshot.DurationMs > 0)
-		{
-			MediaElement.Duration = TimeSpan.FromMilliseconds(snapshot.DurationMs);
-		}
-		drmTransportOverlay?.UpdatePosition(TimeSpan.FromMilliseconds(snapshot.PositionMs));
-		drmTransportOverlay?.UpdateDuration(TimeSpan.FromMilliseconds(snapshot.DurationMs));
-
-		var nativeState = (PlayReadyNativeState)snapshot.State;
-		if (nativeState == lastNativeDrmState)
-		{
-			return;
-		}
-		lastNativeDrmState = nativeState;
-
-		switch (nativeState)
-		{
-			case PlayReadyNativeState.Loading:
-				MediaElement.CurrentStateChanged(MediaElementState.Opening);
-				break;
-
-			case PlayReadyNativeState.Playing:
-				MediaElement.CurrentStateChanged(MediaElementState.Playing);
-				drmTransportOverlay?.UpdateIsPlaying(true);
-				break;
-
-			case PlayReadyNativeState.Paused:
-				MediaElement.CurrentStateChanged(MediaElementState.Paused);
-				drmTransportOverlay?.UpdateIsPlaying(false);
-				break;
-
-			case PlayReadyNativeState.Stopped:
-				MediaElement.CurrentStateChanged(MediaElementState.Stopped);
-				drmTransportOverlay?.UpdateIsPlaying(false);
-				break;
-
-			case PlayReadyNativeState.Ended:
-				drmTransportOverlay?.UpdateIsPlaying(false);
-				MediaElement.MediaEnded();
-				break;
-
-			case PlayReadyNativeState.Error:
-				nativeDrmPumpTimer?.Stop();
-				var errorMessage = nativePlayReadyPlayer.LastLicenseError
-					?? $"Native PlayReady backend failed (0x{unchecked((uint)snapshot.ErrorHr):X8}). " +
-					   "See %LOCALAPPDATA%\\CommunityToolkit.Maui\\PlayReady\\desktop-playready.log.";
-				MediaElement.MediaFailed(new MediaFailedEventArgs(errorMessage));
-				Logger?.LogError("{LogMessage}", errorMessage);
-				break;
-		}
+		mauiMediaElement?.RemoveProtectedMediaView();
 	}
 
-	void WireDrmTransportOverlayEvents(DrmTransportOverlay overlay)
+	// What a protected media player reports reaches the MediaElement only while the player is the current one
+	sealed class ProtectedMediaPlayerHost(MediaManager manager) : IProtectedMediaPlayerHost
 	{
-		overlay.PlayRequested += (s, e) => nativePlayReadyPlayer?.Play();
-		overlay.PauseRequested += (s, e) => nativePlayReadyPlayer?.Pause();
-		overlay.SeekRequested += (s, seconds) => nativePlayReadyPlayer?.Seek(TimeSpan.FromSeconds(seconds));
-		overlay.VolumeChanged += (s, volume) =>
-		{
-			nativePlayReadyPlayer?.SetVolume(volume);
-			MediaElement.Volume = volume;
-		};
-		overlay.MuteChanged += (s, muted) =>
-		{
-			nativePlayReadyPlayer?.SetVolume(muted ? 0 : MediaElement.Volume);
-			MediaElement.ShouldMute = muted;
-		};
-		overlay.FullScreenRequested += (s, e) => mauiMediaElement?.ToggleFullScreen();
-		overlay.ZoomRequested += (s, e) => mauiMediaElement?.ToggleNativeZoom();
-		overlay.SkipBackwardRequested += (s, seconds) => SeekNativeRelative(-seconds);
-		overlay.SkipForwardRequested += (s, seconds) => SeekNativeRelative(seconds);
-	}
+		bool isDetached;
 
-	void SeekNativeRelative(double seconds)
-	{
-		var targetMs = Math.Max(0, lastNativePositionMs + (long)(seconds * 1000));
-		nativePlayReadyPlayer?.Seek(TimeSpan.FromMilliseconds(targetMs));
-	}
+		public Microsoft.UI.Xaml.Style? TransportControlsStyle => manager.mauiMediaElement?.TransportControlsStyle;
 
-	void CleanupNativePlayReadyDrm()
-	{
-		if (!isUsingNativePlayReadyDrm && nativePlayReadyPlayer is null && drmTransportOverlay is null)
+		IMediaElement? MediaElement => isDetached || manager.isDisposed ? null : manager.MediaElement;
+
+		public void Detach() => isDetached = true;
+
+		public void ReportStateChanged(MediaElementState state) => MediaElement?.CurrentStateChanged(state);
+
+		public void ReportMediaOpened(int width, int height, TimeSpan duration)
 		{
-			return;
+			if (MediaElement is not IMediaElement mediaElement)
+			{
+				return;
+			}
+
+			mediaElement.MediaWidth = width;
+			mediaElement.MediaHeight = height;
+			mediaElement.Duration = duration;
+			mediaElement.MediaOpened();
 		}
 
-		nativeDrmPumpTimer?.Stop();
-		nativeDrmPumpTimer = null;
+		public void ReportPosition(TimeSpan position, TimeSpan duration)
+		{
+			if (MediaElement is not IMediaElement mediaElement)
+			{
+				return;
+			}
 
-		nativePlayReadyPlayer?.Dispose();
-		nativePlayReadyPlayer = null;
+			mediaElement.Position = position;
+			if (duration > TimeSpan.Zero)
+			{
+				mediaElement.Duration = duration;
+			}
+		}
 
-		mauiMediaElement?.CleanupNativePlayReady();
-		drmTransportOverlay = null;
+		public void ReportMediaEnded() => MediaElement?.MediaEnded();
 
-		isUsingNativePlayReadyDrm = false;
-		nativeMediaOpenedFired = false;
-		lastNativeDrmState = PlayReadyNativeState.Idle;
+		public void ReportMediaFailed(string message)
+		{
+			if (MediaElement is not IMediaElement mediaElement)
+			{
+				return;
+			}
+
+			mediaElement.MediaFailed(new MediaFailedEventArgs(message));
+			manager.Logger.LogError("{LogMessage}", message);
+		}
+
+		public void ReportVolumeChanged(double volume)
+		{
+			if (MediaElement is IMediaElement mediaElement)
+			{
+				mediaElement.Volume = volume;
+			}
+		}
+
+		public void ReportMuteChanged(bool isMuted)
+		{
+			if (MediaElement is IMediaElement mediaElement)
+			{
+				mediaElement.ShouldMute = isMuted;
+			}
+		}
+
+		public void ToggleFullScreen()
+		{
+			if (MediaElement is not null)
+			{
+				manager.mauiMediaElement?.ToggleFullScreen();
+			}
+		}
 	}
 }
