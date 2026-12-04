@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Builds FluentGpu.PlayReady.Native.dll — the in-process Win32 native DLL (PlayReadyNative.cpp + CencMediaSource.h,
-  vendored from christosk92/fluent-gpu, MIT licensed) that CommunityToolkit.Maui.MediaElement's Windows PlayReady
-  backend (Drm/PlayReadyNativePlayer.windows.cs) P/Invokes into. Built for x64 and ARM64 explicitly (see the
-  BuildPlayReadyNativeDll target in the parent .csproj) — a vcxproj's Platform axis doesn't line up with the
-  managed project's AnyCPU build, so it is never built by simply tracking whatever platform the csproj targets.
+  Builds FluentGpu.PlayReady.Native.dll: the in-process Win32 native DLL (PlayReadyNative.cpp + CencMediaSource.h,
+  adapted from christosk92/fluent-gpu, MIT licensed) that CommunityToolkit.Maui.MediaElement.PlayReady's
+  PlayReadyNativePlayer.windows.cs P/Invokes into. Built for x64 and ARM64 explicitly (see the BuildPlayReadyNative
+  target in the parent .csproj): a vcxproj's Platform axis doesn't line up with the managed project's AnyCPU build,
+  so it is never built by simply tracking whatever platform the csproj targets.
 -->
 <Project DefaultTargets="Build" ToolsVersion="17.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
@@ -62,8 +62,7 @@
     <ClCompile>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <ExceptionHandling>Sync</ExceptionHandling>
-      <PreprocessorDefinitions>WIN32;_UNICODE;UNICODE;FG_UWP;FG_WIN32_PMP;FG_DESKTOP_DLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>$(MSBuildProjectDirectory)\generated;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>WIN32;_UNICODE;UNICODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <SDLCheck>true</SDLCheck>
       <ConformanceMode>true</ConformanceMode>
     </ClCompile>
