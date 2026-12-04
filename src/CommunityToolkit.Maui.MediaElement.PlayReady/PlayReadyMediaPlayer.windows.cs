@@ -166,7 +166,7 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 				snapshotTimer.Stop();
 				host.ReportMediaFailed(nativePlayer.LastLicenseError
 					?? $"The native PlayReady component failed (0x{unchecked((uint)snapshot.ErrorHr):X8}). "
-					+ @"See %LOCALAPPDATA%\CommunityToolkit.Maui\PlayReady\desktop-playready.log.");
+					+ "The component writes its diagnostics to the debugger output.");
 				break;
 		}
 	}
