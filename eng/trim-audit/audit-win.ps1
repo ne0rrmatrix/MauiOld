@@ -8,7 +8,7 @@
     can choose, then runs `ilwarn.py gate`, which fails on toolkit and toolkit-api warnings that allow.tsv does not list.
 
     One command per leg: -Repo packs a checkout first (into <OutRoot>\feed); -Feed uses the nupkgs that a CI pack step left in a folder
-    (the four libraries, one version each, other files are ignored). Then it publishes the Sample (unpackaged, self-contained) in Release
+    (the five libraries, one version each, other files are ignored). Then it publishes the Sample (unpackaged, self-contained) in Release
     against those nupkgs instead of the toolkit projects, with the variant's trim settings (Directory.Build.targets), into
     <OutRoot>\windows-<Variant>\: publish\ (the app), build.binlog, build.log, warnings.log, assets.json (the restore's project.assets.json),
     linked-sizes.txt, result.json, assets-check.txt, warnings-unique.tsv, warnings-summary.txt, warnings-counts.json, gate-output.txt (the gate's

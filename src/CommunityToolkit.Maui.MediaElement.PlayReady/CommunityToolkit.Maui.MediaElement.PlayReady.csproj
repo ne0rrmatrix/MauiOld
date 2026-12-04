@@ -49,6 +49,7 @@
 
   <ItemGroup>
     <None Include="..\..\build\nuget.png" PackagePath="icon.png" Pack="true" />
+    <None Include="ReadMe.txt" Pack="true" PackagePath="." />
     <!-- The native component is adapted from fluent-gpu (MIT); its notice ships with it -->
     <None Include="Native\PlayReadyNative\LICENSE-fluent-gpu.txt" PackagePath="LICENSE-fluent-gpu.txt" Pack="true" />
   </ItemGroup>

@@ -186,7 +186,23 @@ partial class MediaManager : IDisposable
 		if (protectedMediaPlayer is not null)
 		{
 			token.ThrowIfCancellationRequested();
-			protectedMediaPlayer.Seek(position);
+
+			// IProtectedMediaPlayer is called on the UI thread, and Seek can be called on any thread
+			if (Dispatcher.IsDispatchRequired)
+			{
+				await Dispatcher.DispatchAsync(() =>
+				{
+					if (!token.IsCancellationRequested)
+					{
+						SeekProtectedMediaPlayer(position);
+					}
+				}).WaitAsync(token);
+			}
+			else
+			{
+				SeekProtectedMediaPlayer(position);
+			}
+
 			return;
 		}
 
@@ -1199,6 +1215,19 @@ partial class MediaManager : IDisposable
 		newPlayer.SetVolume(MediaElement.ShouldMute ? 0 : MediaElement.Volume);
 
 		return true;
+	}
+
+	// IProtectedMediaPlayer reports no seek completion, so a seek it has taken counts as complete (the MediaPlayer reports its own seeks:
+	// OnPlaybackSessionSeekCompleted). A queued seek finds no player once the source has changed.
+	void SeekProtectedMediaPlayer(TimeSpan position)
+	{
+		if (protectedMediaPlayer is null)
+		{
+			return;
+		}
+
+		protectedMediaPlayer.Seek(position);
+		MediaElement.SeekCompleted();
 	}
 
 	void CleanupProtectedMediaPlayer()

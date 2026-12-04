@@ -62,7 +62,7 @@ LINE = re.compile(
     r'^\s*(?:\d+(?::\d+)?>)?(?P<loc>.*?):\s+(?P<tool>Trim analysis |AOT analysis )?warning (?P<code>IL[234]\d{3}):\s*(?P<text>.*?)\s*(?:\[[^\]]*\])?\s*$')
 TOOLKIT_ASSEMBLIES = ('CommunityToolkit.Maui.Core', 'CommunityToolkit.Maui.Camera', 'CommunityToolkit.Maui.MediaElement.PlayReady', 'CommunityToolkit.Maui.MediaElement',
                       'CommunityToolkit.Maui')
-# Only the four toolkit packages: CommunityToolkit.Maui.Markup is a separate package, and the Sample's own code and MAUI's Binding(String, ...) are not toolkit APIs.
+# Only the five toolkit packages: CommunityToolkit.Maui.Markup is a separate package, and the Sample's own code and MAUI's Binding(String, ...) are not toolkit APIs.
 TOOLKIT_API = re.compile(
     r"Using member '(CommunityToolkit\.Maui\.(?!Sample\b|DeviceTests\b|Markup\b)[^']+)' which has "
     r"'Requires(?:UnreferencedCode|DynamicCode|AssemblyFiles)Attribute'")
@@ -183,7 +183,7 @@ def top_level_type_names(dll):
 
 
 def toolkit_type_index(packages_dirs):
-    """(type full name -> toolkit assembly, DLL path -> number of top-level types it defines) over every target framework of the four DLLs.
+    """(type full name -> toolkit assembly, DLL path -> number of top-level types it defines) over every target framework of the five DLLs.
     A DLL that cannot be read counts 0, and summarize and the gate treat that as a broken reader."""
     types, counts = {}, {}
     for root in packages_dirs:

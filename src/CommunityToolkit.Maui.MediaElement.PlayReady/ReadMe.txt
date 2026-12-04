@@ -1,0 +1,85 @@
+.NET MAUI Community Toolkit MediaElement PlayReady
+
+Plays PlayReady-protected DASH media in MediaElement on Windows. On Windows, MediaElement shows its media in a MediaPlayerElement, which cannot render protected media, so this package plays it with the PlayReady CDM of Media Foundation and shows the video, with its own transport controls, in place of the MediaPlayerElement.
+
+On Android, iOS and Mac Catalyst the package does nothing: MediaElement plays protected media there by itself.
+
+## Initializing
+
+Call `UseMauiCommunityToolkitMediaElementPlayReady` after `UseMauiCommunityToolkitMediaElement` in your `MauiProgram.cs` file:
+
+```csharp
+using CommunityToolkit.Maui;
+
+public static class MauiProgram
+{
+	public static MauiApp CreateMauiApp()
+	{
+		var builder = MauiApp.CreateBuilder();
+		builder
+			.UseMauiApp<App>()
+			.UseMauiCommunityToolkitMediaElement(isAndroidForegroundServiceEnabled: false)
+			// Plays PlayReady-protected media on Windows
+			.UseMauiCommunityToolkitMediaElementPlayReady();
+
+		return builder.Build();
+	}
+}
+```
+
+Without it, a PlayReady source on Windows raises MediaFailed with a message that names this package.
+
+## Playing protected media
+
+Give the MediaElement a `UriMediaSource` whose `DrmConfiguration` has the PlayReady scheme and the URL of the license server:
+
+```csharp
+using CommunityToolkit.Maui.Core;
+using CommunityToolkit.Maui.Views;
+
+var drmConfiguration = new DrmConfiguration
+{
+	Scheme = DrmScheme.PlayReady,
+	LicenseServerUrl = new Uri("https://license.example.com/playready"),
+};
+
+// Sent with every license request, for example the token of your DRM provider
+drmConfiguration.LicenseRequestHeaders["X-AxDRM-Message"] = licenseToken;
+
+var source = new UriMediaSource
+{
+	Uri = new Uri("https://media.example.com/video/manifest.mpd"),
+	DrmConfiguration = drmConfiguration,
+};
+
+// Sent with the request for the manifest and with every segment request
+source.HttpHeaders["Authorization"] = "Bearer " + accessToken;
+
+mediaElement.Source = source;
+```
+
+Play, Pause, Stop, SeekTo, Speed, Volume, ShouldMute and Aspect work as they do for other media, and MediaElement reports the state, position, duration and size of the video, MediaOpened, MediaEnded and MediaFailed.
+
+## Requirements
+
+- Windows 10 version 1809 (10.0.17763) or later, x64 or ARM64. The PlayReady CDM is part of Windows; the N editions need the Media Feature Pack.
+- Apps that use the package from NuGet need nothing else. Building the package from source needs Visual Studio 2022 or later with the "Desktop development with C++" workload, which builds its native component; without it the build fails with CTMPLAYREADY001.
+
+## Limitations
+
+- One protected video plays at a time in a process: the native PlayReady session is process-wide, and protected media that opens stops the protected media that was playing.
+- Only DASH manifests whose SegmentTemplate uses `$Number$` (with a SegmentTimeline or a duration) are supported, and only their first Period. The video Representation with the lowest bandwidth plays, with the first audio Representation; there is no adaptive bitrate switching. HLS and Smooth Streaming are not supported.
+- Licenses are requested as persistent licenses, and kept in %LOCALAPPDATA%\CommunityToolkit.Maui\PlayReady.
+- It has been tested with the PlayReady test vectors of Axinom.
+
+## Third-party notice
+
+The native component is adapted from fluent-gpu by Christos Karapasias, under the MIT License. Its notice is in the package, in LICENSE-fluent-gpu.txt.
+
+## Further information
+
+For more information please visit:
+
+- Our documentation site: https://docs.microsoft.com/dotnet/communitytoolkit/maui
+
+- Our GitHub repository: https://github.com/CommunityToolkit/Maui
