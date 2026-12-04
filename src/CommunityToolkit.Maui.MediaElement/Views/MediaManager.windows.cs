@@ -658,17 +658,6 @@ partial class MediaManager : IDisposable
 		throw new NotSupportedException($"{source.GetType().FullName} is not yet supported for {nameof(MediaElement.Source)}");
 	}
 
-	protected virtual partial void PlatformUpdateDrmConfiguration()
-	{
-		// On Apple platforms, DRM configuration is applied at source creation time.
-		// If DRM config changes dynamically, re-run PlatformUpdateSource to rebuild
-		// the AVAsset with the new FairPlay resource loader delegate.
-		if (Player is not null && MediaElement.Source is UriMediaSource)
-		{
-			_ = PlatformUpdateSource();
-		}
-	}
-
 	protected virtual partial void PlatformUpdateShouldLoopPlayback()
 	{
 		if (Player is null)

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
+using Android.App;
 using Android.Content;
 using Android.Util;
 using Android.Views;
@@ -56,26 +57,6 @@ public partial class MediaManager : Java.Lang.Object, IPlayerListener
 	/// The platform native counterpart of <see cref="MediaElement"/>.
 	/// </summary>
 	protected PlayerView? PlayerView { get; set; }
-
-	/// <summary>
-	/// Tracks changes in the media being played, such as audio, video, and text tracks.
-	/// </summary>
-	/// <param name="tracks">The tracks that have changed.</param>
-	public void OnTracksChanged(Tracks? tracks)
-	{
-		if (tracks is null || tracks.IsEmpty)
-		{
-			return;
-		}
-		if (tracks.IsTypeSupported(C.TrackTypeText))
-		{
-			PlayerView?.SetShowSubtitleButton(true);
-		}
-		else
-		{
-			PlayerView?.SetShowSubtitleButton(false);
-		}
-	}
 
 	/// <summary>
 	/// Occurs when ExoPlayer changes the playback parameters.
@@ -174,33 +155,8 @@ public partial class MediaManager : Java.Lang.Object, IPlayerListener
 	[MemberNotNull(nameof(Player), nameof(PlayerView), nameof(session))]
 	public (PlatformMediaElement platformView, PlayerView PlayerView) CreatePlatformView(AndroidViewType androidViewType, bool isAndroidServiceEnabled)
 	{
-		var audioAttribute = new AndroidX.Media3.Common.AudioAttributes.Builder()?
-			.SetContentType(C.AudioContentTypeMusic)?
-			.SetUsage(C.UsageMedia)?
-			.Build();
-		var context = MauiContext.Context ?? throw new InvalidOperationException("MauiContext.Context cannot be null");
-		var trackSelector = new AndroidX.Media3.ExoPlayer.TrackSelection.DefaultTrackSelector(context);
-		var trackSelectionParameters = trackSelector.BuildUponParameters()?
-			.SetPreferredAudioLanguage(C.LanguageUndetermined)?
-			.SetPreferredTextLanguage(C.LanguageUndetermined)?
-			.SetIgnoredTextSelectionFlags(C.SelectionFlagAutoselect);
-		trackSelector.SetParameters((AndroidX.Media3.ExoPlayer.TrackSelection.DefaultTrackSelector.Parameters.Builder?)trackSelectionParameters);
-
-		var loadControlBuilder = new DefaultLoadControl.Builder();
-		loadControlBuilder.SetBufferDurationsMs(
-			minBufferMs: 15000,
-			maxBufferMs: 50000,
-			bufferForPlaybackMs: 2500,
-			bufferForPlaybackAfterRebufferMs: 5000);
-
-		var builder = new ExoPlayerBuilder(context) ?? throw new InvalidOperationException("ExoPlayerBuilder returned null");
-		builder.SetTrackSelector(trackSelector);
-		builder.SetAudioAttributes(audioAttribute, true);
-		builder.SetHandleAudioBecomingNoisy(true);
-		builder.SetLoadControl(loadControlBuilder.Build());
-		Player = builder.Build() ?? throw new InvalidOperationException("ExoPlayerBuilder.Build() returned null");
+		Player = new ExoPlayerBuilder(MauiContext.Context).Build() ?? throw new InvalidOperationException("Player cannot be null");
 		Player.AddListener(this);
-		
 		this.isAndroidForegroundServiceEnabled = isAndroidServiceEnabled;
 		if (androidViewType is AndroidViewType.SurfaceView)
 		{
@@ -238,11 +194,10 @@ public partial class MediaManager : Java.Lang.Object, IPlayerListener
 			throw new NotSupportedException($"{androidViewType} is not yet supported");
 		}
 
-		var mediaSessionBuilder = new MediaSession.Builder(context, Player);
-		mediaSessionBuilder.SetId(Convert.ToBase64String(Guid.NewGuid().ToByteArray())[..8]);
-		mediaSessionBuilder.SetBitmapLoader(new DataSourceBitmapLoader(context));
-		session = mediaSessionBuilder.Build() ?? throw new InvalidOperationException("MediaSession.Builder.Build() returned null");
-		
+		var mediaSession = new MediaSession.Builder(Platform.AppContext, Player);
+		mediaSession.SetId(Convert.ToBase64String(Guid.NewGuid().ToByteArray())[..8]);
+
+		session ??= mediaSession.Build() ?? throw new InvalidOperationException("Session cannot be null");
 		ArgumentNullException.ThrowIfNull(session.Id);
 
 		return (Player, PlayerView);
@@ -465,6 +420,10 @@ public partial class MediaManager : Java.Lang.Object, IPlayerListener
 	}
 
 	public void OnTrackSelectionParametersChanged(TrackSelectionParameters? trackSelectionParameters)
+	{
+	}
+
+	public void OnTracksChanged(Tracks? tracks)
 	{
 	}
 
@@ -848,17 +807,6 @@ public partial class MediaManager : Java.Lang.Object, IPlayerListener
 		Player.RepeatMode = MediaElement.ShouldLoopPlayback ? RepeatModeUtil.RepeatToggleModeOne : RepeatModeUtil.RepeatToggleModeNone;
 	}
 
-	protected virtual async partial void PlatformUpdateDrmConfiguration()
-	{
-		// On Android, DRM configuration is embedded in the MediaItem at source-set time.
-		// If DRM configuration changes while the same source is playing,
-		// re-run PlatformUpdateSource to rebuild the MediaItem with the new DRM settings.
-		if (Player is not null && MediaElement.Source is UriMediaSource)
-		{
-			await PlatformUpdateSource();
-		}
-	}
-
 	protected override void Dispose(bool disposing)
 	{
 		base.Dispose(disposing);
@@ -1132,36 +1080,31 @@ public partial class MediaManager : Java.Lang.Object, IPlayerListener
 		var data = await GetBytesFromMetadataArtworkUrl(MediaElement.MetadataArtworkUrl, cancellationToken).ConfigureAwait(true);
 		if (data is not null && data.Length > 0)
 		{
-			mediaMetaData.SetArtworkData(data, (Java.Lang.Integer)(Java.Lang.Object)MediaMetadata.PictureTypeFrontCover);
+			mediaMetaData.SetArtworkData(data, (Java.Lang.Integer)MediaMetadata.PictureTypeFrontCover);
 		}
 
 		var mediaItem = new MediaItem.Builder();
 		mediaItem.SetUri(url);
 		mediaItem.SetMediaId(url);
 
-		// Configure DRM if the source has a DrmConfiguration
-		if (MediaElement.Source is UriMediaSource { DrmConfiguration: { } drmConfig, DrmConfiguration.Scheme: not DrmScheme.Unknown })
+		// A source with a DRM scheme that Media3 supports gets its license server and request headers
+		if (MediaElement.Source is UriMediaSource { DrmConfiguration: DrmConfiguration { Scheme: not DrmScheme.Unknown } drmConfig }
+			&& DrmHelper.ToMedia3Uuid(drmConfig.Scheme) is Java.Util.UUID schemeUuid)
 		{
-			var schemeUuid = DrmHelper.ToMedia3Uuid(drmConfig.Scheme);
-			if (schemeUuid is not null)
+			var drmConfigBuilder = new MediaItem.DrmConfiguration.Builder(schemeUuid);
+
+			if (drmConfig.LicenseServerUrl is not null)
 			{
-				var drmConfigBuilder = new MediaItem.DrmConfiguration.Builder(schemeUuid);
-
-				if (drmConfig.LicenseServerUrl is not null)
-				{
-					drmConfigBuilder.SetLicenseUri(drmConfig.LicenseServerUrl.AbsoluteUri);
-				}
-
-				if (drmConfig.LicenseRequestHeaders.Count > 0)
-				{
-					drmConfigBuilder.SetLicenseRequestHeaders(
-						new Dictionary<string, string>(drmConfig.LicenseRequestHeaders));
-				}
-
-				mediaItem.SetDrmConfiguration(drmConfigBuilder.Build());
+				drmConfigBuilder.SetLicenseUri(drmConfig.LicenseServerUrl.AbsoluteUri);
 			}
-		}
 
+			if (drmConfig.LicenseRequestHeaders.Count > 0)
+			{
+				drmConfigBuilder.SetLicenseRequestHeaders(new Dictionary<string, string>(drmConfig.LicenseRequestHeaders));
+			}
+
+			mediaItem.SetDrmConfiguration(drmConfigBuilder.Build());
+		}
 		mediaItem.SetMediaMetadata(mediaMetaData.Build());
 
 		return mediaItem;
@@ -1175,7 +1118,7 @@ public partial class MediaManager : Java.Lang.Object, IPlayerListener
 		var data = await GetBytesFromMetadataArtworkUrl(MediaElement.MetadataArtworkUrl, cancellationToken).ConfigureAwait(true);
 		if (data is not null && data.Length > 0)
 		{
-			mediaMetaData.SetArtworkData(data, (Java.Lang.Integer)(Java.Lang.Object)MediaMetadata.PictureTypeFrontCover);
+			mediaMetaData.SetArtworkData(data, (Java.Lang.Integer)MediaMetadata.PictureTypeFrontCover);
 		}
 
 		// Create MediaItem with metadata

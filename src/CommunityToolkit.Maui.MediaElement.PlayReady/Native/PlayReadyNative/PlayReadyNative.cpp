@@ -272,11 +272,15 @@ static void WriteCoord(const char* kind, uint64_t pid, uint64_t handle, int w, i
       << "W=" << w << "\r\n"
       << "H=" << h << "\r\n"
       << "STATE=" << state << "\r\n";
+#ifndef FG_DESKTOP_DLL
+    // The coord file is for the cross-process helper's poll loop. The desktop DLL publishes the same values in its snapshot (below), so it
+    // writes no file.
     std::string text = v.str();
     // Write atomically-ish: temp then rename would be ideal, but a truncating write is fine for our poll loop.
     std::ofstream f(g_coordPath, std::ios::binary | std::ios::trunc);
     f.write(text.data(), (std::streamsize)text.size());
     f.close();
+#endif
     LogLine(std::string("[coord] ") + kind + " pid=" + std::to_string(pid) + " handle=" + std::to_string(handle) +
             " " + std::to_string(w) + "x" + std::to_string(h) + " state=" + state);
 #ifdef FG_DESKTOP_DLL
@@ -2949,9 +2953,9 @@ extern "C" __declspec(dllexport) int __stdcall FgPlayReadyRunEx(const wchar_t* b
     std::wstring root = (baseDir && *baseDir) ? baseDir : DefaultDir();
     CreateDirectoryW(root.c_str(), nullptr);
     g_coordPath = root + L"\\desktop-coord.txt";
-    g_logPath = root + L"\\desktop-playready.log";
+    // A library writes no files of its own: the log goes only to OutputDebugString and stderr (LogLine skips an empty path)
+    g_logPath.clear();
     g_stopPath.clear(); g_evtPath.clear(); g_cmdPath.clear();
-    { std::ofstream f(g_logPath, std::ios::binary | std::ios::trunc); }
     LogLine("[desktop] BUILD=desktop-cdm-20260822-abrseek-v17 root=" +
             std::string(root.begin(), root.end()));
     // Proof that the audio representation crossed the ABI (the M2 acceptance line, and the first thing to check when the

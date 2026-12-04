@@ -2,16 +2,18 @@ namespace CommunityToolkit.Maui.Core;
 
 /// <summary>
 /// Configuration for Digital Rights Management (DRM) on a UriMediaSource.
-/// Specifies the DRM scheme, license server, request headers, and security level.
+/// Specifies the DRM scheme, the license server and the headers of license requests.
 /// </summary>
 /// <remarks>
 /// <para>Assign an instance of this class to UriMediaSource.DrmConfiguration
 /// to enable DRM-protected playback on all supported platforms:</para>
 /// <list type="bullet">
-/// <item><description><b>Windows:</b> PlayReady via a native Media Foundation CDM/CENC pipeline (Widevine is not supported on Windows)</description></item>
+/// <item><description><b>Windows:</b> PlayReady, with the CommunityToolkit.Maui.MediaElement.PlayReady package (Widevine is not supported on Windows)</description></item>
 /// <item><description><b>Android:</b> Widevine / PlayReady via ExoPlayer <c>MediaItem.DrmConfiguration</c></description></item>
-/// <item><description><b>iOS / macOS:</b> FairPlay Streaming via <c>AVAssetResourceLoaderDelegate</c></description></item>
+/// <item><description><b>iOS / macOS:</b> FairPlay Streaming via <c>AVContentKeySession</c></description></item>
 /// </list>
+/// <para>The platform player reads the configuration when the source is applied: a change to it, or to
+/// <see cref="LicenseRequestHeaders"/>, takes effect when the source is assigned again.</para>
 /// </remarks>
 public sealed class DrmConfiguration
 {
@@ -59,23 +61,8 @@ public sealed class DrmConfiguration
 	/// Gets or sets the FairPlay application certificate URL (iOS/macOS only).
 	/// </summary>
 	/// <remarks>
-	/// Required for FairPlay DRM on Apple platforms. The certificate is downloaded
-	/// and used to generate the Server Playback Context (SPC) for license acquisition.
-	/// If not set, the delegate attempts to derive it from the license server URL.
+	/// Required for FairPlay DRM on Apple platforms: without it the source fails. The certificate, which the
+	/// FairPlay provider issues, is downloaded and used to generate the Server Playback Context (SPC) for license acquisition.
 	/// </remarks>
 	public Uri? FairPlayCertificateUrl { get; set; }
-
-	/// <summary>
-	/// Gets or sets a value indicating whether hardware-based DRM security is required.
-	/// </summary>
-	/// <remarks>
-	/// <para>When <see langword="true"/>, the platform will attempt to use hardware-backed
-	/// content protection (e.g., PlayReady SL3000 on Windows with a TEE, Widevine L1 on Android).
-	/// When <see langword="false"/> (default), software-based DRM is used.</para>
-	/// <para>Hardware DRM requires a Trusted Execution Environment (TEE) on the device.
-	/// If hardware DRM is requested but unavailable, playback will fail.</para>
-	/// <para>Not all platforms support hardware DRM. On unsupported platforms,
-	/// this property is ignored and software DRM is used.</para>
-	/// </remarks>
-	public bool RequiresHardwareSecurity { get; set; }
 }

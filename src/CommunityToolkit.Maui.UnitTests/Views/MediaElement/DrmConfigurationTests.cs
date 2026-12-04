@@ -13,7 +13,7 @@ public class DrmConfigurationTests
 		Assert.Equal(DrmScheme.Unknown, config.Scheme);
 		Assert.Null(config.LicenseServerUrl);
 		Assert.Empty(config.LicenseRequestHeaders);
-		Assert.False(config.RequiresHardwareSecurity);
+		Assert.Null(config.FairPlayCertificateUrl);
 	}
 
 	[Fact]
@@ -26,25 +26,6 @@ public class DrmConfigurationTests
 
 		Assert.NotNull(config.LicenseServerUrl);
 		Assert.Equal("https://license.example.com/wv/acquire", config.LicenseServerUrl.AbsoluteUri);
-	}
-
-	[Fact]
-	public void DrmConfiguration_RequiresHardwareSecurityDefaultsFalse()
-	{
-		var config = new DrmConfiguration();
-
-		Assert.False(config.RequiresHardwareSecurity);
-	}
-
-	[Fact]
-	public void DrmConfiguration_CanSetRequiresHardwareSecurity()
-	{
-		var config = new DrmConfiguration
-		{
-			RequiresHardwareSecurity = true
-		};
-
-		Assert.True(config.RequiresHardwareSecurity);
 	}
 
 	[Theory]

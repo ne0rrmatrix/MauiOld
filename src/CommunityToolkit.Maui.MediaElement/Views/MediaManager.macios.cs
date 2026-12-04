@@ -36,12 +36,6 @@ public partial class MediaManager : IDisposable
 	bool hasMediaOpened;
 	bool hasMediaFailed;
 
-	static void Log(string message)
-	{
-		System.Diagnostics.Trace.WriteLine(message);
-		Console.WriteLine(message);
-	}
-
 	/// <summary>
 	/// The default <see cref="NSKeyValueObservingOptions"/> flags used in the iOS and macOS observers.
 	/// </summary>
@@ -461,24 +455,6 @@ public partial class MediaManager : IDisposable
 		// no-op we loop through using the PlayedToEndObserver
 	}
 
-	protected virtual async partial void PlatformUpdateDrmConfiguration()
-	{
-		Log("MediaElement [Apple DRM] PlatformUpdateDrmConfiguration CALLED");
-
-		// On Apple platforms, DRM configuration is applied at source creation time.
-		// If DRM config changes dynamically, re-run PlatformUpdateSource to rebuild
-		// the AVAsset with the new FairPlay resource loader delegate.
-		if (Player is not null && MediaElement.Source is UriMediaSource uriSource)
-		{
-			Log($"MediaElement [Apple DRM] PlatformUpdateDrmConfiguration — Re-running source update with DrmConfiguration: Scheme={uriSource.DrmConfiguration?.Scheme}, LicenseUrl={uriSource.DrmConfiguration?.LicenseServerUrl}");
-			await PlatformUpdateSource();
-		}
-		else
-		{
-			Log($"MediaElement [Apple DRM] PlatformUpdateDrmConfiguration — Skipping (Player is null: {Player is null}, Source type: {MediaElement.Source?.GetType().Name ?? "null"})");
-		}
-	}
-
 	/// <summary>
 	/// Releases the unmanaged resources used by the <see cref="MediaManager"/> and optionally releases the managed resources.
 	/// </summary>
@@ -534,9 +510,13 @@ public partial class MediaManager : IDisposable
 		}
 	}
 
-	AVUrlAsset CreateFairPlayAsset(NSUrl nsUrl, IDictionary<string, string> headers, DrmConfiguration drmConfig, Uri licenseServerUrl)
+	// FairPlay needs both URLs: a source without them fails with a message that names the missing one
+	AVUrlAsset CreateFairPlayAsset(NSUrl nsUrl, IDictionary<string, string> headers, DrmConfiguration drmConfig)
 	{
-		Log($"MediaElement [Apple DRM] CreateAsset — FairPlay DRM config: LicenseUrl={licenseServerUrl}, Headers={drmConfig.LicenseRequestHeaders.Count}");
+		var licenseServerUrl = drmConfig.LicenseServerUrl
+			?? throw new InvalidOperationException($"FairPlay needs the {nameof(DrmConfiguration.LicenseServerUrl)} of the {nameof(DrmConfiguration)}.");
+		var certificateUrl = drmConfig.FairPlayCertificateUrl
+			?? throw new InvalidOperationException($"FairPlay needs the {nameof(DrmConfiguration.FairPlayCertificateUrl)} of the {nameof(DrmConfiguration)}: the URL of the application certificate that the FairPlay provider issued.");
 
 		fairPlayKeyDelegate?.Dispose();
 		fairPlayKeyDelegate = null;
@@ -546,8 +526,9 @@ public partial class MediaManager : IDisposable
 		// The AVContentKeySession comes first: its ContentProtectionSessionIdentifier goes into the options of the AVURLAsset
 		fairPlayKeySession = FairPlayHelper.CreateFairPlayKeySession(
 			licenseServerUrl,
+			certificateUrl,
 			drmConfig.LicenseRequestHeaders,
-			drmConfig.FairPlayCertificateUrl,
+			Logger,
 			out fairPlayKeyDelegate);
 
 		var keys = new List<NSObject>();
@@ -565,7 +546,7 @@ public partial class MediaManager : IDisposable
 		var sessionId = fairPlayKeySession.ContentProtectionSessionIdentifier;
 		if (sessionId is null)
 		{
-			Log("MediaElement [Apple DRM] WARNING: ContentProtectionSessionIdentifier is null, cannot configure DRM on asset");
+			Logger.LogWarning("The FairPlay content key session has no content protection session identifier, so the asset cannot use it");
 		}
 		else
 		{
@@ -584,7 +565,7 @@ public partial class MediaManager : IDisposable
 		}
 		catch (Exception ex)
 		{
-			Log($"MediaElement [Apple DRM] addContentKeyRecipient: P/Invoke failed: {ex.Message}");
+			Logger.LogWarning(ex, "The FairPlay content key session could not be associated with the asset (addContentKeyRecipient:)");
 		}
 
 		return urlAsset;
@@ -600,9 +581,9 @@ public partial class MediaManager : IDisposable
 			{
 				var nsUrl = new NSUrl(uri.AbsoluteUri);
 				var headers = uriMediaSource.HttpHeaders;
-				if (uriMediaSource.DrmConfiguration is { Scheme: DrmScheme.FairPlay, LicenseServerUrl: Uri licenseServerUrl } drmConfig)
+				if (uriMediaSource.DrmConfiguration is DrmConfiguration { Scheme: DrmScheme.FairPlay } drmConfig)
 				{
-					asset = CreateFairPlayAsset(nsUrl, headers, drmConfig, licenseServerUrl);
+					asset = CreateFairPlayAsset(nsUrl, headers, drmConfig);
 				}
 				else if (headers.Count > 0)
 				{
@@ -1118,8 +1099,6 @@ public partial class MediaManager : IDisposable
 			return;
 		}
 
-		Log($"MediaElement [Apple DRM] StatusChanged — AVPlayer.Status: {Player.Status}, AVPlayerItem.Status: {Player.CurrentItem?.Status}, Item Error: {Player.CurrentItem?.Error?.LocalizedDescription ?? "none"}");
-
 		var newState = Player.Status switch
 		{
 			AVPlayerStatus.Unknown => MediaElementState.Stopped,
@@ -1130,11 +1109,6 @@ public partial class MediaManager : IDisposable
 			AVPlayerStatus.Failed => MediaElementState.Failed,
 			_ => MediaElement.CurrentState
 		};
-
-		if (Player.Status == AVPlayerStatus.Failed)
-		{
-			Log($"MediaElement [Apple DRM] AVPlayer.Status FAILED — Player error: {Player.Error?.LocalizedDescription ?? "none"}, Item error: {Player.CurrentItem?.Error?.LocalizedDescription ?? "none"}, Item error code: {Player.CurrentItem?.Error?.Code}, Item error domain: {Player.CurrentItem?.Error?.Domain}");
-		}
 
 		MediaElement.CurrentStateChanged(newState);
 	}
@@ -1177,8 +1151,6 @@ public partial class MediaManager : IDisposable
 		{
 			message = error.LocalizedDescription;
 
-			Log($"MediaElement [Apple DRM] ErrorOccurred (fatal) — Code: {error.Code}, Domain: {error.Domain}, Description: {error.LocalizedDescription}, Reason: {error.LocalizedFailureReason}, Suggestion: {error.LocalizedRecoverySuggestion}");
-
 			MediaElement.MediaFailed(new MediaFailedEventArgs(message));
 			Logger.LogError("{LogMessage}", message);
 		}
@@ -1187,8 +1159,6 @@ public partial class MediaManager : IDisposable
 			// Non-fatal error, just log
 			message = args.Notification?.ToString() ??
 					  "Media playback failed for an unknown reason.";
-
-			Log($"MediaElement [Apple DRM] ErrorOccurred (non-fatal) — Notification: {message}");
 
 			Logger.LogWarning("{LogMessage}", message);
 		}

@@ -106,7 +106,6 @@ public partial class MediaElementDrmPage : BasePage<MediaElementDrmViewModel>
 		var drmConfig = new DrmConfiguration
 		{
 			Scheme = scheme,
-			RequiresHardwareSecurity = false, // Software DRM — works on dev machines without HDCP/TEE
 		};
 
 		// Set the FairPlay certificate URL for Apple platforms
