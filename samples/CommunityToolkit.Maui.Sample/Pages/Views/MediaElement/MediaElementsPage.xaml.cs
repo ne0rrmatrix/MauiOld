@@ -10,6 +10,7 @@ public partial class MediaElementsPage : BasePage<MediaElementsViewModel>
 	readonly HttpClient httpClient;
 	readonly ILogger<MediaElementPage> mediaElementPageLogger;
 	readonly ILogger<MediaElementFromStreamPage> mediaElementFromStreamPageLogger;
+	readonly ILogger<MediaElementDrmPage> mediaElementDrmPageLogger;
 
 	bool isOpenInProgress;
 
@@ -19,7 +20,8 @@ public partial class MediaElementsPage : BasePage<MediaElementsViewModel>
 		IDeviceInfo deviceInfo,
 		HttpClient httpClient,
 		ILogger<MediaElementPage> mediaElementPageLogger,
-		ILogger<MediaElementFromStreamPage> mediaElementFromStreamPageLogger)
+		ILogger<MediaElementFromStreamPage> mediaElementFromStreamPageLogger,
+		ILogger<MediaElementDrmPage> mediaElementDrmPageLogger)
 		: base(mediaElementsViewModel)
 	{
 		this.fileSystem = fileSystem;
@@ -27,6 +29,7 @@ public partial class MediaElementsPage : BasePage<MediaElementsViewModel>
 		this.httpClient = httpClient;
 		this.mediaElementPageLogger = mediaElementPageLogger;
 		this.mediaElementFromStreamPageLogger = mediaElementFromStreamPageLogger;
+		this.mediaElementDrmPageLogger = mediaElementDrmPageLogger;
 
 		InitializeComponent();
 	}
@@ -59,6 +62,11 @@ public partial class MediaElementsPage : BasePage<MediaElementsViewModel>
 	async void HandleMediaElementFromStreamButtonClicked(object? sender, EventArgs e)
 	{
 		await OpenOneAtATimeAsync(() => Navigation.PushAsync(new MediaElementFromStreamPage(httpClient, new MediaElementFromStreamViewModel(), mediaElementFromStreamPageLogger)));
+	}
+
+	async void HandleMediaElementDrmButtonClicked(object? sender, EventArgs e)
+	{
+		await OpenOneAtATimeAsync(() => Navigation.PushAsync(new MediaElementDrmPage(new MediaElementDrmViewModel(), mediaElementDrmPageLogger)));
 	}
 
 	async void HandleMediaElementMultipleWindowsButtonClicked(object? sender, EventArgs e)

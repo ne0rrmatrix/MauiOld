@@ -14,6 +14,8 @@
 
                 <Button Text="MediaElement from Stream" Clicked="HandleMediaElementFromStreamButtonClicked" />
 
+                <Button Text="MediaElement with DRM" Clicked="HandleMediaElementDrmButtonClicked" />
+
                 <Button Text="MediaElement in a Multi-Window Application" Clicked="HandleMediaElementMultipleWindowsButtonClicked" />
 
                 <Button Text="MediaElement in CarouselView" Clicked="HandleMediaElementCarouselViewButtonClicked" />

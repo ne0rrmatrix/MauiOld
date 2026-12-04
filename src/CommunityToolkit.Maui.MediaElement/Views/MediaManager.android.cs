@@ -1074,6 +1074,25 @@ public partial class MediaManager : Java.Lang.Object, IPlayerListener
 		var mediaItem = new MediaItem.Builder();
 		mediaItem.SetUri(url);
 		mediaItem.SetMediaId(url);
+
+		// A source with a DRM scheme that Media3 supports gets its license server and request headers
+		if (MediaElement.Source is UriMediaSource { DrmConfiguration: DrmConfiguration { Scheme: not DrmScheme.Unknown } drmConfig }
+			&& DrmHelper.ToMedia3Uuid(drmConfig.Scheme) is Java.Util.UUID schemeUuid)
+		{
+			var drmConfigBuilder = new MediaItem.DrmConfiguration.Builder(schemeUuid);
+
+			if (drmConfig.LicenseServerUrl is not null)
+			{
+				drmConfigBuilder.SetLicenseUri(drmConfig.LicenseServerUrl.AbsoluteUri);
+			}
+
+			if (drmConfig.LicenseRequestHeaders.Count > 0)
+			{
+				drmConfigBuilder.SetLicenseRequestHeaders(new Dictionary<string, string>(drmConfig.LicenseRequestHeaders));
+			}
+
+			mediaItem.SetDrmConfiguration(drmConfigBuilder.Build());
+		}
 		mediaItem.SetMediaMetadata(mediaMetaData.Build());
 
 		return mediaItem;

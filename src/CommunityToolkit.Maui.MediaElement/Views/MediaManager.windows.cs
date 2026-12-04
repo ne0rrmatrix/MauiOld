@@ -485,6 +485,12 @@ partial class MediaManager : IDisposable
 
 	async ValueTask<bool> SetPlayerSource(MediaPlayerElement player, MediaSource source, int version)
 	{
+		// MediaPlayerElement cannot play protected media: WinUI has no ProtectionManager (microsoft-ui-xaml#10918)
+		if (source is UriMediaSource { DrmConfiguration.Scheme: not DrmScheme.Unknown } protectedSource)
+		{
+			throw new NotSupportedException($"{protectedSource.DrmConfiguration.Scheme} is not supported on Windows: MediaPlayerElement cannot play protected media.");
+		}
+
 		playerWasGivenMedia = true;
 
 		if (source is UriMediaSource uriMediaSource)
