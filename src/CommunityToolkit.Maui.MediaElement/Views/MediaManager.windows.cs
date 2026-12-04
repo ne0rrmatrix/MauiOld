@@ -306,7 +306,7 @@ partial class MediaManager : IDisposable
 		if (isUsingNativePlayReadyDrm)
 		{
 			// No native aspect/stretch export — the destination rectangle is scaled in managed code instead
-			// (see MauiMediaElement.UpdateNativeAspect / ComputeVideoRect).
+			// (see MauiMediaElement.UpdateNativeAspect).
 			mauiMediaElement?.UpdateNativeAspect(MediaElement.Aspect);
 			return;
 		}
@@ -1332,6 +1332,7 @@ partial class MediaManager : IDisposable
 			MediaElement.ShouldMute = muted;
 		};
 		overlay.FullScreenRequested += (s, e) => mauiMediaElement?.ToggleFullScreen();
+		overlay.ZoomRequested += (s, e) => mauiMediaElement?.ToggleNativeZoom();
 		overlay.SkipBackwardRequested += (s, seconds) => SeekNativeRelative(-seconds);
 		overlay.SkipForwardRequested += (s, seconds) => SeekNativeRelative(seconds);
 	}

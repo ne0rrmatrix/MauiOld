@@ -65,7 +65,7 @@ struct PlayReadyNativeSnapshot
 /// Drives the vendored native PlayReady backend (<c>Native/PlayReadyNative</c>, built as
 /// <c>FluentGpu.PlayReady.Native.dll</c>): an in-process Media Foundation CDM + custom CENC <c>IMFMediaSource</c>
 /// that decodes protected DASH/CENC content and publishes a same-process, shareable DirectComposition surface
-/// handle (see <see cref="DirectComposition"/> for how that handle gets hosted).
+/// handle (MauiMediaElement shows it in a SwapChainPanel).
 /// <para>License acquisition is bridged back to managed code: the native CDM raises a challenge on an MF thread via
 /// <see cref="LicenseThunk"/>, which POSTs it to <see cref="PlayReadyOpenRequest.LicenseServerUrl"/> with
 /// <see cref="PlayReadyOpenRequest.LicenseRequestHeaders"/> and hands the response back to the CDM. The engine never

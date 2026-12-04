@@ -214,7 +214,7 @@ public sealed partial class DrmTransportOverlay : MediaTransportControls
 	/// <summary>
 	/// The rendered height (in DIPs) of the bottom-docked button/slider bar (the template's <c>ControlPanelGrid</c>),
 	/// or 0 before the template has been applied. A same-process native video surface composited as a sibling
-	/// <c>HWND</c> (see <see cref="MauiMediaElement"/>/<see cref="DirectComposition"/>) always paints OVER whatever
+	/// <c>HWND</c> (see <see cref="MauiMediaElement"/>) always paints OVER whatever
 	/// this XAML control draws underneath it — Win32 gives child windows no way to sit behind specific sibling XAML
 	/// content — so the caller uses this to keep the video surface's rectangle from ever overlapping the bar
 	/// instead of letting the bar render invisibly behind the video.
