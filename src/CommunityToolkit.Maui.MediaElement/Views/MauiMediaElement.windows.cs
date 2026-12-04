@@ -281,9 +281,9 @@ public partial class MauiMediaElement : Grid, IDisposable
 			fullScreenGrid.ClearValue(HeightProperty);
 			Children.Add(activeSurface);
 
-			// Back to the size the layout gives it: MAUI arranges the platform view without setting its Width and Height
-			activeSurface.ClearValue(WidthProperty);
-			activeSurface.ClearValue(HeightProperty);
+			var parent = activeSurface.Parent as FrameworkElement;
+			activeSurface.Width = parent?.Width ?? activeSurface.Width;
+			activeSurface.Height = parent?.Height ?? activeSurface.Height;
 		}
 		else
 		{
