@@ -5,7 +5,7 @@ applyTo: '**/*.cs,**/*.csproj,**/*.props,**/*.targets,**/*.xml,**/*.yml,**/.edit
 
 # Trimming and NativeAOT Are Required
 
-The four NuGet packages (`CommunityToolkit.Maui`, `.Core`, `.Camera`, `.MediaElement`) must stay fully trim-safe and NativeAOT-safe, without losing features (issue [#3381](https://github.com/CommunityToolkit/Maui/issues/3381)). This file is the single source of truth for contributors, coding agents and code reviewers (including Copilot).
+The five NuGet packages (`CommunityToolkit.Maui`, `.Core`, `.Camera`, `.MediaElement`, `.MediaElement.PlayReady`) must stay fully trim-safe and NativeAOT-safe, without losing features (issue [#3381](https://github.com/CommunityToolkit/Maui/issues/3381)). This file is the single source of truth for contributors, coding agents and code reviewers (including Copilot).
 
 ## The requirement
 
@@ -60,7 +60,7 @@ Do:
 Run these before opening a PR that touches package code, MSBuild files or generators.
 
 1. Build the library you changed in Release (the analyzers run on every build):
-   `dotnet build src/CommunityToolkit.Maui.Core/CommunityToolkit.Maui.Core.csproj -c Release`. One build covers every target framework your OS builds. macOS and Linux skip the Windows TFM; CI's Windows leg builds it. Repeat for each of the four libraries your change reaches.
+   `dotnet build src/CommunityToolkit.Maui.Core/CommunityToolkit.Maui.Core.csproj -c Release`. One build covers every target framework your OS builds. macOS and Linux skip the Windows TFM; CI's Windows leg builds it. Repeat for each of the five libraries your change reaches.
 2. Pack the libraries and build the Sample against the packages with NativeAOT (macOS, Linux) or full trimming (Windows), then gate on toolkit warnings. One command does it all and prints a PASS or FAIL verdict; see [eng/trim-audit/README.md](../../eng/trim-audit/README.md):
 
    ```bash

@@ -1,6 +1,6 @@
 # Trim and NativeAOT audit
 
-Checks that the four NuGet packages stay trim-safe and NativeAOT-safe in an app. A library build can pass its analyzers and still hand an app warnings, because the trimmer and ILC see the whole app. So this builds the Sample against the packed packages and fails when the toolkit adds a warning that [allow.tsv](allow.tsv) does not list.
+Checks that the five NuGet packages stay trim-safe and NativeAOT-safe in an app. A library build can pass its analyzers and still hand an app warnings, because the trimmer and ILC see the whole app. So this builds the Sample against the packed packages and fails when the toolkit adds a warning that [allow.tsv](allow.tsv) does not list.
 
 A warning counts as the toolkit's when its member is defined by a toolkit DLL (generated types included, judged by the DLL's types and the warning's source path) or comes from the toolkit's own source generators in an app.
 
@@ -10,7 +10,7 @@ A warning counts as the toolkit's when its member is defined by a toolkit DLL (g
 pwsh eng/trim-audit/run.ps1
 ```
 
-On macOS and Linux it runs the gate's own tests first (Windows skips them: the Turkish pass sets POSIX locale variables, and CI runs them on the macOS leg). Then it packs the four libraries from this checkout, builds the Sample for every platform this machine can build, and prints a verdict: PASS or FAIL, the warnings per bucket for each leg, and where the logs are.
+On macOS and Linux it runs the gate's own tests first (Windows skips them: the Turkish pass sets POSIX locale variables, and CI runs them on the macOS leg). Then it packs the five libraries from this checkout, builds the Sample for every platform this machine can build, and prints a verdict: PASS or FAIL, the warnings per bucket for each leg, and where the logs are.
 
 | Machine | Default legs |
 | --- | --- |

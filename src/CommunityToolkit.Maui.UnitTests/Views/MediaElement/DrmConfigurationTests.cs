@@ -1,0 +1,62 @@
+using CommunityToolkit.Maui.Core;
+using Xunit;
+
+namespace CommunityToolkit.Maui.UnitTests.Views;
+
+public class DrmConfigurationTests
+{
+	[Fact]
+	public void DrmConfiguration_DefaultValues()
+	{
+		var config = new DrmConfiguration();
+
+		Assert.Equal(DrmScheme.Unknown, config.Scheme);
+		Assert.Null(config.LicenseServerUrl);
+		Assert.Empty(config.LicenseRequestHeaders);
+		Assert.Null(config.FairPlayCertificateUrl);
+	}
+
+	[Fact]
+	public void DrmConfiguration_CanSetLicenseServerUrl()
+	{
+		var config = new DrmConfiguration
+		{
+			LicenseServerUrl = new Uri("https://license.example.com/wv/acquire")
+		};
+
+		Assert.NotNull(config.LicenseServerUrl);
+		Assert.Equal("https://license.example.com/wv/acquire", config.LicenseServerUrl.AbsoluteUri);
+	}
+
+	[Theory]
+	[InlineData(DrmScheme.Widevine)]
+	[InlineData(DrmScheme.PlayReady)]
+	[InlineData(DrmScheme.FairPlay)]
+	public void DrmConfiguration_SchemeRoundTrip(DrmScheme scheme)
+	{
+		var config = new DrmConfiguration { Scheme = scheme };
+
+		Assert.Equal(scheme, config.Scheme);
+	}
+
+	[Fact]
+	public void DrmConfiguration_LicenseRequestHeadersCanBeAdded()
+	{
+		var config = new DrmConfiguration();
+
+		config.LicenseRequestHeaders["Authorization"] = "Bearer test-token";
+		config.LicenseRequestHeaders["X-Custom-Header"] = "custom-value";
+
+		Assert.Equal(2, config.LicenseRequestHeaders.Count);
+		Assert.Equal("Bearer test-token", config.LicenseRequestHeaders["Authorization"]);
+		Assert.Equal("custom-value", config.LicenseRequestHeaders["X-Custom-Header"]);
+	}
+
+	[Fact]
+	public void DrmConfiguration_LicenseRequestHeadersIsEmptyByDefault()
+	{
+		var config = new DrmConfiguration();
+
+		Assert.Empty(config.LicenseRequestHeaders);
+	}
+}

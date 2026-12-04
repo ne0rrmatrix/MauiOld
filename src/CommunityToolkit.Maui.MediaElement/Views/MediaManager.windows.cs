@@ -6,16 +6,12 @@ using CommunityToolkit.Maui.Core.Primitives;
 using CommunityToolkit.Maui.Extensions;
 using CommunityToolkit.Maui.Views;
 using Microsoft.Extensions.Logging;
-using Microsoft.Maui;
-using Microsoft.Maui.Controls;
-using Microsoft.Maui.Dispatching;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Media;
 using Windows.Media.Playback;
 using Windows.Media.Streaming.Adaptive;
 using Windows.Storage;
-using Windows.Storage.Streams;
 using Windows.System.Display;
 using HttpClient = Windows.Web.Http.HttpClient;
 using HttpMethod = Windows.Web.Http.HttpMethod;
@@ -28,6 +24,10 @@ namespace CommunityToolkit.Maui.Core.Views;
 
 partial class MediaManager : IDisposable
 {
+	// Protected (DRM) media plays in the player of an IProtectedMediaPlayerFactory (SetProtectedSource), not in the MediaPlayerElement
+	IProtectedMediaPlayer? protectedMediaPlayer;
+	ProtectedMediaPlayerHost? protectedMediaPlayerHost;
+
 	// States that allow changing position
 	readonly IReadOnlyList<MediaElementState> allowUpdatePositionStates =
 	[
@@ -43,6 +43,7 @@ partial class MediaManager : IDisposable
 	SystemMediaTransportControls? systemMediaControls;
 	HttpClient? headerHttpClient;
 	AdaptiveMediaSource? adaptiveMediaSource;
+	MauiMediaElement? mauiMediaElement;
 
 	// Player.MediaPlayer is a XAML property that only the UI thread can read; the player it returns, kept here, can be used on any thread.
 	WindowsMediaElement? mediaPlayer;
@@ -80,6 +81,9 @@ partial class MediaManager : IDisposable
 	// not overwrite Failed.
 	volatile bool keepReportingFailed;
 
+	// Guards against late-arriving platform callbacks, and reports of a protected media player, after Dispose
+	volatile bool isDisposed;
+
 	/// <summary>
 	/// The <see cref="DisplayRequest"/> is used to enable the <see cref="MediaElement.ShouldKeepScreenOn"/> functionality.
 	/// </summary>
@@ -99,7 +103,6 @@ partial class MediaManager : IDisposable
 	/// <summary>
 	/// Creates the corresponding platform view of <see cref="MediaElement"/> on Windows.
 	/// </summary>
-	/// <returns>The platform native counterpart of <see cref="MediaElement"/>.</returns>
 	public PlatformMediaElement CreatePlatformView()
 	{
 		Player = new();
@@ -124,6 +127,8 @@ partial class MediaManager : IDisposable
 		return Player;
 	}
 
+	internal void SetMauiMediaElement(MauiMediaElement mediaElement) => mauiMediaElement = mediaElement;
+
 	/// <summary>
 	/// Releases the managed and unmanaged resources used by the <see cref="MediaManager"/>.
 	/// </summary>
@@ -141,7 +146,14 @@ partial class MediaManager : IDisposable
 			keepReportingStopped = isStopSettling = false;
 		}
 
-		Player?.MediaPlayer.Play();
+		if (protectedMediaPlayer is not null)
+		{
+			protectedMediaPlayer.Play();
+		}
+		else
+		{
+			Player?.MediaPlayer.Play();
+		}
 
 		if (MediaElement.ShouldKeepScreenOn
 			&& !displayActiveRequested)
@@ -153,7 +165,14 @@ partial class MediaManager : IDisposable
 
 	protected virtual partial void PlatformPause()
 	{
-		Player?.MediaPlayer.Pause();
+		if (protectedMediaPlayer is not null)
+		{
+			protectedMediaPlayer.Pause();
+		}
+		else
+		{
+			Player?.MediaPlayer.Pause();
+		}
 
 		if (displayActiveRequested)
 		{
@@ -164,6 +183,29 @@ partial class MediaManager : IDisposable
 
 	protected virtual async partial Task PlatformSeek(TimeSpan position, CancellationToken token)
 	{
+		if (protectedMediaPlayer is not null)
+		{
+			token.ThrowIfCancellationRequested();
+
+			// IProtectedMediaPlayer is called on the UI thread, and Seek can be called on any thread
+			if (Dispatcher.IsDispatchRequired)
+			{
+				await Dispatcher.DispatchAsync(() =>
+				{
+					if (!token.IsCancellationRequested)
+					{
+						SeekProtectedMediaPlayer(position);
+					}
+				}).WaitAsync(token);
+			}
+			else
+			{
+				SeekProtectedMediaPlayer(position);
+			}
+
+			return;
+		}
+
 		// Seek can be called on any thread, so whether the media can seek, and its duration, are read from the MediaPlayer itself (once: Dispose
 		// can clear the field meanwhile) before the update is dispatched.
 		if (Player is not null && mediaPlayer is WindowsMediaElement seekablePlayer && CanSeekMedia(seekablePlayer))
@@ -223,6 +265,20 @@ partial class MediaManager : IDisposable
 
 	protected virtual partial void PlatformStop()
 	{
+		if (protectedMediaPlayer is not null)
+		{
+			// Pause and rewind, like the MediaPlayerElement below: the player stays until the source changes or the MediaElement is disposed
+			protectedMediaPlayer.Stop();
+			MediaElement.CurrentStateChanged(MediaElementState.Stopped);
+
+			if (displayActiveRequested)
+			{
+				DisplayRequest.RequestRelease();
+				displayActiveRequested = false;
+			}
+			return;
+		}
+
 		if (Player is null)
 		{
 			return;
@@ -258,6 +314,12 @@ partial class MediaManager : IDisposable
 
 	protected virtual partial void PlatformUpdateAspect()
 	{
+		if (protectedMediaPlayer is not null)
+		{
+			protectedMediaPlayer.SetAspect(MediaElement.Aspect);
+			return;
+		}
+
 		if (Player is null)
 		{
 			return;
@@ -273,6 +335,19 @@ partial class MediaManager : IDisposable
 
 	protected virtual partial void PlatformUpdateSpeed()
 	{
+		if (protectedMediaPlayer is not null)
+		{
+			if (IsZero<double>(MediaElement.Speed))
+			{
+				protectedMediaPlayer.Pause();
+			}
+			else
+			{
+				protectedMediaPlayer.SetSpeed(MediaElement.Speed);
+			}
+			return;
+		}
+
 		if (Player is null)
 		{
 			return;
@@ -306,6 +381,12 @@ partial class MediaManager : IDisposable
 
 	protected virtual partial void PlatformUpdatePosition()
 	{
+		// A protected media player reports its position itself (IProtectedMediaPlayerHost.ReportPosition)
+		if (protectedMediaPlayer is not null)
+		{
+			return;
+		}
+
 		if (Application.Current?.Windows is null || Application.Current.Windows.Count == 0)
 		{
 			return;
@@ -326,6 +407,12 @@ partial class MediaManager : IDisposable
 
 	protected virtual partial void PlatformUpdateVolume()
 	{
+		if (protectedMediaPlayer is not null)
+		{
+			protectedMediaPlayer.SetVolume(MediaElement.ShouldMute ? 0 : MediaElement.Volume);
+			return;
+		}
+
 		if (Player is null)
 		{
 			return;
@@ -379,6 +466,12 @@ partial class MediaManager : IDisposable
 
 	protected virtual partial void PlatformUpdateShouldMute()
 	{
+		if (protectedMediaPlayer is not null)
+		{
+			protectedMediaPlayer.SetVolume(MediaElement.ShouldMute ? 0 : MediaElement.Volume);
+			return;
+		}
+
 		if (Player is null)
 		{
 			return;
@@ -405,6 +498,8 @@ partial class MediaManager : IDisposable
 		{
 			return;
 		}
+
+		CleanupProtectedMediaPlayer();
 
 		// The native states of a new source are reported as they come
 		lock (playbackStateLock)
@@ -485,6 +580,11 @@ partial class MediaManager : IDisposable
 
 	async ValueTask<bool> SetPlayerSource(MediaPlayerElement player, MediaSource source, int version)
 	{
+		if (source is UriMediaSource { DrmConfiguration: { Scheme: not DrmScheme.Unknown } drmConfiguration } protectedSource)
+		{
+			return await SetProtectedSource(player, protectedSource, drmConfiguration, version);
+		}
+
 		playerWasGivenMedia = true;
 
 		if (source is UriMediaSource uriMediaSource)
@@ -569,13 +669,17 @@ partial class MediaManager : IDisposable
 	}
 
 	/// <summary>
-	/// Releases the unmanaged resources used by the <see cref="MediaManager"/> and optionally releases the managed resources.
+	/// Releases unmanaged resources.
 	/// </summary>
-	/// <param name="disposing"><see langword="true"/> to release both managed and unmanaged resources; <see langword="false"/> to release only unmanaged resources.</param>
 	protected virtual void Dispose(bool disposing)
 	{
 		if (disposing)
 		{
+			isDisposed = true;
+
+			CleanupProtectedMediaPlayer();
+			mauiMediaElement = null;
+
 			lock (sourceUpdateLock)
 			{
 				// A source update that is still opening its source must not apply it any more
@@ -846,8 +950,9 @@ partial class MediaManager : IDisposable
 
 	async void OnMediaElementMediaOpened(WindowsMediaElement sender, object args)
 	{
-		if (Player is null)
+		if (isDisposed || Player is null)
 		{
+			Trace.WriteLine($"[MediaElement.Windows] OnMediaOpened — BLOCKED: isDisposed={isDisposed}");
 			return;
 		}
 
@@ -1047,5 +1152,164 @@ partial class MediaManager : IDisposable
 	void OnPlaybackSessionSeekCompleted(MediaPlaybackSession sender, object args)
 	{
 		MediaElement?.SeekCompleted();
+	}
+
+	// MediaPlayerElement cannot render protected media: a player of the registered IProtectedMediaPlayerFactory (the
+	// CommunityToolkit.Maui.MediaElement.PlayReady package, for example) plays it and shows its own view in place of the MediaPlayerElement
+	async ValueTask<bool> SetProtectedSource(MediaPlayerElement player, UriMediaSource source, DrmConfiguration drmConfiguration, int version)
+	{
+		if (source.Uri is not Uri uri)
+		{
+			return false;
+		}
+
+		var factory = MauiContext.Services.GetService<IProtectedMediaPlayerFactory>();
+		if (factory is null || !factory.CanPlay(drmConfiguration.Scheme))
+		{
+			throw new NotSupportedException($"{drmConfiguration.Scheme} is not supported: no {nameof(IProtectedMediaPlayerFactory)} that plays it is registered. "
+				+ "For PlayReady, install CommunityToolkit.Maui.MediaElement.PlayReady and call UseMauiCommunityToolkitMediaElementPlayReady.");
+		}
+
+		// The previous media leaves the MediaPlayerElement, whose place the protected player's view takes
+		ClearSource(player);
+
+		MediaElement.CurrentStateChanged(MediaElementState.Opening);
+
+		var host = new ProtectedMediaPlayerHost(this);
+		var request = new ProtectedMediaRequest(uri, drmConfiguration, new Dictionary<string, string>(source.HttpHeaders));
+		IProtectedMediaPlayer newPlayer;
+		try
+		{
+			newPlayer = await factory.CreateAsync(request, host, CancellationToken.None);
+		}
+		catch
+		{
+			host.Detach();
+			throw;
+		}
+
+		// A newer source update (or Dispose) started while the player opened: that one applies its source
+		if (!IsCurrentSourceUpdate(version) || isDisposed)
+		{
+			host.Detach();
+			newPlayer.Dispose();
+			return true;
+		}
+
+		protectedMediaPlayer = newPlayer;
+		protectedMediaPlayerHost = host;
+
+		mauiMediaElement?.ShowProtectedMediaView(newPlayer.View);
+		newPlayer.SetAspect(MediaElement.Aspect);
+		newPlayer.SetVolume(MediaElement.ShouldMute ? 0 : MediaElement.Volume);
+
+		return true;
+	}
+
+	// IProtectedMediaPlayer reports no seek completion, so a seek it has taken counts as complete (the MediaPlayer reports its own seeks:
+	// OnPlaybackSessionSeekCompleted). A queued seek finds no player once the source has changed.
+	void SeekProtectedMediaPlayer(TimeSpan position)
+	{
+		if (protectedMediaPlayer is null)
+		{
+			return;
+		}
+
+		protectedMediaPlayer.Seek(position);
+		MediaElement.SeekCompleted();
+	}
+
+	void CleanupProtectedMediaPlayer()
+	{
+		if (protectedMediaPlayer is null)
+		{
+			return;
+		}
+
+		protectedMediaPlayerHost?.Detach();
+		protectedMediaPlayerHost = null;
+
+		protectedMediaPlayer.Dispose();
+		protectedMediaPlayer = null;
+
+		mauiMediaElement?.RemoveProtectedMediaView();
+	}
+
+	// What a protected media player reports reaches the MediaElement only while the player is the current one
+	sealed class ProtectedMediaPlayerHost(MediaManager manager) : IProtectedMediaPlayerHost
+	{
+		bool isDetached;
+
+		public Microsoft.UI.Xaml.Style? TransportControlsStyle => manager.mauiMediaElement?.TransportControlsStyle;
+
+		IMediaElement? MediaElement => isDetached || manager.isDisposed ? null : manager.MediaElement;
+
+		public void Detach() => isDetached = true;
+
+		public void ReportStateChanged(MediaElementState state) => MediaElement?.CurrentStateChanged(state);
+
+		public void ReportMediaOpened(int width, int height, TimeSpan duration)
+		{
+			if (MediaElement is not IMediaElement mediaElement)
+			{
+				return;
+			}
+
+			mediaElement.MediaWidth = width;
+			mediaElement.MediaHeight = height;
+			mediaElement.Duration = duration;
+			mediaElement.MediaOpened();
+		}
+
+		public void ReportPosition(TimeSpan position, TimeSpan duration)
+		{
+			if (MediaElement is not IMediaElement mediaElement)
+			{
+				return;
+			}
+
+			mediaElement.Position = position;
+			if (duration > TimeSpan.Zero)
+			{
+				mediaElement.Duration = duration;
+			}
+		}
+
+		public void ReportMediaEnded() => MediaElement?.MediaEnded();
+
+		public void ReportMediaFailed(string message)
+		{
+			if (MediaElement is not IMediaElement mediaElement)
+			{
+				return;
+			}
+
+			mediaElement.MediaFailed(new MediaFailedEventArgs(message));
+			manager.Logger.LogError("{LogMessage}", message);
+		}
+
+		public void ReportVolumeChanged(double volume)
+		{
+			if (MediaElement is IMediaElement mediaElement)
+			{
+				mediaElement.Volume = volume;
+			}
+		}
+
+		public void ReportMuteChanged(bool isMuted)
+		{
+			if (MediaElement is IMediaElement mediaElement)
+			{
+				mediaElement.ShouldMute = isMuted;
+			}
+		}
+
+		public void ToggleFullScreen()
+		{
+			if (MediaElement is not null)
+			{
+				manager.mauiMediaElement?.ToggleFullScreen();
+			}
+		}
 	}
 }

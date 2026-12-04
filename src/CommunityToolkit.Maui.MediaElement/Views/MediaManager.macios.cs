@@ -7,12 +7,20 @@ using CoreGraphics;
 using CoreMedia;
 using Foundation;
 using Microsoft.Extensions.Logging;
+using System.Runtime.InteropServices;
 using UIKit;
 
 namespace CommunityToolkit.Maui.Core.Views;
 
 public partial class MediaManager : IDisposable
 {
+	// P/Invoke to call native Objective-C methods not bound in .NET
+	[DllImport("/usr/lib/libobjc.dylib", EntryPoint = "objc_msgSend")]
+	static extern void objc_msgSend_IntPtr(IntPtr receiver, IntPtr selector, IntPtr arg1);
+
+	[DllImport("/usr/lib/libobjc.dylib", EntryPoint = "sel_registerName")]
+	static extern IntPtr sel_registerName(string name);
+
 	const string playableKey = "playable";
 	const string tracksKey = "tracks";
 	const string noTracksToPlayMessage = "The media has no tracks to play.";
@@ -20,6 +28,8 @@ public partial class MediaManager : IDisposable
 	Metadata? metaData;
 	StreamAssetResourceLoader? streamResourceLoader;
 	CancellationTokenSource? playerItemCancellationTokenSource;
+	FairPlayContentKeySessionDelegate? fairPlayKeyDelegate;
+	AVContentKeySession? fairPlayKeySession;
 
 	float? previousSpeed;
 
@@ -484,6 +494,10 @@ public partial class MediaManager : IDisposable
 			}
 
 			streamResourceLoader?.Dispose();
+			fairPlayKeyDelegate?.Dispose();
+			fairPlayKeyDelegate = null;
+			fairPlayKeySession?.Dispose();
+			fairPlayKeySession = null;
 			streamResourceLoader = null;
 
 			// An event handler raised above (for example a StateChanged handler of the Pause()) can have set a source, whose update created a
@@ -496,6 +510,67 @@ public partial class MediaManager : IDisposable
 		}
 	}
 
+	// FairPlay needs both URLs: a source without them fails with a message that names the missing one
+	AVUrlAsset CreateFairPlayAsset(NSUrl nsUrl, IDictionary<string, string> headers, DrmConfiguration drmConfig)
+	{
+		var licenseServerUrl = drmConfig.LicenseServerUrl
+			?? throw new InvalidOperationException($"FairPlay needs the {nameof(DrmConfiguration.LicenseServerUrl)} of the {nameof(DrmConfiguration)}.");
+		var certificateUrl = drmConfig.FairPlayCertificateUrl
+			?? throw new InvalidOperationException($"FairPlay needs the {nameof(DrmConfiguration.FairPlayCertificateUrl)} of the {nameof(DrmConfiguration)}: the URL of the application certificate that the FairPlay provider issued.");
+
+		fairPlayKeyDelegate?.Dispose();
+		fairPlayKeyDelegate = null;
+		fairPlayKeySession?.Dispose();
+		fairPlayKeySession = null;
+
+		// The AVContentKeySession comes first: its ContentProtectionSessionIdentifier goes into the options of the AVURLAsset
+		fairPlayKeySession = FairPlayHelper.CreateFairPlayKeySession(
+			licenseServerUrl,
+			certificateUrl,
+			drmConfig.LicenseRequestHeaders,
+			Logger,
+			out fairPlayKeyDelegate);
+
+		var keys = new List<NSObject>();
+		var values = new List<NSObject>();
+
+		if (headers.Count > 0)
+		{
+			var pairs = headers.ToArray();
+			keys.Add(new NSString("AVURLAssetHTTPHeaderFieldsKey"));
+			values.Add(NSDictionary.FromObjectsAndKeys(
+				pairs.Select(p => p.Value).ToArray<object>(),
+				pairs.Select(p => p.Key).ToArray<object>()));
+		}
+
+		var sessionId = fairPlayKeySession.ContentProtectionSessionIdentifier;
+		if (sessionId is null)
+		{
+			Logger.LogWarning("The FairPlay content key session has no content protection session identifier, so the asset cannot use it");
+		}
+		else
+		{
+			keys.Add(new NSString("AVURLAssetContentProtectionSessionIdentifierKey"));
+			values.Add(sessionId);
+		}
+
+		var urlAsset = keys.Count > 0
+			? new AVUrlAsset(nsUrl, new AVUrlAssetOptions(NSDictionary.FromObjectsAndKeys(values.ToArray(), keys.ToArray())))
+			: new AVUrlAsset(nsUrl);
+
+		// addContentKeyRecipient: is not bound in .NET: it makes AVFoundation associate the key session with this asset
+		try
+		{
+			objc_msgSend_IntPtr(fairPlayKeySession.Handle, sel_registerName("addContentKeyRecipient:"), urlAsset.Handle);
+		}
+		catch (Exception ex)
+		{
+			Logger.LogWarning(ex, "The FairPlay content key session could not be associated with the asset (addContentKeyRecipient:)");
+		}
+
+		return urlAsset;
+	}
+
 	AVAsset? CreateAsset()
 	{
 		AVAsset? asset = null;
@@ -506,7 +581,11 @@ public partial class MediaManager : IDisposable
 			{
 				var nsUrl = new NSUrl(uri.AbsoluteUri);
 				var headers = uriMediaSource.HttpHeaders;
-				if (headers.Count > 0)
+				if (uriMediaSource.DrmConfiguration is DrmConfiguration { Scheme: DrmScheme.FairPlay } drmConfig)
+				{
+					asset = CreateFairPlayAsset(nsUrl, headers, drmConfig);
+				}
+				else if (headers.Count > 0)
 				{
 					var pairs = headers.ToArray();
 					var nativeHeaders = NSDictionary.FromObjectsAndKeys(

@@ -1,0 +1,62 @@
+namespace CommunityToolkit.Maui.Core;
+
+/// <summary>
+/// The MediaElement that an <see cref="IProtectedMediaPlayer"/> plays for. The player calls it on the UI thread; once the
+/// MediaElement has replaced or disposed of the player, the calls do nothing.
+/// </summary>
+public interface IProtectedMediaPlayerHost
+{
+	/// <summary>
+	/// Gets the style of the MediaElement's transport controls, for transport controls that look the same.
+	/// </summary>
+	Microsoft.UI.Xaml.Style? TransportControlsStyle { get; }
+
+	/// <summary>
+	/// Reports that the playback state changed.
+	/// </summary>
+	/// <param name="state">The new state.</param>
+	void ReportStateChanged(MediaElementState state);
+
+	/// <summary>
+	/// Reports that the media opened.
+	/// </summary>
+	/// <param name="width">The width of the video, in pixels.</param>
+	/// <param name="height">The height of the video, in pixels.</param>
+	/// <param name="duration">The duration of the media.</param>
+	void ReportMediaOpened(int width, int height, TimeSpan duration);
+
+	/// <summary>
+	/// Reports the playback position.
+	/// </summary>
+	/// <param name="position">The playback position.</param>
+	/// <param name="duration">The duration of the media, or <see cref="TimeSpan.Zero"/> while it is not known.</param>
+	void ReportPosition(TimeSpan position, TimeSpan duration);
+
+	/// <summary>
+	/// Reports that playback reached the end of the media.
+	/// </summary>
+	void ReportMediaEnded();
+
+	/// <summary>
+	/// Reports that the media failed to play.
+	/// </summary>
+	/// <param name="message">What failed.</param>
+	void ReportMediaFailed(string message);
+
+	/// <summary>
+	/// Reports that the user changed the volume in the player's transport controls.
+	/// </summary>
+	/// <param name="volume">The volume, from 0 to 1.</param>
+	void ReportVolumeChanged(double volume);
+
+	/// <summary>
+	/// Reports that the user muted or unmuted the player in its transport controls.
+	/// </summary>
+	/// <param name="isMuted">Whether the player is muted.</param>
+	void ReportMuteChanged(bool isMuted);
+
+	/// <summary>
+	/// Shows the player's view full screen, or leaves full screen.
+	/// </summary>
+	void ToggleFullScreen();
+}

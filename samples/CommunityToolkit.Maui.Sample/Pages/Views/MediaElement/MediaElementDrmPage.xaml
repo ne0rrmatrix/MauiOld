@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<pages:BasePage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+				xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
+				xmlns:pages="clr-namespace:CommunityToolkit.Maui.Sample.Pages"
+				xmlns:toolkit="http://schemas.microsoft.com/dotnet/2022/maui/toolkit"
+				xmlns:viewModels="clr-namespace:CommunityToolkit.Maui.Sample.ViewModels.Views"
+				xmlns:converters="clr-namespace:CommunityToolkit.Maui.Sample.Converters"
+				x:TypeArguments="viewModels:MediaElementDrmViewModel"
+				x:DataType="viewModels:MediaElementDrmViewModel"
+				x:Class="CommunityToolkit.Maui.Sample.Pages.Views.MediaElementDrmPage"
+				Title="MediaElement DRM">
+
+	<pages:BasePage.Resources>
+		<converters:SecondsToStringConverter x:Key="SecondsToStringConverter" />
+	</pages:BasePage.Resources>
+
+	<ScrollView>
+		<Grid RowSpacing="8" Padding="12">
+			<Grid.RowDefinitions>
+				<RowDefinition Height="512" />
+				<RowDefinition Height="Auto" />
+				<RowDefinition Height="Auto" />
+				<RowDefinition Height="Auto" />
+				<RowDefinition Height="Auto" />
+				<RowDefinition Height="Auto" />
+			</Grid.RowDefinitions>
+
+			<!-- Media Player -->
+			<toolkit:MediaElement
+				x:Name="MediaElement"
+				ShouldAutoPlay="True"
+				ShouldShowPlaybackControls="True"
+				MediaEnded="OnMediaEnded"
+				MediaFailed="OnMediaFailed"
+				MediaOpened="OnMediaOpened"
+				PositionChanged="OnPositionChanged"
+				StateChanged="OnStateChanged"
+				SeekCompleted="OnSeekCompleted"/>
+
+			<!-- Status Bar -->
+			<HorizontalStackLayout Grid.Row="1" Spacing="8">
+				<Label x:Name="StatusLabel" VerticalOptions="Center">
+					<Label.FormattedText>
+						<FormattedString>
+							<Span Text="State: " FontAttributes="Bold" />
+							<Span x:Name="StateText" Text="None" />
+							<Span Text="  |  " />
+							<Span Text="Dim: " FontAttributes="Bold" />
+							<Span x:Name="DimensionsText" Text="0x0" />
+						</FormattedString>
+					</Label.FormattedText>
+				</Label>
+			</HorizontalStackLayout>
+
+			<!-- Transport Controls -->
+			<Grid Grid.Row="2" Padding="0,4" ColumnDefinitions="*,*,*,*" ColumnSpacing="5">
+				<Button Grid.Column="0" Text="Play" Clicked="OnPlayClicked" />
+				<Button Grid.Column="1" Text="Pause" Clicked="OnPauseClicked" />
+				<Button Grid.Column="2" Text="Stop" Clicked="OnStopClicked" />
+				<Button Grid.Column="3" Text="Mute" Clicked="OnMuteClicked" />
+			</Grid>
+
+			<!-- Position Slider -->
+			<Slider
+				x:Name="PositionSlider"
+				Grid.Row="3"
+				MinimumTrackColor="Gray"
+				DragStarted="Slider_DragStarted"
+				DragCompleted="Slider_DragCompleted"/>
+
+			<Grid Grid.Row="4">
+				<Label HorizontalOptions="Start" x:DataType="toolkit:MediaElement"
+					   Text="{Binding Position, Source={x:Reference MediaElement}, Converter={StaticResource SecondsToStringConverter}}" />
+				<Label HorizontalOptions="End" HorizontalTextAlignment="End" x:DataType="toolkit:MediaElement"
+					   Text="{Binding Duration, Source={x:Reference MediaElement}, Converter={StaticResource SecondsToStringConverter}}" />
+			</Grid>
+
+			<!-- DRM Playback Info -->
+			<VerticalStackLayout Grid.Row="5" Spacing="4" Padding="0,12,0,0">
+				<Label Text="DRM Playback Info" FontSize="18" FontAttributes="Bold" />
+				<Label x:Name="DrmInfoLabel" FontSize="14" TextColor="Gray"
+					   Text="Loading device-specific DRM content…" />
+			</VerticalStackLayout>
+		</Grid>
+	</ScrollView>
+</pages:BasePage>

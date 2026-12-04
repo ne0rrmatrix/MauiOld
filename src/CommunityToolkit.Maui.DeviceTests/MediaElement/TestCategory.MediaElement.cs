@@ -26,4 +26,6 @@ public static partial class TestCategory
 	public const string MediaMetadataWindows = nameof(MediaMetadataWindows);
 
 	public const string AppPackageServiceWindows = nameof(AppPackageServiceWindows);
+
+	public const string ProtectedMediaWindows = nameof(ProtectedMediaWindows);
 }

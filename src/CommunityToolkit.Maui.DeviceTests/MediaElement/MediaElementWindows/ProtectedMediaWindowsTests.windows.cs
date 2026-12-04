@@ -1,0 +1,466 @@
+using System.Collections.Concurrent;
+using CommunityToolkit.Maui.Core;
+using CommunityToolkit.Maui.Views;
+using FrameworkElement = Microsoft.UI.Xaml.FrameworkElement;
+using MediaPlayerElement = Microsoft.UI.Xaml.Controls.MediaPlayerElement;
+using MediaTransportControls = Microsoft.UI.Xaml.Controls.MediaTransportControls;
+
+namespace CommunityToolkit.Maui.DeviceTests;
+
+public sealed record WinProtectedMediaCall(string Name, object? Argument = null);
+
+// Records what the MediaElement asks of it. Created on the UI thread, like the players of a real factory, because its view is a XAML element.
+public sealed class WinFakeProtectedMediaPlayer(IProtectedMediaPlayerHost host) : IProtectedMediaPlayer
+{
+	readonly ConcurrentQueue<WinProtectedMediaCall> calls = new();
+	volatile bool isDisposed;
+	volatile bool wasCalledOffTheUiThread;
+
+	public IProtectedMediaPlayerHost Host { get; } = host;
+
+	public FrameworkElement View { get; } = new Microsoft.UI.Xaml.Controls.Grid();
+
+	public bool IsDisposed => isDisposed;
+
+	// IProtectedMediaPlayer is called on the UI thread, which has a DispatcherQueue
+	public bool WasCalledOffTheUiThread => wasCalledOffTheUiThread;
+
+	// Returns the calls since the last TakeCalls, so that a step of a test sees only the calls it caused.
+	public WinProtectedMediaCall[] TakeCalls()
+	{
+		var taken = new List<WinProtectedMediaCall>();
+		while (calls.TryDequeue(out var call))
+		{
+			taken.Add(call);
+		}
+
+		return [.. taken];
+	}
+
+	public void Play() => calls.Enqueue(new(nameof(Play)));
+
+	public void Pause() => calls.Enqueue(new(nameof(Pause)));
+
+	public void Stop() => calls.Enqueue(new(nameof(Stop)));
+
+	public void Seek(TimeSpan position)
+	{
+		wasCalledOffTheUiThread |= Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread() is null;
+		calls.Enqueue(new(nameof(Seek), position));
+	}
+
+	public void SetSpeed(double speed) => calls.Enqueue(new(nameof(SetSpeed), speed));
+
+	public void SetVolume(double volume) => calls.Enqueue(new(nameof(SetVolume), volume));
+
+	public void SetAspect(Aspect aspect) => calls.Enqueue(new(nameof(SetAspect), aspect));
+
+	public void Dispose()
+	{
+		calls.Enqueue(new(nameof(Dispose)));
+		isDisposed = true;
+	}
+}
+
+public sealed class WinFakeProtectedMediaPlayerFactory : IProtectedMediaPlayerFactory
+{
+	public bool CanPlayPlayReady { get; init; } = true;
+
+	// Thrown by CreateAsync in place of a player.
+	public Exception? CreationException { get; init; }
+
+	// CreateAsync waits for it before it creates the player.
+	public Task? CreationGateTask { get; init; }
+
+	public ConcurrentQueue<ProtectedMediaRequest> Requests { get; } = new();
+
+	public ConcurrentQueue<IProtectedMediaPlayerHost> Hosts { get; } = new();
+
+	public ConcurrentQueue<WinFakeProtectedMediaPlayer> Players { get; } = new();
+
+	public bool CanPlay(DrmScheme scheme) => CanPlayPlayReady && scheme is DrmScheme.PlayReady;
+
+	public async Task<IProtectedMediaPlayer> CreateAsync(ProtectedMediaRequest request, IProtectedMediaPlayerHost host, CancellationToken token)
+	{
+		Requests.Enqueue(request);
+		Hosts.Enqueue(host);
+
+		// Resumes on the UI thread, where the MediaElement called it, so the player's view is created there
+		if (CreationGateTask is not null)
+		{
+			await CreationGateTask;
+		}
+
+		if (CreationException is not null)
+		{
+			throw CreationException;
+		}
+
+		var player = new WinFakeProtectedMediaPlayer(host);
+		Players.Enqueue(player);
+		return player;
+	}
+}
+
+// The extension point that the CommunityToolkit.Maui.MediaElement.PlayReady package plugs into: a source with a DrmConfiguration is played by the
+// player of the IProtectedMediaPlayerFactory registered in the app's services. A fake factory stands in for the package, so these tests need neither
+// a license server nor a PlayReady CDM.
+[Category(TestCategory.ProtectedMediaWindows)]
+[Collection(TestCollections.DisableParallelization)]
+public class ProtectedMediaWindowsTests : WinMediaTestBase
+{
+	static readonly Uri manifestUri = new("https://media.example/protected/manifest.mpd");
+	static readonly Uri licenseServerUri = new("https://license.example/playready");
+
+	const string authorizationHeader = "Bearer manifest-token";
+
+	void SetupProtectedMediaBuilder(IProtectedMediaPlayerFactory factory) =>
+		SetupBuilder(builder =>
+		{
+			builder.ConfigureMauiHandlers(handlers => handlers.AddHandler<MediaElement, WinMediaHandler>());
+			builder.Services.AddSingleton(factory);
+		});
+
+	static UriMediaSource NewProtectedSource(DrmScheme scheme = DrmScheme.PlayReady)
+	{
+		var source = new UriMediaSource
+		{
+			Uri = manifestUri,
+			DrmConfiguration = new DrmConfiguration { Scheme = scheme, LicenseServerUrl = licenseServerUri },
+		};
+		source.HttpHeaders["Authorization"] = authorizationHeader;
+		return source;
+	}
+
+	static bool ShowsMediaPlayerElement(WinMediaHandler handler) => handler.MauiView.Children.OfType<MediaPlayerElement>().Any();
+
+	async Task<(MediaElement View, WinMediaHandler Handler, WinFakeProtectedMediaPlayer Player)> ConnectProtectedAsync(
+		WinFakeProtectedMediaPlayerFactory factory, Action<MediaElement>? configure = null)
+	{
+		SetupProtectedMediaBuilder(factory);
+		await RequireMediaPlayerAsync();
+
+		var view = NewMediaElement(view =>
+		{
+			configure?.Invoke(view);
+			view.Source = NewProtectedSource();
+		});
+		var handler = await ConnectAsync(view);
+
+		await WaitUntilOnUiAsync(() => factory.Players.TryPeek(out var shown) && handler.MauiView.Children.Contains(shown.View),
+			"The view of the protected media player was never shown.");
+
+		return (view, handler, Assert.Single(factory.Players));
+	}
+
+	[Fact]
+	public async Task ProtectedSourceWithoutAFactoryFailsAndNamesThePackageThatPlaysIt()
+	{
+		SetupWindowsBuilder();
+		await RequireMediaPlayerAsync();
+
+		var view = NewMediaElement(view => view.Source = NewProtectedSource());
+		var failures = RecordFailures(view);
+		var handler = await ConnectAsync(view);
+
+		await WaitUntilAsync(() => !failures.IsEmpty, "A PlayReady source without a registered factory never raised MediaFailed.");
+
+		var failure = Assert.Single(failures);
+		Assert.Contains("CommunityToolkit.Maui.MediaElement.PlayReady", failure.ErrorMessage, StringComparison.Ordinal);
+		Assert.Contains("UseMauiCommunityToolkitMediaElementPlayReady", failure.ErrorMessage, StringComparison.Ordinal);
+		Assert.Equal(MediaElementState.Failed, view.CurrentState);
+		Assert.True(await InvokeOnMainThreadAsync(() => ShowsMediaPlayerElement(handler)));
+	}
+
+	[Theory]
+	[InlineData(false, DrmScheme.PlayReady)]
+	[InlineData(true, DrmScheme.Widevine)]
+	public async Task ProtectedSourceThatTheFactoryCannotPlayFailsWithoutAskingForAPlayer(bool canPlayPlayReady, DrmScheme scheme)
+	{
+		var factory = new WinFakeProtectedMediaPlayerFactory { CanPlayPlayReady = canPlayPlayReady };
+		SetupProtectedMediaBuilder(factory);
+		await RequireMediaPlayerAsync();
+
+		var view = NewMediaElement(view => view.Source = NewProtectedSource(scheme));
+		var failures = RecordFailures(view);
+		await ConnectAsync(view);
+
+		await WaitUntilAsync(() => !failures.IsEmpty, $"A {scheme} source that the factory cannot play never raised MediaFailed.");
+
+		Assert.Contains(scheme.ToString(), Assert.Single(failures).ErrorMessage, StringComparison.Ordinal);
+		Assert.Empty(factory.Requests);
+	}
+
+	[Fact]
+	public async Task ProtectedSourceShowsThePlayersViewInPlaceOfTheMediaPlayerElement()
+	{
+		var factory = new WinFakeProtectedMediaPlayerFactory();
+
+		var (view, handler, player) = await ConnectProtectedAsync(factory, view =>
+		{
+			view.Aspect = Aspect.Fill;
+			view.Volume = 0.4;
+		});
+
+		var request = Assert.Single(factory.Requests);
+		Assert.Equal(manifestUri, request.Source);
+		Assert.Same(((UriMediaSource)view.Source!).DrmConfiguration, request.DrmConfiguration);
+		Assert.Equal(authorizationHeader, request.HttpHeaders["Authorization"]);
+
+		Assert.False(await InvokeOnMainThreadAsync(() => ShowsMediaPlayerElement(handler)));
+		Assert.Equal(MediaElementState.Opening, view.CurrentState);
+
+		var calls = player.TakeCalls();
+		Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetAspect), Aspect.Fill), calls);
+		Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetVolume), 0.4), calls);
+	}
+
+	[Fact]
+	public async Task WhatTheProtectedPlayerReportsReachesTheMediaElement()
+	{
+		var factory = new WinFakeProtectedMediaPlayerFactory();
+		var (view, _, player) = await ConnectProtectedAsync(factory);
+
+		var openedCount = 0;
+		var endedCount = 0;
+		view.MediaOpened += (_, _) => Interlocked.Increment(ref openedCount);
+		view.MediaEnded += (_, _) => Interlocked.Increment(ref endedCount);
+		var failures = RecordFailures(view);
+
+		await InvokeOnMainThreadAsync(() =>
+		{
+			player.Host.ReportMediaOpened(1280, 720, TimeSpan.FromSeconds(30));
+			Assert.Equal(1280, view.MediaWidth);
+			Assert.Equal(720, view.MediaHeight);
+			Assert.Equal(TimeSpan.FromSeconds(30), view.Duration);
+			Assert.Equal(1, Volatile.Read(ref openedCount));
+
+			player.Host.ReportStateChanged(MediaElementState.Playing);
+			Assert.Equal(MediaElementState.Playing, view.CurrentState);
+
+			player.Host.ReportPosition(TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(31));
+			Assert.Equal(TimeSpan.FromSeconds(5), view.Position);
+			Assert.Equal(TimeSpan.FromSeconds(31), view.Duration);
+
+			// A duration the player does not know yet leaves the one it reported
+			player.Host.ReportPosition(TimeSpan.FromSeconds(6), TimeSpan.Zero);
+			Assert.Equal(TimeSpan.FromSeconds(6), view.Position);
+			Assert.Equal(TimeSpan.FromSeconds(31), view.Duration);
+
+			player.Host.ReportMediaEnded();
+			Assert.Equal(1, Volatile.Read(ref endedCount));
+			Assert.Equal(MediaElementState.Stopped, view.CurrentState);
+
+			player.Host.ReportMediaFailed("The license expired.");
+			Assert.Equal("The license expired.", Assert.Single(failures).ErrorMessage);
+			Assert.Equal(MediaElementState.Failed, view.CurrentState);
+		});
+	}
+
+	[Fact]
+	public async Task TheVolumeAndMuteThePlayerReportsUpdateTheMediaElementAndComeBackToThePlayer()
+	{
+		var factory = new WinFakeProtectedMediaPlayerFactory();
+		var (view, _, player) = await ConnectProtectedAsync(factory);
+		player.TakeCalls();
+
+		await InvokeOnMainThreadAsync(() => player.Host.ReportVolumeChanged(0.25));
+		Assert.Equal(0.25, view.Volume);
+		Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetVolume), 0.25), player.TakeCalls());
+
+		await InvokeOnMainThreadAsync(() => player.Host.ReportMuteChanged(true));
+		Assert.True(view.ShouldMute);
+		Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetVolume), 0.0), player.TakeCalls());
+	}
+
+	[Fact]
+	public async Task TheMediaElementsCommandsAndPropertiesReachTheProtectedPlayer()
+	{
+		var factory = new WinFakeProtectedMediaPlayerFactory();
+		var (view, _, player) = await ConnectProtectedAsync(factory);
+		player.TakeCalls();
+
+		var seekCompletedCount = 0;
+		view.SeekCompleted += (_, _) => Interlocked.Increment(ref seekCompletedCount);
+
+		WinProtectedMediaCall[] Run(Action action)
+		{
+			action();
+			return player.TakeCalls();
+		}
+
+		await InvokeOnMainThreadAsync(() =>
+		{
+			Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.Play)), Run(view.Play));
+			Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.Pause)), Run(view.Pause));
+
+			Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.Stop)), Run(view.Stop));
+			Assert.Equal(MediaElementState.Stopped, view.CurrentState);
+
+			Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetSpeed), 1.5), Run(() => view.Speed = 1.5));
+
+			// The MediaElement pauses instead of asking for a rate of 0
+			var zeroSpeedCalls = Run(() => view.Speed = 0);
+			Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.Pause)), zeroSpeedCalls);
+			Assert.DoesNotContain(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetSpeed), 0.0), zeroSpeedCalls);
+
+			Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetAspect), Aspect.AspectFill), Run(() => view.Aspect = Aspect.AspectFill));
+			Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetVolume), 0.3), Run(() => view.Volume = 0.3));
+			Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetVolume), 0.0), Run(() => view.ShouldMute = true));
+			Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetVolume), 0.3), Run(() => view.ShouldMute = false));
+		});
+
+		// The waits are bounded: a SeekTo that never completes must fail this test, not hang the run.
+		await InvokeOnMainThreadAsync(async () => await view.SeekTo(TimeSpan.FromSeconds(7)).WaitAsync(TimeSpan.FromMilliseconds(decodeTimeoutMilliseconds)));
+		Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.Seek), TimeSpan.FromSeconds(7)), player.TakeCalls());
+		Assert.Equal(1, Volatile.Read(ref seekCompletedCount));
+	}
+
+	[Fact]
+	public async Task ASeekFromAnotherThreadReachesTheProtectedPlayerOnTheUiThread()
+	{
+		var factory = new WinFakeProtectedMediaPlayerFactory();
+		var (_, handler, player) = await ConnectProtectedAsync(factory);
+		player.TakeCalls();
+
+		// The manager's Seek runs on the thread of the SeekTo that asked for it, and an app can call SeekTo from any thread
+		await Task.Run(() => handler.Manager!.Seek(TimeSpan.FromSeconds(4), CancellationToken.None)).WaitAsync(TimeSpan.FromMilliseconds(decodeTimeoutMilliseconds));
+
+		Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.Seek), TimeSpan.FromSeconds(4)), player.TakeCalls());
+		Assert.False(player.WasCalledOffTheUiThread, "The protected media player was asked to seek off the UI thread.");
+	}
+
+	[Fact]
+	public async Task ANullSourceDisposesTheProtectedPlayerShowsTheMediaPlayerElementAndIgnoresTheOldPlayer()
+	{
+		var factory = new WinFakeProtectedMediaPlayerFactory();
+		var (view, handler, player) = await ConnectProtectedAsync(factory);
+
+		var openedCount = 0;
+		view.MediaOpened += (_, _) => Interlocked.Increment(ref openedCount);
+		var failures = RecordFailures(view);
+
+		await SetSourceAsync(view, null);
+
+		await WaitUntilAsync(() => player.IsDisposed, "A null source never disposed the protected media player.");
+		await WaitUntilOnUiAsync(() => ShowsMediaPlayerElement(handler) && !handler.MauiView.Children.Contains(player.View),
+			"A null source never put the MediaPlayerElement back in place of the protected player's view.");
+
+		var volume = view.Volume;
+		await InvokeOnMainThreadAsync(() =>
+		{
+			player.TakeCalls();
+
+			// What the old player still reports changes nothing
+			player.Host.ReportMediaOpened(640, 360, TimeSpan.FromSeconds(10));
+			player.Host.ReportStateChanged(MediaElementState.Playing);
+			player.Host.ReportVolumeChanged(volume / 2);
+			player.Host.ReportMediaFailed("A late failure.");
+			player.Host.ToggleFullScreen();
+
+			// and the MediaElement no longer calls it
+			view.Volume = volume / 3;
+		});
+
+		Assert.Equal(0, Volatile.Read(ref openedCount));
+		Assert.Equal(0, view.MediaWidth);
+		Assert.NotEqual(MediaElementState.Playing, view.CurrentState);
+		Assert.Equal(volume / 3, view.Volume);
+		Assert.Empty(failures);
+		Assert.Empty(player.TakeCalls());
+	}
+
+	[Fact]
+	public async Task AnotherProtectedSourceReplacesThePlayerAndItsView()
+	{
+		var factory = new WinFakeProtectedMediaPlayerFactory();
+		var (view, handler, first) = await ConnectProtectedAsync(factory);
+
+		await SetSourceAsync(view, NewProtectedSource());
+
+		await WaitUntilAsync(() => factory.Players.Count is 2, "The second protected source never created a player.");
+		var second = factory.Players.Last();
+
+		await WaitUntilOnUiAsync(() => handler.MauiView.Children.Contains(second.View), "The view of the second protected player was never shown.");
+		Assert.True(first.IsDisposed);
+		Assert.False(second.IsDisposed);
+		Assert.True(await InvokeOnMainThreadAsync(() => !handler.MauiView.Children.Contains(first.View) && !ShowsMediaPlayerElement(handler)));
+	}
+
+	[Fact]
+	public async Task AFailedCreationRaisesMediaFailedAndDetachesItsHost()
+	{
+		var factory = new WinFakeProtectedMediaPlayerFactory { CreationException = new InvalidOperationException("The license server refused the request.") };
+		SetupProtectedMediaBuilder(factory);
+		await RequireMediaPlayerAsync();
+
+		var view = NewMediaElement(view => view.Source = NewProtectedSource());
+		var failures = RecordFailures(view);
+		var handler = await ConnectAsync(view);
+
+		await WaitUntilAsync(() => !failures.IsEmpty, "A failed creation of the protected player never raised MediaFailed.");
+
+		Assert.Equal("The license server refused the request.", Assert.Single(failures).ErrorMessage);
+		Assert.Equal(MediaElementState.Failed, view.CurrentState);
+		Assert.True(await InvokeOnMainThreadAsync(() => ShowsMediaPlayerElement(handler)));
+
+		var host = Assert.Single(factory.Hosts);
+		await InvokeOnMainThreadAsync(() => host.ReportStateChanged(MediaElementState.Playing));
+		Assert.Equal(MediaElementState.Failed, view.CurrentState);
+	}
+
+	[Fact]
+	public async Task ACreationThatANewerSourceSupersededDisposesItsPlayerWithoutShowingIt()
+	{
+		var creationGateSource = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+		var factory = new WinFakeProtectedMediaPlayerFactory { CreationGateTask = creationGateSource.Task };
+		SetupProtectedMediaBuilder(factory);
+		await RequireMediaPlayerAsync();
+
+		var view = NewMediaElement(view => view.Source = NewProtectedSource());
+		var handler = await ConnectAsync(view);
+		await WaitUntilAsync(() => !factory.Requests.IsEmpty, "The protected source never asked the factory for a player.");
+
+		await SetSourceAsync(view, null);
+		creationGateSource.SetResult();
+
+		await WaitUntilAsync(() => factory.Players.TryPeek(out var created) && created.IsDisposed, "The superseded player was never disposed.");
+		var player = Assert.Single(factory.Players);
+
+		Assert.True(await InvokeOnMainThreadAsync(() => ShowsMediaPlayerElement(handler) && !handler.MauiView.Children.Contains(player.View)));
+
+		await InvokeOnMainThreadAsync(() => player.Host.ReportStateChanged(MediaElementState.Playing));
+		Assert.NotEqual(MediaElementState.Playing, view.CurrentState);
+	}
+
+	[Fact]
+	public async Task DisconnectingTheHandlerDisposesTheProtectedPlayer()
+	{
+		var factory = new WinFakeProtectedMediaPlayerFactory();
+		var (view, handler, player) = await ConnectProtectedAsync(factory);
+
+		await InvokeOnMainThreadAsync(() => ((IElementHandler)handler).DisconnectHandler());
+
+		Assert.True(player.IsDisposed);
+
+		var openedCount = 0;
+		view.MediaOpened += (_, _) => Interlocked.Increment(ref openedCount);
+		await InvokeOnMainThreadAsync(() => player.Host.ReportMediaOpened(640, 360, TimeSpan.FromSeconds(10)));
+		Assert.Equal(0, Volatile.Read(ref openedCount));
+	}
+
+	[Fact]
+	public async Task TheHostOffersTheTransportControlsStyleOfTheMediaElement()
+	{
+		var factory = new WinFakeProtectedMediaPlayerFactory();
+		var (_, handler, player) = await ConnectProtectedAsync(factory);
+
+		await InvokeOnMainThreadAsync(() =>
+		{
+			var style = player.Host.TransportControlsStyle;
+			Assert.NotNull(style);
+			Assert.Equal(typeof(MediaTransportControls), style.TargetType);
+			Assert.Same(handler.MauiView.Resources["customTransportcontrols"], style);
+		});
+	}
+}

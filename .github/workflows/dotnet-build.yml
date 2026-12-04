@@ -27,6 +27,7 @@ env:
     PathToCommunityToolkitCoreCsproj: 'src/CommunityToolkit.Maui.Core/CommunityToolkit.Maui.Core.csproj'
     PathToCommunityToolkitCameraCsproj: 'src/CommunityToolkit.Maui.Camera/CommunityToolkit.Maui.Camera.csproj'
     PathToCommunityToolkitMediaElementCsproj: 'src/CommunityToolkit.Maui.MediaElement/CommunityToolkit.Maui.MediaElement.csproj'
+    PathToCommunityToolkitMediaElementPlayReadyCsproj: 'src/CommunityToolkit.Maui.MediaElement.PlayReady/CommunityToolkit.Maui.MediaElement.PlayReady.csproj'
     PathToCommunityToolkitSampleCsproj: 'samples/CommunityToolkit.Maui.Sample/CommunityToolkit.Maui.Sample.csproj'
     PathToCommunityToolkitUnitTestProjectDirectory: 'src/CommunityToolkit.Maui.UnitTests'
     PathToCommunityToolkitAnalyzersCsproj: 'src/CommunityToolkit.Maui.Analyzers/CommunityToolkit.Maui.Analyzers.csproj'
@@ -196,6 +197,11 @@ jobs:
             -   name: 'Build CommunityToolkit.Maui.MediaElement'
                 run: dotnet build ${{ env.PathToCommunityToolkitMediaElementCsproj }} -c Release -p:PackageVersion=${{ env.NugetPackageVersionMediaElement }} -p:Version=${{ env.NugetPackageVersionMediaElement }}
 
+            # Released with MediaElement (the -mediaelement tags), whose Windows extension point it implements. On Windows it builds its native
+            # PlayReady component (x64 and ARM64) with the C++ tools of the runner's Visual Studio; elsewhere it has no Windows target.
+            -   name: 'Build CommunityToolkit.Maui.MediaElement.PlayReady'
+                run: dotnet build ${{ env.PathToCommunityToolkitMediaElementPlayReadyCsproj }} -c Release -p:PackageVersion=${{ env.NugetPackageVersionMediaElement }} -p:Version=${{ env.NugetPackageVersionMediaElement }}
+
             -   name: 'Build CommunityToolkit.Maui.Core'
                 run: dotnet build ${{ env.PathToCommunityToolkitCoreCsproj }} -c Release -p:PackageVersion=${{ env.NugetPackageVersion }} -p:Version=${{ env.NugetPackageVersion }}
 
@@ -266,6 +272,9 @@ jobs:
 
             -   name: Pack CommunityToolkit.Maui.MediaElement NuGet
                 run: dotnet pack -c Release ${{ env.PathToCommunityToolkitMediaElementCsproj }} -p:PackageVersion=${{ env.NugetPackageVersionMediaElement }} -p:Version=${{ env.NugetPackageVersionMediaElement }}
+
+            -   name: Pack CommunityToolkit.Maui.MediaElement.PlayReady NuGet
+                run: dotnet pack -c Release ${{ env.PathToCommunityToolkitMediaElementPlayReadyCsproj }} -p:PackageVersion=${{ env.NugetPackageVersionMediaElement }} -p:Version=${{ env.NugetPackageVersionMediaElement }}
 
             -   name: Copy NuGet Packages to Staging Directory
                 if: ${{ runner.os == 'Windows' }}
