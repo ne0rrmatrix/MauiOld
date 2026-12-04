@@ -3,7 +3,7 @@ using System.Runtime.InteropServices;
 
 namespace CommunityToolkit.Maui.PlayReady;
 
-/// <summary>Native backend playback/error state, mirroring the native <c>FgPlayReadySnapshot.state</c> values.</summary>
+/// <summary>Native backend playback/error state, mirroring the native <c>CtmPlayReadySnapshot.state</c> values.</summary>
 enum PlayReadyNativeState
 {
 	Idle = 0,
@@ -43,7 +43,7 @@ sealed class PlayReadyOpenRequest
 	public bool RequiresPersistentLicense { get; init; } = true;
 }
 
-/// <summary>Blittable mirror of the native <c>FgPlayReadySnapshot</c>. Field order and types must match exactly —
+/// <summary>Blittable mirror of the native <c>CtmPlayReadySnapshot</c>. Field order and types must match exactly —
 /// this is read straight out of native process-global atomics on every poll.</summary>
 [StructLayout(LayoutKind.Sequential)]
 struct PlayReadyNativeSnapshot
@@ -63,7 +63,7 @@ struct PlayReadyNativeSnapshot
 
 /// <summary>
 /// Drives the vendored native PlayReady backend (<c>Native/PlayReadyNative</c>, built as
-/// <c>FluentGpu.PlayReady.Native.dll</c>): an in-process Media Foundation CDM + custom CENC <c>IMFMediaSource</c>
+/// <c>CommunityToolkit.Maui.MediaElement.PlayReady.Native.dll</c>): an in-process Media Foundation CDM + custom CENC <c>IMFMediaSource</c>
 /// that decodes protected DASH/CENC content and publishes a same-process, shareable DirectComposition surface
 /// handle (MauiMediaElement shows it in a SwapChainPanel).
 /// <para>License acquisition is bridged back to managed code: the native CDM raises a challenge on an MF thread via
@@ -73,7 +73,7 @@ struct PlayReadyNativeSnapshot
 /// </summary>
 sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 {
-	const string nativeLibraryName = "FluentGpu.PlayReady.Native.dll";
+	const string nativeLibraryName = "CommunityToolkit.Maui.MediaElement.PlayReady.Native.dll";
 	const int errorBusy = unchecked((int)0x800700AA); // HRESULT_FROM_WIN32(ERROR_BUSY)
 
 	static readonly HttpClient licenseHttpClient = new();
@@ -183,9 +183,9 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 			var callback = (nint)(delegate* unmanaged[Stdcall]<nint, byte*, int, char*, delegate* unmanaged[Stdcall]<nint, byte*, int, void>, nint, int>)&LicenseThunk;
 			var ctx = GCHandle.ToIntPtr(self);
 
-			var hr = Native.FgPlayReadyRunEx(dataRoot, ref desc, callback, ctx);
+			var hr = Native.CtmPlayReadyRunEx(dataRoot, ref desc, callback, ctx);
 
-			// The native session is a process-global singleton (a CAS latch inside FgPlayReadyRunEx). A previous
+			// The native session is a process-global singleton (a CAS latch inside CtmPlayReadyRunEx). A previous
 			// session that wasn't fully torn down (a missed Stop, or teardown still mid-flight) wedges every later
 			// open with ERROR_BUSY — signal it to stop and retry on a bounded backoff instead of failing outright.
 			if (hr == errorBusy && !disposed)
@@ -195,7 +195,7 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 				{
 					try
 					{
-						Native.FgPlayReadyStop();
+						Native.CtmPlayReadyStop();
 					}
 					catch (DllNotFoundException)
 					{
@@ -203,7 +203,7 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 					}
 
 					Thread.Sleep(200);
-					hr = Native.FgPlayReadyRunEx(dataRoot, ref desc, callback, ctx);
+					hr = Native.CtmPlayReadyRunEx(dataRoot, ref desc, callback, ctx);
 				}
 			}
 		}
@@ -306,21 +306,21 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 	static string? FormatHeaderLines(IDictionary<string, string> headers) =>
 		headers.Count is 0 ? null : string.Join('\n', headers.Select(h => $"{h.Key}: {h.Value}"));
 
-	public void Play() => TryInvoke(static () => Native.FgPlayReadyPlay());
+	public void Play() => TryInvoke(static () => Native.CtmPlayReadyPlay());
 
-	public void Pause() => TryInvoke(static () => Native.FgPlayReadyPause());
+	public void Pause() => TryInvoke(static () => Native.CtmPlayReadyPause());
 
 	public void Stop()
 	{
-		TryInvoke(static () => Native.FgPlayReadyStop());
+		TryInvoke(static () => Native.CtmPlayReadyStop());
 	}
 
 	public void Seek(TimeSpan position, bool exact = true) =>
-		TryInvoke(() => Native.FgPlayReadySeekEx((long)position.TotalMilliseconds, exact ? 0 : 1));
+		TryInvoke(() => Native.CtmPlayReadySeekEx((long)position.TotalMilliseconds, exact ? 0 : 1));
 
-	public void SetVolume(double volume) => TryInvoke(() => Native.FgPlayReadySetVolume(Math.Clamp(volume, 0, 1)));
+	public void SetVolume(double volume) => TryInvoke(() => Native.CtmPlayReadySetVolume(Math.Clamp(volume, 0, 1)));
 
-	public void SetRate(double rate) => TryInvoke(() => Native.FgPlayReadySetRate(rate <= 0 ? 1 : rate));
+	public void SetRate(double rate) => TryInvoke(() => Native.CtmPlayReadySetRate(rate <= 0 ? 1 : rate));
 
 	/// <summary>Reads the current native state/position/duration/surface-handle snapshot. Returns <see langword="false"/>
 	/// only when the native module is entirely unavailable (never thrown as <see cref="DllNotFoundException"/> —
@@ -336,7 +336,7 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 
 		try
 		{
-			return Native.FgPlayReadyGetSnapshot(out snapshot) >= 0;
+			return Native.CtmPlayReadyGetSnapshot(out snapshot) >= 0;
 		}
 		catch (DllNotFoundException)
 		{
@@ -372,7 +372,7 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 		disposed = true;
 		try
 		{
-			Native.FgPlayReadyStop();
+			Native.CtmPlayReadyStop();
 		}
 		catch (DllNotFoundException)
 		{
@@ -387,7 +387,7 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 		}
 	}
 
-	/// <summary>Blittable mirror of the native <c>FgPlayReadyOpenDesc</c> (pointer fields are hand-marshaled to
+	/// <summary>Blittable mirror of the native <c>CtmPlayReadyOpenDesc</c> (pointer fields are hand-marshaled to
 	/// HGlobal so the whole struct stays blittable for <c>LibraryImport</c>). Layout must match the native struct in
 	/// <c>Native/PlayReadyNative/PlayReadyNative.cpp</c> field-for-field; <see cref="PersistentLicense"/> is an
 	/// ABI-appended field the native side only reads when <c>structSize</c> says it is present.</summary>
@@ -417,27 +417,27 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 	static partial class Native
 	{
 		[LibraryImport(nativeLibraryName, StringMarshalling = StringMarshalling.Utf16)]
-		internal static partial int FgPlayReadyRunEx(string baseDir, ref NativeOpenDesc desc, nint licenseCallback, nint licenseCtx);
+		internal static partial int CtmPlayReadyRunEx(string baseDir, ref NativeOpenDesc desc, nint licenseCallback, nint licenseCtx);
 
 		[LibraryImport(nativeLibraryName)]
-		internal static partial int FgPlayReadyGetSnapshot(out PlayReadyNativeSnapshot value);
+		internal static partial int CtmPlayReadyGetSnapshot(out PlayReadyNativeSnapshot value);
 
 		[LibraryImport(nativeLibraryName)]
-		internal static partial ulong FgPlayReadyPlay();
+		internal static partial ulong CtmPlayReadyPlay();
 
 		[LibraryImport(nativeLibraryName)]
-		internal static partial ulong FgPlayReadyPause();
+		internal static partial ulong CtmPlayReadyPause();
 
 		[LibraryImport(nativeLibraryName)]
-		internal static partial void FgPlayReadyStop();
+		internal static partial void CtmPlayReadyStop();
 
 		[LibraryImport(nativeLibraryName)]
-		internal static partial ulong FgPlayReadySeekEx(long positionMs, int mode);
+		internal static partial ulong CtmPlayReadySeekEx(long positionMs, int mode);
 
 		[LibraryImport(nativeLibraryName)]
-		internal static partial ulong FgPlayReadySetVolume(double volume);
+		internal static partial ulong CtmPlayReadySetVolume(double volume);
 
 		[LibraryImport(nativeLibraryName)]
-		internal static partial ulong FgPlayReadySetRate(double rate);
+		internal static partial ulong CtmPlayReadySetRate(double rate);
 	}
 }

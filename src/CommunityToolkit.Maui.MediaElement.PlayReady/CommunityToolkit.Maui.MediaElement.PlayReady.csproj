@@ -100,8 +100,8 @@
 
   <Target Name="AddPlayReadyNativeToPackage" DependsOnTargets="BuildPlayReadyNative">
     <ItemGroup>
-      <TfmSpecificPackageFile Include="$(_PlayReadyNativeOutput)\x64\Release\FluentGpu.PlayReady.Native.dll" PackagePath="runtimes/win-x64/native/" />
-      <TfmSpecificPackageFile Include="$(_PlayReadyNativeOutput)\ARM64\Release\FluentGpu.PlayReady.Native.dll" PackagePath="runtimes/win-arm64/native/" />
+      <TfmSpecificPackageFile Include="$(_PlayReadyNativeOutput)\x64\Release\CommunityToolkit.Maui.MediaElement.PlayReady.Native.dll" PackagePath="runtimes/win-x64/native/" />
+      <TfmSpecificPackageFile Include="$(_PlayReadyNativeOutput)\ARM64\Release\CommunityToolkit.Maui.MediaElement.PlayReady.Native.dll" PackagePath="runtimes/win-arm64/native/" />
     </ItemGroup>
   </Target>
 
@@ -113,7 +113,7 @@
       <_PlayReadyNativeArchitecture Condition="'$(PROCESSOR_ARCHITECTURE)' != 'ARM64'">x64</_PlayReadyNativeArchitecture>
     </PropertyGroup>
     <ItemGroup>
-      <None Include="$(_PlayReadyNativeOutput)\$(_PlayReadyNativeArchitecture)\Release\FluentGpu.PlayReady.Native.dll" Link="FluentGpu.PlayReady.Native.dll" CopyToOutputDirectory="PreserveNewest" Visible="false" />
+      <None Include="$(_PlayReadyNativeOutput)\$(_PlayReadyNativeArchitecture)\Release\CommunityToolkit.Maui.MediaElement.PlayReady.Native.dll" Link="CommunityToolkit.Maui.MediaElement.PlayReady.Native.dll" CopyToOutputDirectory="PreserveNewest" Visible="false" />
     </ItemGroup>
   </Target>
 

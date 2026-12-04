@@ -1,10 +1,10 @@
-// FluentGpu.PlayReady.Native.dll: the native half of CommunityToolkit.Maui.MediaElement.PlayReady.
+// CommunityToolkit.Maui.MediaElement.PlayReady.Native.dll: the native half of CommunityToolkit.Maui.MediaElement.PlayReady.
 //
 // Adapted from christosk92/fluent-gpu (ops/tools/playready-native/PlayReadyNative.cpp), MIT licensed (see
 // LICENSE-fluent-gpu.txt). Only the in-process protected-DASH player the package uses is kept.
 //
-// PlayReadyNativePlayer.windows.cs drives this DLL. FgPlayReadyRunEx opens a session and blocks on the caller's MTA
-// thread until FgPlayReadyStop:
+// PlayReadyNativePlayer.windows.cs drives this DLL. CtmPlayReadyRunEx opens a session and blocks on the caller's MTA
+// thread until CtmPlayReadyStop:
 //   1. The fragmented-MP4/CENC init and media segments named by the open descriptor are downloaded and demuxed in-app
 //      (CencMediaSource.h). A short burst is fetched up front; a background feeder streams the rest behind playback.
 //   2. A Media Foundation PlayReady CDM (IMFContentDecryptionModule) is created. The license challenge is handed to
@@ -33,7 +33,7 @@
 #include <chrono>
 #include <thread>
 #include <cstdint>
-#include <cstddef>      // offsetof: the per-field ABI guards (FG_DESC_HAS, FG_SNAPSHOT_HAS)
+#include <cstddef>      // offsetof: the per-field ABI guards (CTM_DESC_HAS, CTM_SNAPSHOT_HAS)
 #include <cmath>
 #include <cstdio>
 #include <atomic>
@@ -63,7 +63,7 @@ namespace WWH = winrt::Windows::Web::Http;
 
 // ── Session state published to the managed side ────────────────────────────────────────────────────────────────────
 // PlayReadyNativePlayer polls this small blittable snapshot (PlayReadyNativeSnapshot mirrors it field for field).
-struct FgPlayReadySnapshot
+struct CtmPlayReadySnapshot
 {
     int state;          // 0 idle, 1 loading, 2 playing, 3 paused, 4 stopped, 5 error, 6 ended
     int errorHr;
@@ -110,10 +110,10 @@ static std::atomic<int32_t>  g_desktopActiveVideoRepresentation{-1};
 
 // Adaptive-bitrate telemetry. V2 is a separate export: extending the original snapshot in place would make a newer
 // DLL overwrite an older caller's smaller buffer. Every field is copied only when the caller-provided size contains it.
-struct FgPlayReadySnapshotV2
+struct CtmPlayReadySnapshotV2
 {
     uint32_t structSize;
-    FgPlayReadySnapshot legacy;
+    CtmPlayReadySnapshot legacy;
     uint64_t bytesDownloaded;
     int64_t forwardBufferedMs;
     int32_t activeVideoRepresentation;
@@ -121,17 +121,17 @@ struct FgPlayReadySnapshotV2
     uint64_t downloadElapsedMs;
 };
 
-#define FG_SNAPSHOT_HAS(value, size, field) \
-    ((size) >= (uint32_t)(offsetof(FgPlayReadySnapshotV2, field) + sizeof((value)->field)))
+#define CTM_SNAPSHOT_HAS(value, size, field) \
+    ((size) >= (uint32_t)(offsetof(CtmPlayReadySnapshotV2, field) + sizeof((value)->field)))
 
-// A pending video representation switch (FgPlayReadySelectVideoRepresentation); the feeder applies it.
-struct FgVideoSwitchRequest
+// A pending video representation switch (CtmPlayReadySelectVideoRepresentation); the feeder applies it.
+struct CtmVideoSwitchRequest
 {
     int32_t index = -1;
     std::wstring initUrl, segmentBaseUrl, segmentPrefix, segmentSuffix;
 };
 static std::mutex            g_videoSwitchMx;
-static FgVideoSwitchRequest  g_videoSwitch;
+static CtmVideoSwitchRequest  g_videoSwitch;
 static std::atomic<uint64_t> g_videoSwitchRequestSeq{0}, g_videoSwitchAppliedSeq{0};
 
 // ── Open ABI ───────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -141,15 +141,15 @@ static std::atomic<uint64_t> g_videoSwitchRequestSeq{0}, g_videoSwitchAppliedSeq
 //
 // Native calls the callback to receive the license for a challenge; managed calls `deliver` to hand the bytes back
 // (native owns the destination buffer, so there is no cross-allocator free).
-typedef void    (__stdcall *FgLicenseDeliver)(void* deliverCtx, const uint8_t* license, int32_t licenseLen);
+typedef void    (__stdcall *CtmLicenseDeliver)(void* deliverCtx, const uint8_t* license, int32_t licenseLen);
 // Called on a CDM/MF thread. Returns 0 (S_OK) when `deliver` was called with a license, negative on failure (native
 // then surfaces a DRM error). `keyIdHex` may be null.
-typedef int32_t (__stdcall *FgLicenseCallback)(void* ctx, const uint8_t* challenge, int32_t challengeLen,
-                                               const wchar_t* keyIdHex, FgLicenseDeliver deliver, void* deliverCtx);
+typedef int32_t (__stdcall *CtmLicenseCallback)(void* ctx, const uint8_t* challenge, int32_t challengeLen,
+                                               const wchar_t* keyIdHex, CtmLicenseDeliver deliver, void* deliverCtx);
 
-struct FgPlayReadyOpenDesc
+struct CtmPlayReadyOpenDesc
 {
-    uint32_t       structSize;      // sizeof(FgPlayReadyOpenDesc) as the caller knows it (per-field ABI guard)
+    uint32_t       structSize;      // sizeof(CtmPlayReadyOpenDesc) as the caller knows it (per-field ABI guard)
     int32_t        mode;            // must be 0 (protected CENC source); other values are rejected
     const wchar_t* initUrl;         // video init-segment URL (required)
     const wchar_t* segmentBaseUrl;  // base URL for numbered media segments
@@ -178,16 +178,16 @@ struct FgPlayReadyOpenDesc
 // An ABI-appended field is present iff the caller's struct is large enough to CONTAIN it. A `structSize >= sizeof(whole
 // struct)` test breaks the moment another field is appended (every older but still valid caller would fail the check
 // for fields it does send), so the fields are versioned individually.
-#define FG_DESC_HAS(desc, field) \
-    ((desc)->structSize >= (uint32_t)(offsetof(FgPlayReadyOpenDesc, field) + sizeof((desc)->field)))
+#define CTM_DESC_HAS(desc, field) \
+    ((desc)->structSize >= (uint32_t)(offsetof(CtmPlayReadyOpenDesc, field) + sizeof((desc)->field)))
 
-// The active open descriptor (deep-copied by FgPlayReadyRunEx) + the managed license callback.
+// The active open descriptor (deep-copied by CtmPlayReadyRunEx) + the managed license callback.
 static std::wstring       g_openInitUrl, g_openSegBase, g_openSegPrefix, g_openSegSuffix, g_openHeaders, g_openLicenseUrl;
 static std::wstring       g_openAudioInitUrl, g_openAudioSegBase, g_openAudioSegPrefix, g_openAudioSegSuffix;
 static int                g_openStartNumber = 1, g_openSegCount = 6, g_openSegStride = 1;
 static std::vector<uint8_t> g_openPssh;
 static bool                g_openPersistentLicense = false;
-static FgLicenseCallback  g_licenseCallback = nullptr;
+static CtmLicenseCallback  g_licenseCallback = nullptr;
 static void*              g_licenseCtx = nullptr;
 static std::wstring       g_kidHex;   // hex of the content KID (parsed from init), passed to the license callback
 
@@ -858,7 +858,7 @@ static bool DriveCdmLicenseProactive(const std::vector<uint8_t>& initData)
 }
 
 // The session: demux the descriptor's CENC representation(s), build the custom IMFMediaSource, wire it to the
-// CDM-backed media engine, publish the swap-chain handle and run the transport loop until FgPlayReadyStop. Returns true
+// CDM-backed media engine, publish the swap-chain handle and run the transport loop until CtmPlayReadyStop. Returns true
 // if playback started (a usable swap-chain handle was published).
 static bool RunCustomSourceAttempt(const std::wstring& storePath)
 {
@@ -1070,7 +1070,7 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
                     }
                 }
                 uint64_t requestedSwitch = g_videoSwitchRequestSeq.load(std::memory_order_acquire);
-                FgVideoSwitchRequest requestedRepresentation;
+                CtmVideoSwitchRequest requestedRepresentation;
                 cenc::InitInfo requestedInfo;
                 if (!seeking && requestedSwitch > seenSwitch)
                 {
@@ -1347,7 +1347,7 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
         std::stringstream hs; hs << "0x" << std::hex << (uint64_t)(uintptr_t)swHandle;
         LogLine("[playready] first frame: swap-chain handle " + hs.str() + " " + std::to_string(nvw) + "x" + std::to_string(nvh));
         PublishSurface((uint64_t)(uintptr_t)swHandle, (int)nvw, (int)nvh);
-        while (!StopRequested())   // until FgPlayReadyStop
+        while (!StopRequested())   // until CtmPlayReadyStop
         {
             std::this_thread::sleep_for(std::chrono::milliseconds(80));
             LONGLONG pts; engine->OnVideoStreamTick(&pts);
@@ -1396,11 +1396,11 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
 }
 
 // ── Exports ────────────────────────────────────────────────────────────────────────────────────────────────────────
-// FgPlayReadyRunEx is blocking and runs on one managed MTA background thread. The control and snapshot exports are
+// CtmPlayReadyRunEx is blocking and runs on one managed MTA background thread. The control and snapshot exports are
 // lock-free and safe to call from the UI thread.
-extern "C" __declspec(dllexport) int __stdcall FgPlayReadyRunEx(const wchar_t* baseDir,
-                                                                const FgPlayReadyOpenDesc* desc,
-                                                                FgLicenseCallback licenseCallback, void* licenseCtx)
+extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyRunEx(const wchar_t* baseDir,
+                                                                 const CtmPlayReadyOpenDesc* desc,
+                                                                 CtmLicenseCallback licenseCallback, void* licenseCtx)
 {
     bool expected = false;
     if (!g_desktopRunning.compare_exchange_strong(expected, true)) return HRESULT_FROM_WIN32(ERROR_BUSY);
@@ -1443,18 +1443,18 @@ extern "C" __declspec(dllexport) int __stdcall FgPlayReadyRunEx(const wchar_t* b
     if (desc->startNumber >= 0) g_openStartNumber = desc->startNumber;   // DASH $Number$ may start at 0
     if (desc->segmentCount > 0) g_openSegCount    = desc->segmentCount;
     // ABI-appended fields: each read only when the caller's struct is large enough to carry it.
-    if (FG_DESC_HAS(desc, segmentStride) && desc->segmentStride > 0) g_openSegStride = desc->segmentStride;
+    if (CTM_DESC_HAS(desc, segmentStride) && desc->segmentStride > 0) g_openSegStride = desc->segmentStride;
     if (desc->httpHeaders)      g_openHeaders     = desc->httpHeaders;
     if (desc->licenseServerUrl) g_openLicenseUrl  = desc->licenseServerUrl;
     if (desc->pssh && desc->psshLen > 0) g_openPssh.assign(desc->pssh, desc->pssh + desc->psshLen);
-    if (FG_DESC_HAS(desc, audioSegmentSuffix))
+    if (CTM_DESC_HAS(desc, audioSegmentSuffix))
     {
         if (desc->audioInitUrl)        g_openAudioInitUrl   = desc->audioInitUrl;
         if (desc->audioSegmentBaseUrl) g_openAudioSegBase   = desc->audioSegmentBaseUrl;
         if (desc->audioSegmentPrefix)  g_openAudioSegPrefix = desc->audioSegmentPrefix;
         if (desc->audioSegmentSuffix)  g_openAudioSegSuffix = desc->audioSegmentSuffix;
     }
-    if (FG_DESC_HAS(desc, persistentLicense)) g_openPersistentLicense = desc->persistentLicense != 0;
+    if (CTM_DESC_HAS(desc, persistentLicense)) g_openPersistentLicense = desc->persistentLicense != 0;
     g_licenseCallback = licenseCallback;
     g_licenseCtx = licenseCtx;
 
@@ -1500,7 +1500,7 @@ extern "C" __declspec(dllexport) int __stdcall FgPlayReadyRunEx(const wchar_t* b
     return FAILED(failure) ? failure : E_FAIL;
 }
 
-extern "C" __declspec(dllexport) int __stdcall FgPlayReadyGetSnapshot(FgPlayReadySnapshot* value)
+extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyGetSnapshot(CtmPlayReadySnapshot* value)
 {
     if (!value) return E_POINTER;
     value->state = g_desktopState.load(std::memory_order_acquire);
@@ -1523,25 +1523,25 @@ static uint64_t NextTransportSeq(std::atomic<uint64_t>& seq)
 }
 
 // Adaptive bitrate: the snapshot plus download telemetry, and the representation switch request.
-extern "C" __declspec(dllexport) int __stdcall FgPlayReadyGetSnapshotV2(FgPlayReadySnapshotV2* value, uint32_t size)
+extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyGetSnapshotV2(CtmPlayReadySnapshotV2* value, uint32_t size)
 {
     if (!value || size < sizeof(uint32_t)) return E_POINTER;
     value->structSize = size;
-    if (FG_SNAPSHOT_HAS(value, size, legacy)) FgPlayReadyGetSnapshot(&value->legacy);
-    if (FG_SNAPSHOT_HAS(value, size, bytesDownloaded))
+    if (CTM_SNAPSHOT_HAS(value, size, legacy)) CtmPlayReadyGetSnapshot(&value->legacy);
+    if (CTM_SNAPSHOT_HAS(value, size, bytesDownloaded))
         value->bytesDownloaded = g_desktopBytesDownloaded.load(std::memory_order_acquire);
-    if (FG_SNAPSHOT_HAS(value, size, forwardBufferedMs))
+    if (CTM_SNAPSHOT_HAS(value, size, forwardBufferedMs))
         value->forwardBufferedMs = g_desktopForwardBufferedMs.load(std::memory_order_acquire);
-    if (FG_SNAPSHOT_HAS(value, size, activeVideoRepresentation))
+    if (CTM_SNAPSHOT_HAS(value, size, activeVideoRepresentation))
         value->activeVideoRepresentation = g_desktopActiveVideoRepresentation.load(std::memory_order_acquire);
-    if (FG_SNAPSHOT_HAS(value, size, representationAppliedSeq))
+    if (CTM_SNAPSHOT_HAS(value, size, representationAppliedSeq))
         value->representationAppliedSeq = g_videoSwitchAppliedSeq.load(std::memory_order_acquire);
-    if (FG_SNAPSHOT_HAS(value, size, downloadElapsedMs))
+    if (CTM_SNAPSHOT_HAS(value, size, downloadElapsedMs))
         value->downloadElapsedMs = g_desktopDownloadElapsedMs.load(std::memory_order_acquire);
     return S_OK;
 }
 
-extern "C" __declspec(dllexport) void __stdcall FgPlayReadyResetAdaptive()
+extern "C" __declspec(dllexport) void __stdcall CtmPlayReadyResetAdaptive()
 {
     std::lock_guard<std::mutex> lock(g_videoSwitchMx);
     g_videoSwitch = {};
@@ -1550,7 +1550,7 @@ extern "C" __declspec(dllexport) void __stdcall FgPlayReadyResetAdaptive()
     g_desktopActiveVideoRepresentation.store(-1, std::memory_order_release);
 }
 
-extern "C" __declspec(dllexport) uint64_t __stdcall FgPlayReadySelectVideoRepresentation(
+extern "C" __declspec(dllexport) uint64_t __stdcall CtmPlayReadySelectVideoRepresentation(
     int32_t index, const wchar_t* initUrl, const wchar_t* segmentBaseUrl,
     const wchar_t* segmentPrefix, const wchar_t* segmentSuffix)
 {
@@ -1566,19 +1566,19 @@ extern "C" __declspec(dllexport) uint64_t __stdcall FgPlayReadySelectVideoRepres
     return NextTransportSeq(g_videoSwitchRequestSeq);
 }
 
-// Independent sequence-numbered transport slots. The returned sequence appears in FgPlayReadySnapshot only after the
+// Independent sequence-numbered transport slots. The returned sequence appears in CtmPlayReadySnapshot only after the
 // session thread has applied (or, for play/pause, actually reached) the requested state.
-extern "C" __declspec(dllexport) uint64_t __stdcall FgPlayReadyPlay()
+extern "C" __declspec(dllexport) uint64_t __stdcall CtmPlayReadyPlay()
 {
     g_desktopDesiredPlay.store(1, std::memory_order_release);
     return NextTransportSeq(g_desktopPlayRequestSeq);
 }
-extern "C" __declspec(dllexport) uint64_t __stdcall FgPlayReadyPause()
+extern "C" __declspec(dllexport) uint64_t __stdcall CtmPlayReadyPause()
 {
     g_desktopDesiredPlay.store(0, std::memory_order_release);
     return NextTransportSeq(g_desktopPlayRequestSeq);
 }
-extern "C" __declspec(dllexport) void __stdcall FgPlayReadyStop()
+extern "C" __declspec(dllexport) void __stdcall CtmPlayReadyStop()
 {
     g_desktopDesiredPlay.store(0, std::memory_order_release);
     g_shutdownRequested.store(true, std::memory_order_release);
@@ -1586,19 +1586,19 @@ extern "C" __declspec(dllexport) void __stdcall FgPlayReadyStop()
 // mode: 0 = exact (frame-accurate; the commit of a scrub, or a direct jump), 1 = approximate (nearest keyframe; what a
 // scrub/preview wants, with no preroll decode). ONE latest-wins slot either way: seeks are never queued, because MF
 // applies queued seeks FIFO and a dragging thumb would leave the pipeline chasing positions the user has already left.
-extern "C" __declspec(dllexport) uint64_t __stdcall FgPlayReadySeekEx(int64_t positionMs, int32_t mode)
+extern "C" __declspec(dllexport) uint64_t __stdcall CtmPlayReadySeekEx(int64_t positionMs, int32_t mode)
 {
     g_desktopSeekMs.store(positionMs < 0 ? 0 : positionMs, std::memory_order_release);
     g_desktopSeekMode.store(mode != 0 ? 1 : 0, std::memory_order_release);
     return NextTransportSeq(g_desktopSeekRequestSeq);
 }
-extern "C" __declspec(dllexport) uint64_t __stdcall FgPlayReadySetVolume(double volume)
+extern "C" __declspec(dllexport) uint64_t __stdcall CtmPlayReadySetVolume(double volume)
 {
     if (volume < 0.0) volume = 0.0; else if (volume > 1.0) volume = 1.0;
     g_desktopVolMilli.store((int64_t)(volume * 1000000.0), std::memory_order_release);
     return NextTransportSeq(g_desktopVolumeRequestSeq);
 }
-extern "C" __declspec(dllexport) uint64_t __stdcall FgPlayReadySetRate(double rate)
+extern "C" __declspec(dllexport) uint64_t __stdcall CtmPlayReadySetRate(double rate)
 {
     if (!std::isfinite(rate) || rate <= 0.0) rate = 1.0;
     g_desktopRateMilli.store((int64_t)(rate * 1000000.0), std::memory_order_release);

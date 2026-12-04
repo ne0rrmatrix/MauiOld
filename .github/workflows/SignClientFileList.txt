@@ -1,2 +1,2 @@
 **/CommunityToolkit.*
-**/FluentGpu.PlayReady.Native.dll
+**/CommunityToolkit.Maui.MediaElement.PlayReady.Native.dll

@@ -16,7 +16,7 @@ sealed class PlayReadyMediaPlayerFactory : IProtectedMediaPlayerFactory
 
 		if (!PlayReadyNativePlayer.IsAvailable)
 		{
-			throw new InvalidOperationException("PlayReady is unavailable: its native component (FluentGpu.PlayReady.Native.dll) could not be loaded.");
+			throw new InvalidOperationException("PlayReady is unavailable: its native component (CommunityToolkit.Maui.MediaElement.PlayReady.Native.dll) could not be loaded.");
 		}
 
 		if (request.DrmConfiguration.LicenseServerUrl is not Uri licenseServerUrl)

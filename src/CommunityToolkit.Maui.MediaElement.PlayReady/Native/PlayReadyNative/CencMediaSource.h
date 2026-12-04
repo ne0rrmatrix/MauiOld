@@ -1,4 +1,4 @@
-// Part of FluentGpu.PlayReady.Native.dll (CommunityToolkit.Maui.MediaElement.PlayReady).
+// Part of CommunityToolkit.Maui.MediaElement.PlayReady.Native.dll (CommunityToolkit.Maui.MediaElement.PlayReady).
 // Adapted from christosk92/fluent-gpu (ops/tools/playready-native/CencMediaSource.h), MIT licensed (see
 // LICENSE-fluent-gpu.txt).
 //
