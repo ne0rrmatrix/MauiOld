@@ -303,6 +303,7 @@ struct MediaEngineNotify : public IMFMediaEngineNotify
 static void ReconcileTransport(IMFMediaEngine* engine, IMFMediaEngineEx* engineEx, bool waitForSeekBuffer = false)
 {
     uint64_t seekSeq = g_desktopSeekRequestSeq.load(std::memory_order_acquire);
+    bool hasAppliedSeek = false;
     if (seekSeq != g_desktopSeekAppliedSeq.load(std::memory_order_acquire) &&
         (!waitForSeekBuffer || g_desktopSeekBufferedSeq.load(std::memory_order_acquire) == seekSeq))
     {
@@ -319,7 +320,7 @@ static void ReconcileTransport(IMFMediaEngine* engine, IMFMediaEngineEx* engineE
             LogLine("[transport] seek to " + std::to_string((long long)seekMs) + "ms failed hr=" + HrText(hr));
         if (SUCCEEDED(hr))
         {
-            g_desktopSeekAppliedSeq.store(seekSeq, std::memory_order_release);
+            hasAppliedSeek = true;
             // At rate 0 the MF video renderer does not pre-roll, so a seek issued while PAUSED decodes nothing and the
             // surface keeps showing the pre-seek frame. One frame step forces the new frame out.
             if (engineEx && engine->IsPaused())
@@ -377,6 +378,10 @@ static void ReconcileTransport(IMFMediaEngine* engine, IMFMediaEngineEx* engineE
     // also covers a missed ENDED event. A seek to the end while PAUSED keeps reading as paused (no play intent).
     StoreSessionState(wantsPlay && atEnd ? 6 : paused ? 3 : 2);
     g_desktopPositionMs.store((int64_t)(nowSec * 1000.0), std::memory_order_release);
+    // Published after the state and position it produced, and the snapshot reads it first: a snapshot that shows the
+    // seek applied never shows the state from before it (the managed player reads that "ended" as a new end of the media)
+    if (hasAppliedSeek)
+        g_desktopSeekAppliedSeq.store(seekSeq, std::memory_order_release);
 }
 
 // Used only when the caller passes no base directory: the directory of the host executable.
@@ -1722,6 +1727,8 @@ extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyRunEx(const wchar_t* 
 extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyGetSnapshot(CtmPlayReadySnapshot* value)
 {
     if (!value) return E_POINTER;
+    // Read first: ReconcileTransport publishes it after the state and position of the seek (see there)
+    value->seekAppliedSeq = g_desktopSeekAppliedSeq.load(std::memory_order_acquire);
     value->state = g_desktopState.load(std::memory_order_acquire);
     value->errorHr = g_desktopErrorHr.load(std::memory_order_acquire);
     value->handle = g_desktopHandle.load(std::memory_order_acquire);
@@ -1730,7 +1737,6 @@ extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyGetSnapshot(CtmPlayRe
     value->positionMs = g_desktopPositionMs.load(std::memory_order_acquire);
     value->durationMs = g_desktopDurationMs.load(std::memory_order_acquire);
     value->playAppliedSeq = g_desktopPlayAppliedSeq.load(std::memory_order_acquire);
-    value->seekAppliedSeq = g_desktopSeekAppliedSeq.load(std::memory_order_acquire);
     value->volumeAppliedSeq = g_desktopVolumeAppliedSeq.load(std::memory_order_acquire);
     value->rateAppliedSeq = g_desktopRateAppliedSeq.load(std::memory_order_acquire);
     return S_OK;
