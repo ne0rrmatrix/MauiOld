@@ -32,6 +32,10 @@ partial class MediaManager : IDisposable
 	// for a source that is gone would start its playback only to be disposed
 	CancellationTokenSource? protectedMediaOpenCancellation;
 
+	// Whether the app asked to play (true) or to pause or stop (false) since the source changed, while there was no protected player yet:
+	// `Source = protectedSource; Play();` runs Play before the player exists. Null when the app asked for neither.
+	bool? shouldPlayOpenedProtectedMedia;
+
 	// States that allow changing position
 	readonly IReadOnlyList<MediaElementState> allowUpdatePositionStates =
 	[
@@ -157,6 +161,7 @@ partial class MediaManager : IDisposable
 		}
 		else
 		{
+			shouldPlayOpenedProtectedMedia = true;
 			Player?.MediaPlayer.Play();
 		}
 
@@ -176,6 +181,7 @@ partial class MediaManager : IDisposable
 		}
 		else
 		{
+			shouldPlayOpenedProtectedMedia = false;
 			Player?.MediaPlayer.Pause();
 		}
 
@@ -283,6 +289,8 @@ partial class MediaManager : IDisposable
 			}
 			return;
 		}
+
+		shouldPlayOpenedProtectedMedia = false;
 
 		if (Player is null)
 		{
@@ -505,6 +513,7 @@ partial class MediaManager : IDisposable
 		}
 
 		CleanupProtectedMediaPlayer();
+		shouldPlayOpenedProtectedMedia = null;
 
 		// The native states of a new source are reported as they come
 		lock (playbackStateLock)
@@ -1234,7 +1243,8 @@ partial class MediaManager : IDisposable
 			newPlayer.SetSpeed(MediaElement.Speed);
 		}
 
-		if (MediaElement.ShouldAutoPlay && !IsZero<double>(MediaElement.Speed))
+		// A Play, Pause or Stop of the app while the player opened wins over ShouldAutoPlay
+		if ((shouldPlayOpenedProtectedMedia ?? MediaElement.ShouldAutoPlay) && !IsZero<double>(MediaElement.Speed))
 		{
 			newPlayer.Play();
 		}

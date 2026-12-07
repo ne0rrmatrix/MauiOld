@@ -31,9 +31,9 @@ sealed partial class DashManifest
 	/// <summary>The presentation duration, <see cref="TimeSpan.Zero"/> when the manifest has none.</summary>
 	public TimeSpan Duration { get; init; }
 
-	public static async Task<DashManifest> LoadAsync(Uri mpdUri, HttpClient http)
+	public static async Task<DashManifest> LoadAsync(Uri mpdUri, HttpClient http, CancellationToken token)
 	{
-		var xml = await http.GetStringAsync(mpdUri).ConfigureAwait(false);
+		var xml = await http.GetStringAsync(mpdUri, token).ConfigureAwait(false);
 		var doc = XDocument.Parse(xml);
 		var ns = doc.Root?.Name.Namespace ?? throw new InvalidOperationException("MPD has no root element");
 

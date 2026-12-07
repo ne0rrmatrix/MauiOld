@@ -196,7 +196,9 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 		progressSlider?.IsEnabled = true;
 
 		UpdatePlayPauseVisual();
-		UpdateVolumeVisual();
+
+		// The player sets the volume as soon as it is created, usually before the template is applied
+		UpdateVolume(currentVolume);
 	}
 
 	/// <summary>Updates the current playback position displayed in the overlay.</summary>

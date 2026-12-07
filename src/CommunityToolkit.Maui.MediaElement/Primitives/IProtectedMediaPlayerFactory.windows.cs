@@ -24,8 +24,15 @@ public interface IProtectedMediaPlayerFactory
 	/// </summary>
 	/// <param name="request">The media to play.</param>
 	/// <param name="host">The MediaElement that the player reports to.</param>
-	/// <param name="token">Cancels the creation.</param>
-	/// <returns>The player, which the MediaElement shows and disposes of.</returns>
+	/// <param name="token">
+	/// Cancels the creation when the source changes or the MediaElement is disposed. It is valid only until the returned task completes.
+	/// </param>
+	/// <returns>
+	/// The player, which the MediaElement shows and disposes of. Once the task completes, the MediaElement sets the player's aspect, volume,
+	/// mute and speed, then calls <see cref="IProtectedMediaPlayer.Play"/> or <see cref="IProtectedMediaPlayer.Pause"/>: the player should not
+	/// start playing before that.
+	/// </returns>
+	/// <exception cref="OperationCanceledException"><paramref name="token"/> was cancelled: the MediaElement reports no failure.</exception>
 	/// <exception cref="Exception">The media cannot be opened: the MediaElement reports the message as a failure of the source.</exception>
 	Task<IProtectedMediaPlayer> CreateAsync(ProtectedMediaRequest request, IProtectedMediaPlayerHost host, CancellationToken token);
 }

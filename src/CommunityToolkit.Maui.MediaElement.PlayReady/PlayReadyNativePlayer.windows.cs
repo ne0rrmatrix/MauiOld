@@ -93,6 +93,10 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 	// The native session is a process-global singleton: this id ties its snapshot and its stop to this player
 	readonly ulong sessionId = (ulong)Interlocked.Increment(ref lastSessionId);
 
+	// Cancels the license request when the player is disposed: the native session waits for a request in flight before it
+	// ends, and the next player cannot open until it has
+	readonly CancellationTokenSource licenseRequestCancellation = new();
+
 	Thread? thread;
 	PlayReadyOpenRequest? request;
 	volatile bool disposed;
@@ -307,7 +311,7 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 				}
 			}
 
-			using var response = licenseHttpClient.Send(httpRequest);
+			using var response = licenseHttpClient.Send(httpRequest, licenseRequestCancellation.Token);
 			response.EnsureSuccessStatusCode();
 
 			using var responseStream = response.Content.ReadAsStream();
@@ -330,8 +334,19 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 
 	public void Pause() => TryInvoke(static () => Native.CtmPlayReadyPause());
 
-	public void Seek(TimeSpan position, bool exact = true) =>
-		TryInvoke(() => Native.CtmPlayReadySeekEx((long)position.TotalMilliseconds, exact ? 0 : 1));
+	/// <summary>Asks the native session to seek. Returns the sequence number of the request, which the snapshot's
+	/// <see cref="PlayReadyNativeSnapshot.SeekAppliedSeq"/> reaches once the seek is applied; 0 when the native module is unavailable.</summary>
+	public ulong Seek(TimeSpan position, bool exact = true)
+	{
+		try
+		{
+			return Native.CtmPlayReadySeekEx((long)position.TotalMilliseconds, exact ? 0 : 1);
+		}
+		catch (DllNotFoundException)
+		{
+			return 0;
+		}
+	}
 
 	public void SetVolume(double volume) => TryInvoke(() => Native.CtmPlayReadySetVolume(Math.Clamp(volume, 0, 1)));
 
@@ -404,6 +419,9 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 		{
 			// Native module was never available — nothing to stop.
 		}
+
+		licenseRequestCancellation.Cancel();
+		licenseRequestCancellation.Dispose();
 
 		var threadToJoin = thread;
 		thread = null;

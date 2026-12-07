@@ -13,7 +13,7 @@ namespace CommunityToolkit.Maui.PlayReady;
 sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 {
 	// MF_E_NET_READ: the native component reports a media segment that it could not download, even after retrying
-	const int mediaSegmentDownloadFailed = unchecked((int)0xC00D4268);
+	const int mediaSegmentDownloadFailed = unchecked((int)0xC00D426A);
 
 	readonly PlayReadyNativePlayer nativePlayer;
 	readonly IProtectedMediaPlayerHost host;
@@ -24,6 +24,11 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 	PlayReadyNativeState lastState = PlayReadyNativeState.Idle;
 	TimeSpan lastPosition;
 	TimeSpan lastDuration;
+
+	// The newest seek asked of the native player and the newest one it applied: until it applies a seek, its snapshot
+	// still shows the position the seek leaves
+	ulong requestedSeekSequence;
+	ulong appliedSeekSequence;
 	double volume = 1;
 	bool isMuted;
 	bool hasReportedMediaOpened;
@@ -46,7 +51,7 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		transportControls.PlayRequested += (_, _) => Play();
 		transportControls.PauseRequested += (_, _) => Pause();
 		transportControls.StopRequested += (_, _) => Stop();
-		transportControls.SeekRequested += (_, seconds) => nativePlayer.Seek(TimeSpan.FromSeconds(seconds));
+		transportControls.SeekRequested += (_, seconds) => Seek(TimeSpan.FromSeconds(seconds));
 		transportControls.SkipBackwardRequested += (_, seconds) => SeekRelative(-seconds);
 		transportControls.SkipForwardRequested += (_, seconds) => SeekRelative(seconds);
 
@@ -65,7 +70,7 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 	public FrameworkElement View => view;
 
 	/// <summary>
-	/// Starts playing <paramref name="request"/>. Call it on the UI thread.
+	/// Opens <paramref name="request"/>; the MediaElement then calls <see cref="Play"/> or <see cref="Pause"/>. Call it on the UI thread.
 	/// </summary>
 	public static PlayReadyMediaPlayer Start(PlayReadyOpenRequest request, IProtectedMediaPlayerHost host)
 	{
@@ -84,7 +89,7 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		// stay at the end: it plays on only from a position before it.
 		if (IsAtEnd())
 		{
-			nativePlayer.Seek(TimeSpan.Zero);
+			Seek(TimeSpan.Zero);
 		}
 
 		isStopped = false;
@@ -101,10 +106,10 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 	{
 		isStopped = true;
 		nativePlayer.Pause();
-		nativePlayer.Seek(TimeSpan.Zero);
+		Seek(TimeSpan.Zero);
 	}
 
-	public void Seek(TimeSpan position) => nativePlayer.Seek(position);
+	public void Seek(TimeSpan position) => requestedSeekSequence = nativePlayer.Seek(position);
 
 	public void SetSpeed(double speed) => nativePlayer.SetRate(speed);
 
@@ -140,14 +145,16 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		nativePlayer.Dispose();
 	}
 
-	// The native player reads as ended when it reaches the end while playing, and as paused when a seek puts it there while paused
-	bool IsAtEnd() => lastState is PlayReadyNativeState.Ended
-		|| (lastDuration > TimeSpan.Zero && lastPosition >= lastDuration - TimeSpan.FromMilliseconds(50));
+	// The native player reads as ended when it reaches the end while playing, and as paused when a seek puts it there while paused.
+	// While a seek is pending, the snapshot still shows the position it leaves: a seek away from the end is not at the end.
+	bool IsAtEnd() => appliedSeekSequence >= requestedSeekSequence
+		&& (lastState is PlayReadyNativeState.Ended
+			|| (lastDuration > TimeSpan.Zero && lastPosition >= lastDuration - TimeSpan.FromMilliseconds(50)));
 
 	void SeekRelative(double seconds)
 	{
 		var position = lastPosition + TimeSpan.FromSeconds(seconds);
-		nativePlayer.Seek(position < TimeSpan.Zero ? TimeSpan.Zero : position);
+		Seek(position < TimeSpan.Zero ? TimeSpan.Zero : position);
 	}
 
 	void ReportSnapshot()
@@ -171,6 +178,7 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 
 		lastPosition = position;
 		lastDuration = duration;
+		appliedSeekSequence = snapshot.SeekAppliedSeq;
 		host.ReportPosition(position, duration);
 		transportControls.UpdatePosition(position);
 		transportControls.UpdateDuration(duration);
@@ -179,6 +187,13 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		if (isStopped && state is PlayReadyNativeState.Paused)
 		{
 			state = PlayReadyNativeState.Stopped;
+		}
+
+		// A seek away from the end is pending (Play at the end seeks to the start): until the native player applies it, it
+		// still reads as ended, which is not a new end of the media
+		if (state is PlayReadyNativeState.Ended && appliedSeekSequence < requestedSeekSequence)
+		{
+			return;
 		}
 
 		if (state == lastState)
@@ -210,6 +225,10 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 				break;
 
 			case PlayReadyNativeState.Ended:
+				// As on the other platforms, the media rests at its end: a seek from there does not start it again, Play does.
+				// The native player keeps the play request otherwise, and would play from wherever a seek takes it.
+				isStopped = true;
+				nativePlayer.Pause();
 				transportControls.UpdateIsPlaying(false);
 				host.ReportMediaEnded();
 				break;

@@ -76,11 +76,19 @@ public sealed class WinFakeProtectedMediaPlayerFactory : IProtectedMediaPlayerFa
 	// CreateAsync waits for it before it creates the player.
 	public Task? CreationGateTask { get; init; }
 
+	// Whether CreateAsync stops waiting for CreationGateTask when its token is cancelled, as a factory that can cancel its work does.
+	public bool IsCancellable { get; init; }
+
+	int cancelledCreationCount;
+
+	// The creations that ended because their token was cancelled.
+	public int CancelledCreationCount => Volatile.Read(ref cancelledCreationCount);
+
 	public ConcurrentQueue<ProtectedMediaRequest> Requests { get; } = new();
 
 	public ConcurrentQueue<IProtectedMediaPlayerHost> Hosts { get; } = new();
 
-	// The token of each CreateAsync call. The fake does not stop for it, like a factory that cannot cancel its work.
+	// The token of each CreateAsync call. Unless IsCancellable is set, the fake does not stop for it, like a factory that cannot cancel its work.
 	public ConcurrentQueue<CancellationToken> Tokens { get; } = new();
 
 	public ConcurrentQueue<WinFakeProtectedMediaPlayer> Players { get; } = new();
@@ -96,7 +104,15 @@ public sealed class WinFakeProtectedMediaPlayerFactory : IProtectedMediaPlayerFa
 		// Resumes on the UI thread, where the MediaElement called it, so the player's view is created there
 		if (CreationGateTask is not null)
 		{
-			await CreationGateTask;
+			try
+			{
+				await (IsCancellable ? CreationGateTask.WaitAsync(token) : CreationGateTask);
+			}
+			catch (OperationCanceledException)
+			{
+				Interlocked.Increment(ref cancelledCreationCount);
+				throw;
+			}
 		}
 
 		if (CreationException is not null)
@@ -447,24 +463,60 @@ public class ProtectedMediaWindowsTests : WinMediaTestBase
 	}
 
 	[Fact]
-	public async Task ACreationThatANewerSourceSupersededIsCancelled()
+	public async Task ACreationThatANewerSourceSupersededIsCancelledWithoutAFailure()
 	{
 		var creationGateSource = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-		var factory = new WinFakeProtectedMediaPlayerFactory { CreationGateTask = creationGateSource.Task };
+		var factory = new WinFakeProtectedMediaPlayerFactory { CreationGateTask = creationGateSource.Task, IsCancellable = true };
 		SetupProtectedMediaBuilder(factory);
 		await RequireMediaPlayerAsync();
 
 		var view = NewMediaElement(view => view.Source = NewProtectedSource());
+		var failures = RecordFailures(view);
 		await ConnectAsync(view);
 		await WaitUntilAsync(() => !factory.Tokens.IsEmpty, "The protected source never asked the factory for a player.");
 		var token = Assert.Single(factory.Tokens);
 		Assert.False(token.IsCancellationRequested);
 
-		await SetSourceAsync(view, null);
+		try
+		{
+			await SetSourceAsync(view, null);
 
-		// A factory that stops opening on the cancellation starts no playback for a source that is gone
-		await WaitUntilAsync(() => token.IsCancellationRequested, "Replacing the source never cancelled the creation of the protected player.");
-		creationGateSource.SetResult();
+			// A factory that stops opening on the cancellation starts no playback for a source that is gone, and the cancellation is no failure
+			await WaitUntilAsync(() => factory.CancelledCreationCount is 1, "Replacing the source never cancelled the creation of the protected player.");
+			Assert.True(token.IsCancellationRequested);
+			Assert.Empty(factory.Players);
+			Assert.Empty(failures);
+			Assert.Equal(MediaElementState.None, await InvokeOnMainThreadAsync(() => view.CurrentState));
+		}
+		finally
+		{
+			creationGateSource.TrySetResult();
+		}
+	}
+
+	[Fact]
+	public async Task APlayWhileTheProtectedPlayerIsCreatedStartsItWithoutShouldAutoPlay()
+	{
+		var factory = new WinFakeProtectedMediaPlayerFactory();
+		SetupProtectedMediaBuilder(factory);
+		await RequireMediaPlayerAsync();
+
+		var view = NewMediaElement(view => view.ShouldAutoPlay = false);
+		var handler = await ConnectAsync(view);
+
+		// The usual `Source = ...; Play();`: Play runs before the factory has created the player
+		await InvokeOnMainThreadAsync(() =>
+		{
+			view.Source = NewProtectedSource();
+			view.Play();
+		});
+
+		await WaitUntilOnUiAsync(() => factory.Players.TryPeek(out var shown) && handler.MauiView.Children.Contains(shown.View),
+			"The view of the protected media player was never shown.");
+
+		var calls = Assert.Single(factory.Players).TakeCalls();
+		Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.Play)), calls);
+		Assert.DoesNotContain(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.Pause)), calls);
 	}
 
 	[Theory]

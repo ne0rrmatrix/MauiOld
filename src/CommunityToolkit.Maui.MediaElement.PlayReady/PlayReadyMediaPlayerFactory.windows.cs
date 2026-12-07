@@ -34,7 +34,7 @@ sealed class PlayReadyMediaPlayerFactory : IProtectedMediaPlayerFactory
 			}
 
 			// Resumes on the UI thread: the player creates XAML objects
-			manifest = await DashManifest.LoadAsync(request.Source, httpClient).WaitAsync(token);
+			manifest = await DashManifest.LoadAsync(request.Source, httpClient, token);
 		}
 		// HttpClient reports its own timeout as a TaskCanceledException: only the caller's cancellation is not a failure
 		catch (Exception ex) when (ex is not OperationCanceledException || !token.IsCancellationRequested)

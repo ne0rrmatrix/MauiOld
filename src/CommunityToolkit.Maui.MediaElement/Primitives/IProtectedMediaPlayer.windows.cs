@@ -6,6 +6,7 @@ namespace CommunityToolkit.Maui.Core;
 /// <remarks>
 /// The MediaElement calls it on the UI thread, shows <see cref="View"/> in place of its
 /// <see cref="Microsoft.UI.Xaml.Controls.MediaPlayerElement"/>, and disposes of it when the source changes or the MediaElement is disposed.
+/// Right after creating it, the MediaElement sets its aspect, volume, mute and speed, then calls <see cref="Play"/> or <see cref="Pause"/>.
 /// </remarks>
 public interface IProtectedMediaPlayer : IDisposable
 {
