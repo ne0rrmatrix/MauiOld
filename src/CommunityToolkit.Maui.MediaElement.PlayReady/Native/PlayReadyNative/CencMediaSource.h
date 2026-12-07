@@ -723,8 +723,14 @@ struct CencMediaStream : winrt::implements<CencMediaStream, IMFMediaStream>
     /// The feeder rewinds its cursor on a seek and on a representation switch, so an incoming run can overlap what is
     /// already buffered. Appending it at the tail (what this used to do) left the vector non-monotonic and duplicated:
     /// Ahead()/AheadDurationMs() then over-reported and the feeder parked in its backpressure sleep. Instead, drop
-    /// everything at or after the incoming start time first — but NEVER anything already handed to Media Foundation,
-    /// which owns those samples. Returns the index the run landed at.
+    /// everything at or after the incoming start time first. Returns the index the run landed at.
+    ///
+    /// That includes the history behind the playhead: a backward seek past what the audio retains rewinds the feeder
+    /// into time the video still holds, and keeping both copies would put a later time in front of an earlier one.
+    /// Start() could then reposition into the old copy, play it to its end and jump back into the new run, and CanSeekTo
+    /// would stop at the old copy and report the new run as missing. History is only kept for seeks: MakeSample copies
+    /// each sample into its own buffer, so what Media Foundation already holds does not depend on it. The cursor moves
+    /// to where the run lands, which is where it pointed before (the run replaced everything from it on).
     size_t SpliceLocked(std::vector<cenc::Sample>&& incoming)
     {
         const uint64_t startTicks = incoming.front().timeTicks;
@@ -733,9 +739,18 @@ struct CencMediaStream : winrt::implements<CencMediaStream, IMFMediaStream>
             if (m_samples[i].timeTicks >= startTicks) { cut = i; break; }
         if (cut < m_samples.size())
             m_samples.erase(m_samples.begin() + (ptrdiff_t)cut, m_samples.end());
+        size_t staleHistory = m_next;
+        for (size_t i = 0; i < m_next && i < m_samples.size(); i++)
+            if (m_samples[i].timeTicks >= startTicks) { staleHistory = i; break; }
+        if (staleHistory < m_next)
+        {
+            m_samples.erase(m_samples.begin() + (ptrdiff_t)staleHistory, m_samples.begin() + (ptrdiff_t)m_next);
+            m_next = staleHistory;
+        }
+        const size_t at = m_samples.size();
         m_samples.insert(m_samples.end(), std::make_move_iterator(incoming.begin()),
                          std::make_move_iterator(incoming.end()));
-        return cut;
+        return at;
     }
 
     /// Drop history beyond the retention window, keeping m_next pointing at the same sample.
@@ -800,6 +815,14 @@ struct CencMediaStream : winrt::implements<CencMediaStream, IMFMediaStream>
         if (m_complete) return;
         m_complete = true;
         ReleaseStarvedLocked();
+    }
+
+    /// More samples are coming after all: a seek after the end of the media made the fetcher fetch again. Requests that
+    /// run dry from here on wait for them instead of ending the stream. Start() clears the end of stream already sent.
+    void Reopen()
+    {
+        std::lock_guard<std::mutex> g(m_mx);
+        m_complete = false;
     }
 
     /// How many demuxed samples are buffered ahead of the playhead — the fetcher's backpressure signal, so it stays a

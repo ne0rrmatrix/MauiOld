@@ -23,6 +23,9 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 
 	PlayReadyNativeState lastState = PlayReadyNativeState.Idle;
 	TimeSpan lastPosition;
+	TimeSpan lastDuration;
+	double volume = 1;
+	bool isMuted;
 	bool hasReportedMediaOpened;
 	bool isDisposed;
 
@@ -41,12 +44,13 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		}
 
 		transportControls.PlayRequested += (_, _) => Play();
-		transportControls.PauseRequested += (_, _) => nativePlayer.Pause();
+		transportControls.PauseRequested += (_, _) => Pause();
+		transportControls.StopRequested += (_, _) => Stop();
 		transportControls.SeekRequested += (_, seconds) => nativePlayer.Seek(TimeSpan.FromSeconds(seconds));
 		transportControls.SkipBackwardRequested += (_, seconds) => SeekRelative(-seconds);
 		transportControls.SkipForwardRequested += (_, seconds) => SeekRelative(seconds);
 
-		// The MediaElement applies volume and mute through SetVolume
+		// The MediaElement applies volume and mute through SetVolume and SetIsMuted
 		transportControls.VolumeChanged += (_, volume) => host.ReportVolumeChanged(volume);
 		transportControls.MuteChanged += (_, isMuted) => host.ReportMuteChanged(isMuted);
 		transportControls.FullScreenRequested += (_, _) => host.ToggleFullScreen();
@@ -76,6 +80,13 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 
 	public void Play()
 	{
+		// As on the other platforms, Play at the end of the media plays it again from the start. The native player would
+		// stay at the end: it plays on only from a position before it.
+		if (IsAtEnd())
+		{
+			nativePlayer.Seek(TimeSpan.Zero);
+		}
+
 		isStopped = false;
 		nativePlayer.Play();
 	}
@@ -97,7 +108,19 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 
 	public void SetSpeed(double speed) => nativePlayer.SetRate(speed);
 
-	public void SetVolume(double volume) => nativePlayer.SetVolume(volume);
+	public void SetVolume(double volume)
+	{
+		this.volume = volume;
+		transportControls.UpdateVolume(volume);
+		nativePlayer.SetVolume(isMuted ? 0 : volume);
+	}
+
+	public void SetIsMuted(bool isMuted)
+	{
+		this.isMuted = isMuted;
+		transportControls.UpdateIsMuted(isMuted);
+		nativePlayer.SetVolume(isMuted ? 0 : volume);
+	}
 
 	public void SetAspect(Aspect aspect) => view.SetAspect(aspect);
 
@@ -116,6 +139,10 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		transportControls.StopAutoHide();
 		nativePlayer.Dispose();
 	}
+
+	// The native player reads as ended when it reaches the end while playing, and as paused when a seek puts it there while paused
+	bool IsAtEnd() => lastState is PlayReadyNativeState.Ended
+		|| (lastDuration > TimeSpan.Zero && lastPosition >= lastDuration - TimeSpan.FromMilliseconds(50));
 
 	void SeekRelative(double seconds)
 	{
@@ -143,6 +170,7 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		}
 
 		lastPosition = position;
+		lastDuration = duration;
 		host.ReportPosition(position, duration);
 		transportControls.UpdatePosition(position);
 		transportControls.UpdateDuration(duration);

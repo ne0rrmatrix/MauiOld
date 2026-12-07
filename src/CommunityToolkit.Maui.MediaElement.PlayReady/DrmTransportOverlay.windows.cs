@@ -46,6 +46,7 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 	bool isSeeking;
 	bool isPlaying;
 	bool isMuted;
+	bool isUpdatingVolume;
 	double currentVolume = 1.0;
 	TimeSpan duration;
 
@@ -237,7 +238,17 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 	public void UpdateVolume(double volume)
 	{
 		currentVolume = volume;
-		volumeSlider?.Value = volume * 100;
+
+		// The slider raises ValueChanged for this too: it reports only what the user changes
+		isUpdatingVolume = true;
+		try
+		{
+			volumeSlider?.Value = volume * 100;
+		}
+		finally
+		{
+			isUpdatingVolume = false;
+		}
 
 		UpdateVolumeVisual();
 	}
@@ -314,6 +325,12 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 	{
 		currentVolume = e.NewValue / 100;
 		UpdateVolumeVisual();
+
+		if (isUpdatingVolume)
+		{
+			return;
+		}
+
 		VolumeChanged?.Invoke(this, currentVolume);
 		ResetAutoHide();
 	}

@@ -414,7 +414,7 @@ partial class MediaManager : IDisposable
 	{
 		if (protectedMediaPlayer is not null)
 		{
-			protectedMediaPlayer.SetVolume(MediaElement.ShouldMute ? 0 : MediaElement.Volume);
+			protectedMediaPlayer.SetVolume(MediaElement.Volume);
 			return;
 		}
 
@@ -473,7 +473,7 @@ partial class MediaManager : IDisposable
 	{
 		if (protectedMediaPlayer is not null)
 		{
-			protectedMediaPlayer.SetVolume(MediaElement.ShouldMute ? 0 : MediaElement.Volume);
+			protectedMediaPlayer.SetIsMuted(MediaElement.ShouldMute);
 			return;
 		}
 
@@ -1225,7 +1225,8 @@ partial class MediaManager : IDisposable
 
 		mauiMediaElement?.ShowProtectedMediaView(newPlayer);
 		newPlayer.SetAspect(MediaElement.Aspect);
-		newPlayer.SetVolume(MediaElement.ShouldMute ? 0 : MediaElement.Volume);
+		newPlayer.SetVolume(MediaElement.Volume);
+		newPlayer.SetIsMuted(MediaElement.ShouldMute);
 
 		// As the MediaPlayer's AutoPlay does for unprotected media; a Speed of 0 pauses, as PlatformUpdateSpeed does
 		if (!IsZero<double>(MediaElement.Speed))

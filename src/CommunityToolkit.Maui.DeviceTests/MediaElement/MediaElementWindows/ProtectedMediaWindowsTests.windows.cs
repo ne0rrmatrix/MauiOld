@@ -53,6 +53,8 @@ public sealed class WinFakeProtectedMediaPlayer(IProtectedMediaPlayerHost host) 
 
 	public void SetVolume(double volume) => calls.Enqueue(new(nameof(SetVolume), volume));
 
+	public void SetIsMuted(bool isMuted) => calls.Enqueue(new(nameof(SetIsMuted), isMuted));
+
 	public void SetAspect(Aspect aspect) => calls.Enqueue(new(nameof(SetAspect), aspect));
 
 	public void SetIsShownFullScreen(bool isShownFullScreen) => calls.Enqueue(new(nameof(SetIsShownFullScreen), isShownFullScreen));
@@ -206,6 +208,7 @@ public class ProtectedMediaWindowsTests : WinMediaTestBase
 		{
 			view.Aspect = Aspect.Fill;
 			view.Volume = 0.4;
+			view.ShouldMute = true;
 		});
 
 		var request = Assert.Single(factory.Requests);
@@ -219,6 +222,7 @@ public class ProtectedMediaWindowsTests : WinMediaTestBase
 		var calls = player.TakeCalls();
 		Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetAspect), Aspect.Fill), calls);
 		Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetVolume), 0.4), calls);
+		Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetIsMuted), true), calls);
 	}
 
 	[Fact]
@@ -276,7 +280,7 @@ public class ProtectedMediaWindowsTests : WinMediaTestBase
 
 		await InvokeOnMainThreadAsync(() => player.Host.ReportMuteChanged(true));
 		Assert.True(view.ShouldMute);
-		Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetVolume), 0.0), player.TakeCalls());
+		Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetIsMuted), true), player.TakeCalls());
 	}
 
 	[Fact]
@@ -312,8 +316,11 @@ public class ProtectedMediaWindowsTests : WinMediaTestBase
 
 			Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetAspect), Aspect.AspectFill), Run(() => view.Aspect = Aspect.AspectFill));
 			Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetVolume), 0.3), Run(() => view.Volume = 0.3));
-			Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetVolume), 0.0), Run(() => view.ShouldMute = true));
-			Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetVolume), 0.3), Run(() => view.ShouldMute = false));
+			// Mute leaves the volume as it is, so that the player's controls can show both
+			var muteCalls = Run(() => view.ShouldMute = true);
+			Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetIsMuted), true), muteCalls);
+			Assert.DoesNotContain(muteCalls, call => call.Name == nameof(IProtectedMediaPlayer.SetVolume));
+			Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetIsMuted), false), Run(() => view.ShouldMute = false));
 		});
 
 		// The waits are bounded: a SeekTo that never completes must fail this test, not hang the run.

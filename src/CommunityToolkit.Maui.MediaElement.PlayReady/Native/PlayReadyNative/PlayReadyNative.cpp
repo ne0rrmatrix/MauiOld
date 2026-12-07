@@ -1076,7 +1076,9 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
     if (streaming)
     {
         auto videoStream = source->m_streams[0];
-        auto audioStream = source->m_streams.size() > 1 ? source->m_streams[1] : nullptr;
+        // The audio stream, and the one the feeder still feeds: null once the audio ended or failed
+        auto audioTrack = source->m_streams.size() > 1 ? source->m_streams[1] : nullptr;
+        auto audioStream = audioTrack;
         feeder = std::thread([=, &feedStop]() mutable
         {
             int hrInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -1099,15 +1101,33 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
             {
                 return aborting() || g_desktopSeekRequestSeq.load(std::memory_order_acquire) > servingSeek;
             };
+            // An audio feed that failed stays ended; one that reached the end of the media starts again after a seek
+            bool hasAudioFailed = false;
             // A seek is "already buffered" only when BOTH tracks can serve it (video from a keyframe at or before the
-            // target, audio from any sample) with contiguous coverage past it.
+            // target, audio from any sample) with contiguous coverage past it. An audio feed that failed has nothing to wait for.
             auto bufferedSeekTarget = [&](int64_t targetMs) -> bool
             {
                 return videoStream->CanSeekTo(targetMs, true) &&
-                       (!audioStream || audioStream->CanSeekTo(targetMs, false));
+                       (!audioTrack || hasAudioFailed || audioTrack->CanSeekTo(targetMs, false));
             };
-            while (i < segCount)
+            bool hasFedLastSegment = false;
+            while (true)
             {
+                if (i >= segCount)
+                {
+                    // Every segment is fed. The streams end when they run dry, and the feeder waits for a seek: ended is
+                    // a state, not the end of the session, so a seek back into the media must still get its segments.
+                    if (!hasFedLastSegment)
+                    {
+                        hasFedLastSegment = true;
+                        videoStream->MarkComplete();
+                        if (audioStream) audioStream->MarkComplete();
+                        audioStream = nullptr;
+                    }
+                    while (!aborting() && g_desktopSeekRequestSeq.load(std::memory_order_acquire) <= seenSeek)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    if (aborting()) break;
+                }
                 bool switching = false;
                 bool seeking = false;
                 int feederIndex = i;
@@ -1129,8 +1149,21 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
                         i = std::clamp(boundary, 0, segCount - 1);
                         audioNextSegment = i;
                         seeking = true;
+                        // Segments come again: a stream that ended must wait for them instead of ending at once
+                        if (hasFedLastSegment)
+                        {
+                            hasFedLastSegment = false;
+                            videoStream->Reopen();
+                        }
+                        if (!audioStream && audioTrack && !hasAudioFailed)
+                        {
+                            audioTrack->Reopen();
+                            audioStream = audioTrack;
+                        }
                     }
                 }
+                // A seek that was already buffered changes nothing at the end of the media: wait for the next one
+                if (i >= segCount) continue;
                 uint64_t requestedSwitch = g_videoSwitchRequestSeq.load(std::memory_order_acquire);
                 CtmVideoSwitchRequest requestedRepresentation;
                 cenc::InitInfo requestedInfo;
@@ -1304,6 +1337,7 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
                                 std::to_string(aStatus) + "); ending the audio feed");
                         audioStream->MarkComplete();
                         audioStream = nullptr;
+                        hasAudioFailed = true;
                     }
                 }
                 if (seeking)

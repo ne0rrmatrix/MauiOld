@@ -42,10 +42,16 @@ public interface IProtectedMediaPlayer : IDisposable
 	void SetSpeed(double speed);
 
 	/// <summary>
-	/// Sets the volume, 0 when the MediaElement is muted.
+	/// Sets the volume. The MediaElement keeps its volume while muted: it reports mute through <see cref="SetIsMuted"/>.
 	/// </summary>
 	/// <param name="volume">The volume, from 0 to 1.</param>
 	void SetVolume(double volume);
+
+	/// <summary>
+	/// Mutes or unmutes the audio.
+	/// </summary>
+	/// <param name="isMuted">Whether the audio is muted.</param>
+	void SetIsMuted(bool isMuted);
 
 	/// <summary>
 	/// Sets how the video is scaled to the view.
