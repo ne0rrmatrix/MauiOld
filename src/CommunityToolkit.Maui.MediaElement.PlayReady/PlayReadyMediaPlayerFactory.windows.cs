@@ -36,7 +36,8 @@ sealed class PlayReadyMediaPlayerFactory : IProtectedMediaPlayerFactory
 			// Resumes on the UI thread: the player creates XAML objects
 			manifest = await DashManifest.LoadAsync(request.Source, httpClient).WaitAsync(token);
 		}
-		catch (Exception ex) when (ex is not OperationCanceledException)
+		// HttpClient reports its own timeout as a TaskCanceledException: only the caller's cancellation is not a failure
+		catch (Exception ex) when (ex is not OperationCanceledException || !token.IsCancellationRequested)
 		{
 			throw new InvalidOperationException($"The DASH manifest '{request.Source}' could not be read: {ex.Message}", ex);
 		}
@@ -49,12 +50,14 @@ sealed class PlayReadyMediaPlayerFactory : IProtectedMediaPlayerFactory
 			SegmentSuffix = manifest.Video.SegmentSuffix,
 			StartNumber = manifest.Video.StartNumber,
 			SegmentCount = manifest.Video.SegmentCount,
-			AudioInitUrl = manifest.Audio.InitUrl.ToString(),
-			AudioSegmentBaseUrl = manifest.Audio.SegmentBaseUrl,
-			AudioSegmentPrefix = manifest.Audio.SegmentPrefix,
-			AudioSegmentSuffix = manifest.Audio.SegmentSuffix,
+			Duration = manifest.Duration,
+			AudioInitUrl = manifest.Audio?.InitUrl.ToString(),
+			AudioSegmentBaseUrl = manifest.Audio?.SegmentBaseUrl,
+			AudioSegmentPrefix = manifest.Audio?.SegmentPrefix,
+			AudioSegmentSuffix = manifest.Audio?.SegmentSuffix,
 			LicenseServerUrl = licenseServerUrl,
-			LicenseRequestHeaders = request.DrmConfiguration.LicenseRequestHeaders,
+			// A copy: the license is requested on a native thread while the app may change its configuration
+			LicenseRequestHeaders = new Dictionary<string, string>(request.DrmConfiguration.LicenseRequestHeaders),
 			SegmentRequestHeaders = request.HttpHeaders.ToDictionary(),
 		}, host);
 	}

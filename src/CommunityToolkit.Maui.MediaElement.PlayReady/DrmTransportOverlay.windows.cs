@@ -23,6 +23,7 @@ namespace CommunityToolkit.Maui.PlayReady;
 sealed partial class DrmTransportOverlay : MediaTransportControls
 {
 	readonly DispatcherTimer autoHideTimer;
+	bool isViewShownFullScreen;
 
 	AppBarButton? playPauseButton;
 	SymbolIcon? playPauseSymbol;
@@ -176,6 +177,7 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 		audioMuteButton?.Click += OnMuteToggleClick;
 		volumeSlider?.ValueChanged += OnVolumeSliderChanged;
 		fullWindowButton?.Click += OnFullWindowClick;
+		ApplyFullScreenButtonIcon();
 		stopButton?.Click += OnStopClick;
 		zoomButton?.Click += OnZoomClick;
 		skipBackwardButton?.Click += OnSkipBackwardClick;
@@ -423,6 +425,21 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 
 		audioTracksSelectionButton?.Click -= OnAudioTracksSelectionClick;
 	}
+
+	/// <summary>Shows the full-screen button's icon for where the view is: the button leaves full screen while the view is shown full screen.</summary>
+	public void UpdateFullScreenButtonIcon(bool isShownFullScreen)
+	{
+		isViewShownFullScreen = isShownFullScreen;
+		ApplyFullScreenButtonIcon();
+	}
+
+	// The template can load after the icon was set
+	void ApplyFullScreenButtonIcon() => fullWindowButton?.Icon = isViewShownFullScreen
+		? new SymbolIcon(Symbol.BackToWindow)
+		: new FontIcon { Glyph = "" };
+
+	/// <summary>Stops hiding the controls after a pause in the pointer's moves, for good: the player is being disposed.</summary>
+	public void StopAutoHide() => autoHideTimer.Stop();
 
 	void ResetAutoHide()
 	{

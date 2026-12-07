@@ -1,3 +1,4 @@
+using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
@@ -25,6 +26,9 @@ sealed class PlayReadyOpenRequest
 	public required string SegmentSuffix { get; init; }
 	public required int StartNumber { get; init; }
 	public required int SegmentCount { get; init; }
+
+	/// <summary>The presentation duration from the manifest, <see cref="TimeSpan.Zero"/> when it has none.</summary>
+	public TimeSpan Duration { get; init; }
 
 	public string? AudioInitUrl { get; init; }
 	public string? AudioSegmentBaseUrl { get; init; }
@@ -76,9 +80,18 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 	const string nativeLibraryName = "CommunityToolkit.Maui.MediaElement.PlayReady.Native.dll";
 	const int errorBusy = unchecked((int)0x800700AA); // HRESULT_FROM_WIN32(ERROR_BUSY)
 
+	// What a PlayReady license server expects with a challenge (the KeyMessage of the CDM carries the same headers)
+	const string challengeContentType = "text/xml";
+	const string soapActionHeader = "SOAPAction";
+	const string acquireLicenseSoapAction = "\"http://schemas.microsoft.com/DRM/2007/03/protocols/AcquireLicense\"";
+
 	static readonly HttpClient licenseHttpClient = new();
+	static long lastSessionId;
 
 	readonly string dataRoot;
+
+	// The native session is a process-global singleton: this id ties its snapshot and its stop to this player
+	readonly ulong sessionId = (ulong)Interlocked.Increment(ref lastSessionId);
 
 	Thread? thread;
 	PlayReadyOpenRequest? request;
@@ -125,7 +138,7 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 	public void Start(PlayReadyOpenRequest openRequest)
 	{
 		ObjectDisposedException.ThrowIf(disposed, this);
-		if (thread is { IsAlive: true })
+		if (thread?.IsAlive is true)
 		{
 			return;
 		}
@@ -178,6 +191,8 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 				AudioSegmentPrefix = audioPrefix,
 				AudioSegmentSuffix = audioSuffix,
 				PersistentLicense = openRequest.RequiresPersistentLicense ? 1 : 0,
+				DurationMs = (long)openRequest.Duration.TotalMilliseconds,
+				SessionId = sessionId,
 			};
 
 			var callback = (nint)(delegate* unmanaged[Stdcall]<nint, byte*, int, char*, delegate* unmanaged[Stdcall]<nint, byte*, int, void>, nint, int>)&LicenseThunk;
@@ -185,25 +200,23 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 
 			var hr = Native.CtmPlayReadyRunEx(dataRoot, ref desc, callback, ctx);
 
-			// The native session is a process-global singleton (a CAS latch inside CtmPlayReadyRunEx). A previous
-			// session that wasn't fully torn down (a missed Stop, or teardown still mid-flight) wedges every later
-			// open with ERROR_BUSY — signal it to stop and retry on a bounded backoff instead of failing outright.
+			// The native session is a process-global singleton (a CAS latch inside CtmPlayReadyRunEx): an older session
+			// that is still closing makes this open fail with ERROR_BUSY. The older sessions are stopped (this one and
+			// newer ones are not) and the open is retried for a bounded time; past it, the media fails instead of
+			// staying in Opening.
 			if (hr == errorBusy && !disposed)
 			{
-				var deadline = Environment.TickCount64 + 5_000;
+				var deadline = Environment.TickCount64 + 15_000;
 				while (hr == errorBusy && !disposed && Environment.TickCount64 < deadline)
 				{
-					try
-					{
-						Native.CtmPlayReadyStop();
-					}
-					catch (DllNotFoundException)
-					{
-						break;
-					}
-
+					Native.CtmPlayReadyStopSession(sessionId - 1);
 					Thread.Sleep(200);
 					hr = Native.CtmPlayReadyRunEx(dataRoot, ref desc, callback, ctx);
+				}
+
+				if (hr == errorBusy && !disposed)
+				{
+					startupError = "PlayReady could not open the media: the previous PlayReady media is still closing.";
 				}
 			}
 		}
@@ -241,7 +254,7 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 	{
 		try
 		{
-			if (GCHandle.FromIntPtr(ctx).Target is not PlayReadyNativePlayer self || self.request is not { } openRequest)
+			if (GCHandle.FromIntPtr(ctx).Target is not PlayReadyNativePlayer self || self.request is not PlayReadyOpenRequest openRequest)
 			{
 				return unchecked((int)0x80004005);
 			}
@@ -275,16 +288,22 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 	{
 		try
 		{
+			var content = new ByteArrayContent(challenge);
+			content.Headers.ContentType = new MediaTypeHeaderValue(challengeContentType) { CharSet = "utf-8" };
 			using var httpRequest = new HttpRequestMessage(HttpMethod.Post, openRequest.LicenseServerUrl)
 			{
-				Content = new ByteArrayContent(challenge),
+				Content = content,
 			};
+			httpRequest.Headers.TryAddWithoutValidation(soapActionHeader, acquireLicenseSoapAction);
 
+			// The app's headers replace these defaults
 			foreach (var header in openRequest.LicenseRequestHeaders)
 			{
+				httpRequest.Headers.Remove(header.Key);
 				if (!httpRequest.Headers.TryAddWithoutValidation(header.Key, header.Value))
 				{
-					httpRequest.Content.Headers.TryAddWithoutValidation(header.Key, header.Value);
+					content.Headers.Remove(header.Key);
+					content.Headers.TryAddWithoutValidation(header.Key, header.Value);
 				}
 			}
 
@@ -298,7 +317,8 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 		}
 		catch (Exception ex)
 		{
-			licenseError = $"License request to {openRequest.LicenseServerUrl} failed: {ex.Message}";
+			// The host only: the path and the query of a license URL can carry the app's tokens
+			licenseError = $"The license request to {openRequest.LicenseServerUrl.Host} failed: {ex.Message}";
 			return null;
 		}
 	}
@@ -310,11 +330,6 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 
 	public void Pause() => TryInvoke(static () => Native.CtmPlayReadyPause());
 
-	public void Stop()
-	{
-		TryInvoke(static () => Native.CtmPlayReadyStop());
-	}
-
 	public void Seek(TimeSpan position, bool exact = true) =>
 		TryInvoke(() => Native.CtmPlayReadySeekEx((long)position.TotalMilliseconds, exact ? 0 : 1));
 
@@ -322,12 +337,13 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 
 	public void SetRate(double rate) => TryInvoke(() => Native.CtmPlayReadySetRate(rate <= 0 ? 1 : rate));
 
-	/// <summary>Reads the current native state/position/duration/surface-handle snapshot. Returns <see langword="false"/>
-	/// only when the native module is entirely unavailable (never thrown as <see cref="DllNotFoundException"/> —
-	/// callers poll this every tick and must not crash a missing-DLL install).</summary>
+	/// <summary>Reads the current native state/position/duration/surface-handle snapshot of this player's session. Returns
+	/// <see langword="false"/> while the native session is not this player's (the previous session's values must not be
+	/// reported as this media's), and when the native module is unavailable (never thrown as
+	/// <see cref="DllNotFoundException"/> — callers poll this every tick and must not crash a missing-DLL install).</summary>
 	public bool TryGetSnapshot(out PlayReadyNativeSnapshot snapshot)
 	{
-		if (startupError is { Length: > 0 } error)
+		if (startupError is string error && error.Length > 0)
 		{
 			snapshot = new PlayReadyNativeSnapshot { State = (int)PlayReadyNativeState.Error, ErrorHr = unchecked((int)0x80004005) };
 			licenseError ??= error;
@@ -336,7 +352,16 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 
 		try
 		{
-			return Native.CtmPlayReadyGetSnapshot(out snapshot) >= 0;
+			// Read between two reads of the session id: a session that starts meanwhile is not mixed into this one
+			if (Native.CtmPlayReadyGetSessionId() != sessionId
+				|| Native.CtmPlayReadyGetSnapshot(out snapshot) < 0
+				|| Native.CtmPlayReadyGetSessionId() != sessionId)
+			{
+				snapshot = default;
+				return false;
+			}
+
+			return true;
 		}
 		catch (DllNotFoundException)
 		{
@@ -372,7 +397,8 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 		disposed = true;
 		try
 		{
-			Native.CtmPlayReadyStop();
+			// Stops this player's session even when it has not started yet, and never the session of a newer player
+			Native.CtmPlayReadyStopSession(sessionId);
 		}
 		catch (DllNotFoundException)
 		{
@@ -381,7 +407,7 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 
 		var threadToJoin = thread;
 		thread = null;
-		if (threadToJoin is { IsAlive: true })
+		if (threadToJoin?.IsAlive is true)
 		{
 			ThreadPool.UnsafeQueueUserWorkItem(static state => state.Join(3_000), threadToJoin, preferLocal: false);
 		}
@@ -412,6 +438,8 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 		public nint AudioSegmentPrefix;
 		public nint AudioSegmentSuffix;
 		public int PersistentLicense;
+		public long DurationMs;
+		public ulong SessionId;
 	}
 
 	static partial class Native
@@ -429,7 +457,10 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 		internal static partial ulong CtmPlayReadyPause();
 
 		[LibraryImport(nativeLibraryName)]
-		internal static partial void CtmPlayReadyStop();
+		internal static partial void CtmPlayReadyStopSession(ulong sessionId);
+
+		[LibraryImport(nativeLibraryName)]
+		internal static partial ulong CtmPlayReadyGetSessionId();
 
 		[LibraryImport(nativeLibraryName)]
 		internal static partial ulong CtmPlayReadySeekEx(long positionMs, int mode);

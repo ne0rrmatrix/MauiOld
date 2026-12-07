@@ -51,7 +51,8 @@ static void ForEachBox(const uint8_t* data, size_t len, const std::function<void
         size_t hdr = 8;
         if (size == 1) { if (off + 16 > len) break; size = rd64(data + off + 8); hdr = 16; }
         else if (size == 0) { size = len - off; }
-        if (size < hdr || off + size > len) break;
+        // size > len - off, not off + size > len: a 64-bit size from the network can wrap the sum past the check
+        if (size < hdr || size > len - off) break;
         Box b{ type, data + off + hdr, (size_t)(size - hdr), data + off, (size_t)size };
         fn(b);
         off += (size_t)size;
@@ -289,10 +290,12 @@ static bool ParseInit(const std::vector<uint8_t>& data, InitInfo& info)
         Box mdia;
         if (!FindBox(trak.payload, trak.payloadLen, fourcc("mdia"), mdia)) return;
         Box mdhd;
-        if (FindBox(mdia.payload, mdia.payloadLen, fourcc("mdhd"), mdhd) && mdhd.payloadLen >= 20)
+        if (FindBox(mdia.payload, mdia.payloadLen, fourcc("mdhd"), mdhd) && mdhd.payloadLen >= 16)
         {
+            // version/flags(4), then 64-bit (v1) or 32-bit (v0) creation and modification times, then the timescale
             uint8_t v = mdhd.payload[0];
-            info.timescale = v == 1 ? rd32(mdhd.payload + 4 + 16) : rd32(mdhd.payload + 4 + 8);
+            if (v == 1 && mdhd.payloadLen >= 24) info.timescale = rd32(mdhd.payload + 4 + 16);
+            else if (v != 1) info.timescale = rd32(mdhd.payload + 4 + 8);
         }
         Box minf, stbl, stsd;
         if (FindBox(mdia.payload, mdia.payloadLen, fourcc("minf"), minf) &&
@@ -385,6 +388,10 @@ static int ParseSegment(const std::vector<uint8_t>& seg, const InitInfo& info, s
     if (FindBox(traf.payload, traf.payloadLen, fourcc("tfhd"), tfhd) && tfhd.payloadLen >= 8)
     {
         uint32_t flags = rd32(tfhd.payload) & 0x00FFFFFF;
+        // Every optional field the flags announce must be inside the box: segments come from the network
+        size_t need = 8 + ((flags & 0x000001) ? 8 : 0) + ((flags & 0x000002) ? 4 : 0) + ((flags & 0x000008) ? 4 : 0) +
+                      ((flags & 0x000010) ? 4 : 0) + ((flags & 0x000020) ? 4 : 0);
+        if (tfhd.payloadLen < need) return 0;
         const uint8_t* p = tfhd.payload + 8; // skip version/flags(4) + track_ID(4)
         if (flags & 0x000001) { baseDataOffset = rd64(p); haveBaseDataOffset = true; p += 8; }
         if (flags & 0x000002) { p += 4; } // sample_description_index
@@ -397,13 +404,21 @@ static int ParseSegment(const std::vector<uint8_t>& seg, const InitInfo& info, s
     // tfdt — base media decode time (optional).
     Box tfdt;
     if (FindBox(traf.payload, traf.payloadLen, fourcc("tfdt"), tfdt) && tfdt.payloadLen >= 8)
-        runningDecodeTicks = tfdt.payload[0] == 1 ? rd64(tfdt.payload + 4) : rd32(tfdt.payload + 4);
+    {
+        if (tfdt.payload[0] == 1) { if (tfdt.payloadLen >= 12) runningDecodeTicks = rd64(tfdt.payload + 4); }
+        else runningDecodeTicks = rd32(tfdt.payload + 4);
+    }
 
     // trun — per-sample sizes/durations/flags/composition offsets.
     Box trun;
     if (!FindBox(traf.payload, traf.payloadLen, fourcc("trun"), trun) || trun.payloadLen < 8) return 0;
     uint32_t trFlags = rd32(trun.payload) & 0x00FFFFFF;
     uint32_t sampleCount = rd32(trun.payload + 4);
+    // The optional header fields and sampleCount per-sample records must fit in the box
+    size_t trunHeader = 8 + ((trFlags & 0x000001) ? 4 : 0) + ((trFlags & 0x000004) ? 4 : 0);
+    size_t recordSize = ((trFlags & 0x000100) ? 4 : 0) + ((trFlags & 0x000200) ? 4 : 0) +
+                        ((trFlags & 0x000400) ? 4 : 0) + ((trFlags & 0x000800) ? 4 : 0);
+    if (trun.payloadLen < trunHeader || (uint64_t)sampleCount * recordSize > trun.payloadLen - trunHeader) return 0;
     const uint8_t* tp = trun.payload + 8;
     int32_t dataOffset = 0; bool haveDataOffset = false;
     if (trFlags & 0x000001) { dataOffset = (int32_t)rd32(tp); tp += 4; haveDataOffset = true; }
@@ -441,8 +456,12 @@ static int ParseSegment(const std::vector<uint8_t>& seg, const InitInfo& info, s
     }
 
     // Sample data base: default-base-is-moof => moof start; else explicit base-data-offset; else 0 (segment-relative).
+    // Both offsets come from the network: a base past the segment, or a negative data offset before it, must not wrap
+    if (!defaultBaseIsMoof && haveBaseDataOffset && baseDataOffset > seg.size()) return 0;
     size_t base = defaultBaseIsMoof ? moofAbs : (haveBaseDataOffset ? (size_t)baseDataOffset : moofAbs);
-    size_t cursor = base + (haveDataOffset ? (size_t)(int64_t)dataOffset : 0);
+    int64_t start = (int64_t)base + (haveDataOffset ? (int64_t)dataOffset : 0);
+    if (start < 0 || (uint64_t)start > seg.size()) return 0;
+    size_t cursor = (size_t)start;
 
     int produced = 0;
     for (uint32_t i = 0; i < sampleCount; i++)
@@ -456,7 +475,7 @@ static int ParseSegment(const std::vector<uint8_t>& seg, const InitInfo& info, s
         if (trFlags & 0x000800) { cto = (int32_t)rd32(tp); tp += 4; }
         if (i == 0 && haveFirstFlags) flags = firstSampleFlags;
 
-        if (cursor + sz > seg.size()) break;
+        if (sz > seg.size() - cursor) break;
         Sample s;
         s.data.assign(seg.data() + cursor, seg.data() + cursor + sz);
         s.durTicks = dur;
@@ -1306,7 +1325,24 @@ static std::vector<uint8_t> BuildPlayReadyPssh(const uint8_t kidBE[16], const st
     std::wstring xml = L"<WRMHEADER xmlns=\"http://schemas.microsoft.com/DRM/2007/03/PlayReadyHeader\" version=\"4.3.0.0\">"
                        L"<DATA><PROTECTINFO><KIDS><KID ALGID=\"AESCTR\" VALUE=\"" +
                        std::wstring(kidB64.begin(), kidB64.end()) + L"\"></KID></KIDS></PROTECTINFO>";
-    if (!laUrl.empty()) xml += L"<LA_URL>" + laUrl + L"</LA_URL>";
+    if (!laUrl.empty())
+    {
+        // A license URL with a query string carries '&', which would make the header malformed XML
+        std::wstring escaped;
+        for (wchar_t c : laUrl)
+        {
+            switch (c)
+            {
+                case L'&': escaped += L"&amp;"; break;
+                case L'<': escaped += L"&lt;"; break;
+                case L'>': escaped += L"&gt;"; break;
+                case L'"': escaped += L"&quot;"; break;
+                case L'\'': escaped += L"&apos;"; break;
+                default: escaped += c; break;
+            }
+        }
+        xml += L"<LA_URL>" + escaped + L"</LA_URL>";
+    }
     xml += L"</DATA></WRMHEADER>";
 
     // WRMHEADER stored UTF-16LE.

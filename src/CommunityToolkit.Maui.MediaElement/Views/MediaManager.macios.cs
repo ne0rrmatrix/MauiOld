@@ -263,6 +263,9 @@ public partial class MediaManager : IDisposable
 			streamResourceLoader = null;
 		}
 
+		// A FairPlay source creates its own key session (CreateFairPlayAsset): the previous one is released whatever the new source is
+		ReleaseFairPlayKeySession();
+
 		// Metadata is retained for the app's lifetime by the shared MPRemoteCommandCenter, so pass a weak-reference
 		// playback callback. Passing PlayAtSpeed directly would give Metadata a strong reference to this MediaManager and,
 		// through it, its MediaElement and MauiContext, keeping them (and their managed view trees) alive after disposal.
@@ -509,11 +512,8 @@ public partial class MediaManager : IDisposable
 			}
 
 			streamResourceLoader?.Dispose();
-			fairPlayKeyDelegate?.Dispose();
-			fairPlayKeyDelegate = null;
-			fairPlayKeySession?.Dispose();
-			fairPlayKeySession = null;
 			streamResourceLoader = null;
+			ReleaseFairPlayKeySession();
 
 			// An event handler raised above (for example a StateChanged handler of the Pause()) can have set a source, whose update created a
 			// new Metadata
@@ -525,6 +525,16 @@ public partial class MediaManager : IDisposable
 		}
 	}
 
+	// Expire ends the key requests that are still running before the session and its delegate (with its HttpClient) are disposed
+	void ReleaseFairPlayKeySession()
+	{
+		fairPlayKeySession?.Expire();
+		fairPlayKeySession?.Dispose();
+		fairPlayKeySession = null;
+		fairPlayKeyDelegate?.Dispose();
+		fairPlayKeyDelegate = null;
+	}
+
 	// FairPlay needs both URLs: a source without them fails with a message that names the missing one
 	AVUrlAsset CreateFairPlayAsset(NSUrl nsUrl, IDictionary<string, string> headers, DrmConfiguration drmConfig)
 	{
@@ -533,10 +543,7 @@ public partial class MediaManager : IDisposable
 		var certificateUrl = drmConfig.FairPlayCertificateUrl
 			?? throw new InvalidOperationException($"FairPlay needs the {nameof(DrmConfiguration.FairPlayCertificateUrl)} of the {nameof(DrmConfiguration)}: the URL of the application certificate that the FairPlay provider issued.");
 
-		fairPlayKeyDelegate?.Dispose();
-		fairPlayKeyDelegate = null;
-		fairPlayKeySession?.Dispose();
-		fairPlayKeySession = null;
+		ReleaseFairPlayKeySession();
 
 		// The AVContentKeySession comes first: its ContentProtectionSessionIdentifier goes into the options of the AVURLAsset
 		fairPlayKeySession = FairPlayHelper.CreateFairPlayKeySession(

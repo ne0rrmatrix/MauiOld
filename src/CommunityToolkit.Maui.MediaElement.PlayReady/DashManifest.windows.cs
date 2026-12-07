@@ -6,7 +6,8 @@ namespace CommunityToolkit.Maui.PlayReady;
 
 /// <summary>A single AdaptationSet+Representation resolved into the SegmentTemplate parts the native PlayReady
 /// player wants directly (BaseUrl+Prefix+Number+Suffix, no closure) — DASH $Number$-templated SegmentTemplate
-/// only, the style Axinom's v10 DASH vectors use.</summary>
+/// only, the style Axinom's v10 DASH vectors use. $RepresentationID$ and $Bandwidth$ are substituted, and BaseURL
+/// elements are resolved.</summary>
 sealed class DashTrack
 {
 	public required Uri InitUrl { get; init; }
@@ -23,7 +24,12 @@ sealed class DashTrack
 sealed partial class DashManifest
 {
 	public required DashTrack Video { get; init; }
-	public required DashTrack Audio { get; init; }
+
+	/// <summary>The audio track, <see langword="null"/> for a manifest without one (the video then plays without sound).</summary>
+	public DashTrack? Audio { get; init; }
+
+	/// <summary>The presentation duration, <see cref="TimeSpan.Zero"/> when the manifest has none.</summary>
+	public TimeSpan Duration { get; init; }
 
 	public static async Task<DashManifest> LoadAsync(Uri mpdUri, HttpClient http)
 	{
@@ -41,35 +47,56 @@ sealed partial class DashManifest
 
 		var adaptationSets = period.Elements(ns + "AdaptationSet").ToList();
 
-		var videoSet = adaptationSets.FirstOrDefault(a => (string?)a.Attribute("contentType") == "video")
+		var videoSet = adaptationSets.FirstOrDefault(a => IsContentType(a, ns, "video"))
 			?? throw new InvalidOperationException("MPD has no video AdaptationSet");
-		var audioSet = adaptationSets.FirstOrDefault(a => (string?)a.Attribute("contentType") == "audio")
-			?? throw new InvalidOperationException("MPD has no audio AdaptationSet");
+		var audioSet = adaptationSets.FirstOrDefault(a => IsContentType(a, ns, "audio"));
 
 		var videoRep = videoSet.Elements(ns + "Representation")
 			.OrderBy(r => (int?)r.Attribute("bandwidth") ?? int.MaxValue)
 			.FirstOrDefault()
 			?? throw new InvalidOperationException("video AdaptationSet has no Representation");
-		var audioRep = audioSet.Elements(ns + "Representation").FirstOrDefault()
-			?? throw new InvalidOperationException("audio AdaptationSet has no Representation");
+		var audioRep = audioSet?.Elements(ns + "Representation").FirstOrDefault();
+
+		var periodBase = ResolveBaseUrl(ResolveBaseUrl(mpdUri, doc.Root, ns), period, ns);
 
 		return new DashManifest
 		{
-			Video = BuildTrack("video", videoSet, videoRep, ns, mpdUri, periodDuration),
-			Audio = BuildTrack("audio", audioSet, audioRep, ns, mpdUri, periodDuration),
+			Video = BuildTrack("video", videoSet, videoRep, ns, periodBase, periodDuration),
+			Audio = audioSet is not null && audioRep is not null ? BuildTrack("audio", audioSet, audioRep, ns, periodBase, periodDuration) : null,
+			Duration = periodDuration,
 		};
 	}
 
-	static DashTrack BuildTrack(string kind, XElement adaptationSet, XElement representation, XNamespace ns, Uri mpdUri, TimeSpan periodDuration)
+	// Many packagers state the type only in mimeType ("video/mp4"), on the AdaptationSet or on its Representations
+	static bool IsContentType(XElement adaptationSet, XNamespace ns, string contentType)
+	{
+		if ((string?)adaptationSet.Attribute("contentType") is string declared)
+		{
+			return string.Equals(declared, contentType, StringComparison.OrdinalIgnoreCase);
+		}
+
+		var mimeType = (string?)adaptationSet.Attribute("mimeType")
+			?? (string?)adaptationSet.Element(ns + "Representation")?.Attribute("mimeType");
+
+		return mimeType?.StartsWith(contentType + "/", StringComparison.OrdinalIgnoreCase) is true;
+	}
+
+	// A BaseURL element of the MPD, the Period, the AdaptationSet or the Representation moves the segments relative to its parent's base
+	static Uri ResolveBaseUrl(Uri parentBase, XElement element, XNamespace ns) =>
+		(string?)element.Element(ns + "BaseURL") is string baseUrl && baseUrl.Trim().Length > 0
+			? new Uri(parentBase, baseUrl.Trim())
+			: parentBase;
+
+	static DashTrack BuildTrack(string kind, XElement adaptationSet, XElement representation, XNamespace ns, Uri periodBase, TimeSpan periodDuration)
 	{
 		var template = representation.Element(ns + "SegmentTemplate")
 			?? adaptationSet.Element(ns + "SegmentTemplate")
 			?? throw new InvalidOperationException($"{kind} Representation has no SegmentTemplate");
 
-		var initialization = (string?)template.Attribute("initialization")
-			?? throw new InvalidOperationException($"{kind} SegmentTemplate has no initialization attribute");
-		var media = (string?)template.Attribute("media")
-			?? throw new InvalidOperationException($"{kind} SegmentTemplate has no media attribute");
+		var initialization = SubstituteRepresentationTokens((string?)template.Attribute("initialization")
+			?? throw new InvalidOperationException($"{kind} SegmentTemplate has no initialization attribute"), representation);
+		var media = SubstituteRepresentationTokens((string?)template.Attribute("media")
+			?? throw new InvalidOperationException($"{kind} SegmentTemplate has no media attribute"), representation);
 		var startNumber = (int?)template.Attribute("startNumber") ?? 1;
 		var timescale = (uint?)template.Attribute("timescale") ?? 1;
 
@@ -92,6 +119,11 @@ sealed partial class DashManifest
 			segmentCount = (int)Math.Ceiling(totalTicks / segDuration);
 		}
 
+		if (segmentCount <= 0)
+		{
+			throw new InvalidOperationException($"The number of {kind} segments could not be determined: the MPD states no presentation duration.");
+		}
+
 		const string numberToken = "$Number$";
 		var tokenIndex = media.IndexOf(numberToken, StringComparison.Ordinal);
 		if (tokenIndex < 0)
@@ -101,10 +133,11 @@ sealed partial class DashManifest
 		var mediaPrefix = media[..tokenIndex];
 		var mediaSuffix = media[(tokenIndex + numberToken.Length)..];
 
-		Uri baseUri = new(mpdUri, ".");
+		var trackBase = ResolveBaseUrl(ResolveBaseUrl(periodBase, adaptationSet, ns), representation, ns);
+		Uri baseUri = new(trackBase, ".");
 		return new DashTrack
 		{
-			InitUrl = new Uri(mpdUri, initialization),
+			InitUrl = new Uri(trackBase, initialization),
 			SegmentBaseUrl = baseUri.ToString(),
 			SegmentPrefix = mediaPrefix,
 			SegmentSuffix = mediaSuffix,
@@ -112,6 +145,10 @@ sealed partial class DashManifest
 			SegmentCount = segmentCount,
 		};
 	}
+
+	static string SubstituteRepresentationTokens(string template, XElement representation) => template
+		.Replace("$RepresentationID$", (string?)representation.Attribute("id") ?? string.Empty, StringComparison.Ordinal)
+		.Replace("$Bandwidth$", (string?)representation.Attribute("bandwidth") ?? string.Empty, StringComparison.Ordinal);
 
 	[GeneratedRegex(@"^P(?:(?<days>\d+)D)?(?:T(?:(?<hours>\d+)H)?(?:(?<minutes>\d+)M)?(?:(?<seconds>[\d.]+)S)?)?$")]
 	private static partial Regex IsoDurationRegex();

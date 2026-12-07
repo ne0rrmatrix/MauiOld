@@ -68,7 +68,8 @@ Play, Pause, Stop, SeekTo, Speed, Volume, ShouldMute and Aspect work as they do 
 ## Limitations
 
 - One protected video plays at a time in a process: the native PlayReady session is process-wide, and protected media that opens stops the protected media that was playing.
-- Only DASH manifests whose SegmentTemplate uses `$Number$` (with a SegmentTimeline or a duration) are supported, and only their first Period. The video Representation with the lowest bandwidth plays, with the first audio Representation; there is no adaptive bitrate switching. HLS and Smooth Streaming are not supported.
+- Only DASH manifests whose SegmentTemplate uses `$Number$` (with a SegmentTimeline or a duration) are supported, and only their first Period. `$RepresentationID$`, `$Bandwidth$` and BaseURL elements are resolved; `$Time$` and number formats such as `$Number%05d$` are not. The video Representation with the lowest bandwidth plays, with the first audio Representation if there is one; there is no adaptive bitrate switching. HLS and Smooth Streaming are not supported.
+- ShouldShowPlaybackControls and ShouldLoopPlayback have no effect on protected media: its transport controls are always shown, and it does not loop.
 - Licenses are requested as persistent licenses, and kept in %LOCALAPPDATA%\CommunityToolkit.Maui\PlayReady.
 - It has been tested with the PlayReady test vectors of Axinom.
 

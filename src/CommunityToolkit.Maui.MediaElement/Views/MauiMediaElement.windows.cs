@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using CommunityToolkit.Maui.Extensions;
@@ -11,7 +10,6 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Markup;
-using WinRT.Interop;
 using Application = Microsoft.Maui.Controls.Application;
 using Grid = Microsoft.UI.Xaml.Controls.Grid;
 using Page = Microsoft.Maui.Controls.Page;
@@ -30,6 +28,7 @@ public partial class MauiMediaElement : Grid, IDisposable
 
 	// The view of an IProtectedMediaPlayer, shown in place of mediaPlayerElement while protected (DRM) media plays
 	Microsoft.UI.Xaml.FrameworkElement? protectedMediaView;
+	IProtectedMediaPlayer? protectedMediaPlayer;
 
 	bool doesNavigationBarExistBeforeFullScreen;
 	bool isDisposed;
@@ -70,15 +69,18 @@ public partial class MauiMediaElement : Grid, IDisposable
 	/// Shows the view of an <see cref="IProtectedMediaPlayer"/> in place of the <see cref="MediaPlayerElement"/>, which cannot
 	/// render protected media. The view takes the player's place in full screen too.
 	/// </summary>
-	internal void ShowProtectedMediaView(Microsoft.UI.Xaml.FrameworkElement view)
+	internal void ShowProtectedMediaView(IProtectedMediaPlayer player)
 	{
 		RemoveProtectedMediaView();
 
+		var view = player.View;
 		var isInFullScreen = fullScreenGrid.Children.Remove(mediaPlayerElement);
 		Children.Remove(mediaPlayerElement);
 		(isInFullScreen ? fullScreenGrid.Children : Children).Add(view);
 
 		protectedMediaView = view;
+		protectedMediaPlayer = player;
+		player.SetIsShownFullScreen(isInFullScreen);
 	}
 
 	/// <summary>
@@ -94,6 +96,7 @@ public partial class MauiMediaElement : Grid, IDisposable
 		var wasInFullScreen = fullScreenGrid.Children.Remove(protectedMediaView);
 		Children.Remove(protectedMediaView);
 		protectedMediaView = null;
+		protectedMediaPlayer = null;
 
 		if (!Children.Contains(mediaPlayerElement) && !fullScreenGrid.Children.Contains(mediaPlayerElement))
 		{
@@ -286,6 +289,7 @@ public partial class MauiMediaElement : Grid, IDisposable
 			activeSurface.Height = parent?.Height ?? activeSurface.Height;
 
 			customTransportControls?.UpdateFullScreenButtonIcon(isElementShownFullScreen: false);
+			protectedMediaPlayer?.SetIsShownFullScreen(false);
 		}
 		else
 		{
@@ -329,6 +333,7 @@ public partial class MauiMediaElement : Grid, IDisposable
 			}
 
 			customTransportControls?.UpdateFullScreenButtonIcon(isElementShownFullScreen: true);
+			protectedMediaPlayer?.SetIsShownFullScreen(true);
 		}
 	}
 }

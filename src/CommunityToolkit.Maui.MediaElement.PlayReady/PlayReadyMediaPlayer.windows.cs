@@ -12,6 +12,9 @@ namespace CommunityToolkit.Maui.PlayReady;
 /// </summary>
 sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 {
+	// MF_E_NET_READ: the native component reports a media segment that it could not download, even after retrying
+	const int mediaSegmentDownloadFailed = unchecked((int)0xC00D4268);
+
 	readonly PlayReadyNativePlayer nativePlayer;
 	readonly IProtectedMediaPlayerHost host;
 	readonly DrmTransportOverlay transportControls;
@@ -22,6 +25,9 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 	TimeSpan lastPosition;
 	bool hasReportedMediaOpened;
 	bool isDisposed;
+
+	// The native player has no stopped state: Stop pauses it at the start, and its pause is reported as Stopped until Play
+	bool isStopped;
 
 	PlayReadyMediaPlayer(PlayReadyNativePlayer nativePlayer, IProtectedMediaPlayerHost host)
 	{
@@ -34,7 +40,7 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 			transportControls.Style = style;
 		}
 
-		transportControls.PlayRequested += (_, _) => nativePlayer.Play();
+		transportControls.PlayRequested += (_, _) => Play();
 		transportControls.PauseRequested += (_, _) => nativePlayer.Pause();
 		transportControls.SeekRequested += (_, seconds) => nativePlayer.Seek(TimeSpan.FromSeconds(seconds));
 		transportControls.SkipBackwardRequested += (_, seconds) => SeekRelative(-seconds);
@@ -68,12 +74,21 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		return player;
 	}
 
-	public void Play() => nativePlayer.Play();
+	public void Play()
+	{
+		isStopped = false;
+		nativePlayer.Play();
+	}
 
-	public void Pause() => nativePlayer.Pause();
+	public void Pause()
+	{
+		isStopped = false;
+		nativePlayer.Pause();
+	}
 
 	public void Stop()
 	{
+		isStopped = true;
 		nativePlayer.Pause();
 		nativePlayer.Seek(TimeSpan.Zero);
 	}
@@ -86,6 +101,8 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 
 	public void SetAspect(Aspect aspect) => view.SetAspect(aspect);
 
+	public void SetIsShownFullScreen(bool isShownFullScreen) => transportControls.UpdateFullScreenButtonIcon(isShownFullScreen);
+
 	public void Dispose()
 	{
 		if (isDisposed)
@@ -95,6 +112,8 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 
 		isDisposed = true;
 		snapshotTimer.Stop();
+		// A running DispatcherTimer is rooted: the overlay's would keep the overlay, this player and the MediaElement alive
+		transportControls.StopAutoHide();
 		nativePlayer.Dispose();
 	}
 
@@ -129,6 +148,11 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		transportControls.UpdateDuration(duration);
 
 		var state = (PlayReadyNativeState)snapshot.State;
+		if (isStopped && state is PlayReadyNativeState.Paused)
+		{
+			state = PlayReadyNativeState.Stopped;
+		}
+
 		if (state == lastState)
 		{
 			return;
@@ -165,8 +189,10 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 			case PlayReadyNativeState.Error:
 				snapshotTimer.Stop();
 				host.ReportMediaFailed(nativePlayer.LastLicenseError
-					?? $"The native PlayReady component failed (0x{unchecked((uint)snapshot.ErrorHr):X8}). "
-					+ "The component writes its diagnostics to the debugger output.");
+					?? (snapshot.ErrorHr == mediaSegmentDownloadFailed
+						? "A segment of the media could not be downloaded."
+						: $"The native PlayReady component failed (0x{unchecked((uint)snapshot.ErrorHr):X8}). "
+							+ "The component writes its diagnostics to the debugger output."));
 				break;
 		}
 	}

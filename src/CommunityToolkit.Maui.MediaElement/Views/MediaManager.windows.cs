@@ -28,6 +28,10 @@ partial class MediaManager : IDisposable
 	IProtectedMediaPlayer? protectedMediaPlayer;
 	ProtectedMediaPlayerHost? protectedMediaPlayerHost;
 
+	// Cancels the opening of protected media once its source is replaced or the MediaElement is disposed: a player opened
+	// for a source that is gone would start its playback only to be disposed
+	CancellationTokenSource? protectedMediaOpenCancellation;
+
 	// States that allow changing position
 	readonly IReadOnlyList<MediaElementState> allowUpdatePositionStates =
 	[
@@ -103,6 +107,7 @@ partial class MediaManager : IDisposable
 	/// <summary>
 	/// Creates the corresponding platform view of <see cref="MediaElement"/> on Windows.
 	/// </summary>
+	/// <returns>The platform native counterpart of <see cref="MediaElement"/>.</returns>
 	public PlatformMediaElement CreatePlatformView()
 	{
 		Player = new();
@@ -669,8 +674,9 @@ partial class MediaManager : IDisposable
 	}
 
 	/// <summary>
-	/// Releases unmanaged resources.
+	/// Releases the unmanaged resources used by the <see cref="MediaManager"/> and optionally releases the managed resources.
 	/// </summary>
+	/// <param name="disposing"><see langword="true"/> to release both managed and unmanaged resources; <see langword="false"/> to release only unmanaged resources.</param>
 	protected virtual void Dispose(bool disposing)
 	{
 		if (disposing)
@@ -960,7 +966,6 @@ partial class MediaManager : IDisposable
 	{
 		if (isDisposed || Player is null)
 		{
-			Trace.WriteLine($"[MediaElement.Windows] OnMediaOpened — BLOCKED: isDisposed={isDisposed}");
 			return;
 		}
 
@@ -1185,15 +1190,26 @@ partial class MediaManager : IDisposable
 
 		var host = new ProtectedMediaPlayerHost(this);
 		var request = new ProtectedMediaRequest(uri, drmConfiguration, new Dictionary<string, string>(source.HttpHeaders));
+		var openCancellation = new CancellationTokenSource();
+		protectedMediaOpenCancellation = openCancellation;
 		IProtectedMediaPlayer newPlayer;
 		try
 		{
-			newPlayer = await factory.CreateAsync(request, host, CancellationToken.None);
+			newPlayer = await factory.CreateAsync(request, host, openCancellation.Token);
 		}
 		catch
 		{
 			host.Detach();
 			throw;
+		}
+		finally
+		{
+			if (protectedMediaOpenCancellation == openCancellation)
+			{
+				protectedMediaOpenCancellation = null;
+			}
+
+			openCancellation.Dispose();
 		}
 
 		// A newer source update (or Dispose) started while the player opened: that one applies its source
@@ -1207,9 +1223,24 @@ partial class MediaManager : IDisposable
 		protectedMediaPlayer = newPlayer;
 		protectedMediaPlayerHost = host;
 
-		mauiMediaElement?.ShowProtectedMediaView(newPlayer.View);
+		mauiMediaElement?.ShowProtectedMediaView(newPlayer);
 		newPlayer.SetAspect(MediaElement.Aspect);
 		newPlayer.SetVolume(MediaElement.ShouldMute ? 0 : MediaElement.Volume);
+
+		// As the MediaPlayer's AutoPlay does for unprotected media; a Speed of 0 pauses, as PlatformUpdateSpeed does
+		if (!IsZero<double>(MediaElement.Speed))
+		{
+			newPlayer.SetSpeed(MediaElement.Speed);
+		}
+
+		if (MediaElement.ShouldAutoPlay && !IsZero<double>(MediaElement.Speed))
+		{
+			newPlayer.Play();
+		}
+		else
+		{
+			newPlayer.Pause();
+		}
 
 		return true;
 	}
@@ -1229,6 +1260,10 @@ partial class MediaManager : IDisposable
 
 	void CleanupProtectedMediaPlayer()
 	{
+		// Protected media that is still opening is not opened any more
+		protectedMediaOpenCancellation?.Cancel();
+		protectedMediaOpenCancellation = null;
+
 		if (protectedMediaPlayer is null)
 		{
 			return;

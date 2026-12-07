@@ -55,6 +55,8 @@ public sealed class WinFakeProtectedMediaPlayer(IProtectedMediaPlayerHost host) 
 
 	public void SetAspect(Aspect aspect) => calls.Enqueue(new(nameof(SetAspect), aspect));
 
+	public void SetIsShownFullScreen(bool isShownFullScreen) => calls.Enqueue(new(nameof(SetIsShownFullScreen), isShownFullScreen));
+
 	public void Dispose()
 	{
 		calls.Enqueue(new(nameof(Dispose)));
@@ -76,6 +78,9 @@ public sealed class WinFakeProtectedMediaPlayerFactory : IProtectedMediaPlayerFa
 
 	public ConcurrentQueue<IProtectedMediaPlayerHost> Hosts { get; } = new();
 
+	// The token of each CreateAsync call. The fake does not stop for it, like a factory that cannot cancel its work.
+	public ConcurrentQueue<CancellationToken> Tokens { get; } = new();
+
 	public ConcurrentQueue<WinFakeProtectedMediaPlayer> Players { get; } = new();
 
 	public bool CanPlay(DrmScheme scheme) => CanPlayPlayReady && scheme is DrmScheme.PlayReady;
@@ -84,6 +89,7 @@ public sealed class WinFakeProtectedMediaPlayerFactory : IProtectedMediaPlayerFa
 	{
 		Requests.Enqueue(request);
 		Hosts.Enqueue(host);
+		Tokens.Enqueue(token);
 
 		// Resumes on the UI thread, where the MediaElement called it, so the player's view is created there
 		if (CreationGateTask is not null)
@@ -163,7 +169,7 @@ public class ProtectedMediaWindowsTests : WinMediaTestBase
 		var failures = RecordFailures(view);
 		var handler = await ConnectAsync(view);
 
-		await WaitUntilAsync(() => !failures.IsEmpty, "A PlayReady source without a registered factory never raised MediaFailed.");
+		await WaitUntilAsync(() => failures.Any(), "A PlayReady source without a registered factory never raised MediaFailed.");
 
 		var failure = Assert.Single(failures);
 		Assert.Contains("CommunityToolkit.Maui.MediaElement.PlayReady", failure.ErrorMessage, StringComparison.Ordinal);
@@ -185,7 +191,7 @@ public class ProtectedMediaWindowsTests : WinMediaTestBase
 		var failures = RecordFailures(view);
 		await ConnectAsync(view);
 
-		await WaitUntilAsync(() => !failures.IsEmpty, $"A {scheme} source that the factory cannot play never raised MediaFailed.");
+		await WaitUntilAsync(() => failures.Any(), $"A {scheme} source that the factory cannot play never raised MediaFailed.");
 
 		Assert.Contains(scheme.ToString(), Assert.Single(failures).ErrorMessage, StringComparison.Ordinal);
 		Assert.Empty(factory.Requests);
@@ -398,7 +404,7 @@ public class ProtectedMediaWindowsTests : WinMediaTestBase
 		var failures = RecordFailures(view);
 		var handler = await ConnectAsync(view);
 
-		await WaitUntilAsync(() => !failures.IsEmpty, "A failed creation of the protected player never raised MediaFailed.");
+		await WaitUntilAsync(() => failures.Any(), "A failed creation of the protected player never raised MediaFailed.");
 
 		Assert.Equal("The license server refused the request.", Assert.Single(failures).ErrorMessage);
 		Assert.Equal(MediaElementState.Failed, view.CurrentState);
@@ -431,6 +437,49 @@ public class ProtectedMediaWindowsTests : WinMediaTestBase
 
 		await InvokeOnMainThreadAsync(() => player.Host.ReportStateChanged(MediaElementState.Playing));
 		Assert.NotEqual(MediaElementState.Playing, view.CurrentState);
+	}
+
+	[Fact]
+	public async Task ACreationThatANewerSourceSupersededIsCancelled()
+	{
+		var creationGateSource = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+		var factory = new WinFakeProtectedMediaPlayerFactory { CreationGateTask = creationGateSource.Task };
+		SetupProtectedMediaBuilder(factory);
+		await RequireMediaPlayerAsync();
+
+		var view = NewMediaElement(view => view.Source = NewProtectedSource());
+		await ConnectAsync(view);
+		await WaitUntilAsync(() => !factory.Tokens.IsEmpty, "The protected source never asked the factory for a player.");
+		var token = Assert.Single(factory.Tokens);
+		Assert.False(token.IsCancellationRequested);
+
+		await SetSourceAsync(view, null);
+
+		// A factory that stops opening on the cancellation starts no playback for a source that is gone
+		await WaitUntilAsync(() => token.IsCancellationRequested, "Replacing the source never cancelled the creation of the protected player.");
+		creationGateSource.SetResult();
+	}
+
+	[Theory]
+	[InlineData(true)]
+	[InlineData(false)]
+	public async Task TheProtectedPlayerPlaysOnlyWhenShouldAutoPlayIsSet(bool shouldAutoPlay)
+	{
+		var factory = new WinFakeProtectedMediaPlayerFactory();
+		var (_, _, player) = await ConnectProtectedAsync(factory, view => view.ShouldAutoPlay = shouldAutoPlay);
+
+		var calls = player.TakeCalls();
+		Assert.Contains(new WinProtectedMediaCall(shouldAutoPlay ? nameof(IProtectedMediaPlayer.Play) : nameof(IProtectedMediaPlayer.Pause)), calls);
+		Assert.DoesNotContain(new WinProtectedMediaCall(shouldAutoPlay ? nameof(IProtectedMediaPlayer.Pause) : nameof(IProtectedMediaPlayer.Play)), calls);
+	}
+
+	[Fact]
+	public async Task TheProtectedPlayerIsToldWhenItsViewIsShownFullScreen()
+	{
+		var factory = new WinFakeProtectedMediaPlayerFactory();
+		var (_, _, player) = await ConnectProtectedAsync(factory);
+
+		Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetIsShownFullScreen), false), player.TakeCalls());
 	}
 
 	[Fact]

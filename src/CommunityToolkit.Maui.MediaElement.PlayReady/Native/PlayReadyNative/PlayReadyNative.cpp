@@ -173,6 +173,10 @@ struct CtmPlayReadyOpenDesc
     // 1 = MF_MEDIAKEYSESSION_TYPE_PERSISTENT_LICENSE (licenses issued with allow_persistence=true; Update() rejects a
     // mismatched session type with TypeError 0x80704005).
     int32_t        persistentLicense;
+    // ABI-appended: the presentation duration from the manifest, in milliseconds (0 => extrapolated from the first
+    // segments), and the caller's session id (CtmPlayReadyStopSession, CtmPlayReadyGetSessionId; 0 => none).
+    int64_t        durationMs;
+    uint64_t       sessionId;
 };
 
 // An ABI-appended field is present iff the caller's struct is large enough to CONTAIN it. A `structSize >= sizeof(whole
@@ -187,6 +191,7 @@ static std::wstring       g_openAudioInitUrl, g_openAudioSegBase, g_openAudioSeg
 static int                g_openStartNumber = 1, g_openSegCount = 6, g_openSegStride = 1;
 static std::vector<uint8_t> g_openPssh;
 static bool                g_openPersistentLicense = false;
+static int64_t             g_openDurationMs = 0;
 static CtmLicenseCallback  g_licenseCallback = nullptr;
 static void*              g_licenseCtx = nullptr;
 static std::wstring       g_kidHex;   // hex of the content KID (parsed from init), passed to the license callback
@@ -205,18 +210,45 @@ static std::string HrText(HRESULT hr)
     return ss.str();
 }
 
+// The session a snapshot belongs to: a player that has not started yet must not take the state, the surface or the
+// error of the session before it (CtmPlayReadyGetSessionId). Stops are per session too (CtmPlayReadyStopSession): the
+// stop of a player that is being disposed must neither be lost because its session has not started yet, nor stop the
+// session of the player that replaced it. Session ids grow, so stopping a session stops every older one.
+static std::atomic<uint64_t> g_activeSessionId{0};
+static std::atomic<uint64_t> g_stopThroughSessionId{0};
+
+// Once a session has failed, nothing it does later may report it as playing again: the transport loop, the surface and
+// the ENDED event all leave state 5 alone.
+static std::atomic<bool>     g_sessionFailed{false};
+
 static bool StopRequested()
 {
-    return g_shutdownRequested.load(std::memory_order_acquire);
+    if (g_shutdownRequested.load(std::memory_order_acquire)) return true;
+    uint64_t session = g_activeSessionId.load(std::memory_order_acquire);
+    return session != 0 && session <= g_stopThroughSessionId.load(std::memory_order_acquire);
 }
 
-// Publishes the swap-chain surface: the managed side starts showing it as soon as the handle is non-zero.
-static void PublishSurface(uint64_t handle, int w, int h)
+static void SurfaceSessionError(HRESULT hr)
 {
+    g_desktopErrorHr.store((int)hr, std::memory_order_release);
+    g_sessionFailed.store(true, std::memory_order_release);
+    g_desktopState.store(5, std::memory_order_release);   // 5 = error
+}
+
+static void StoreSessionState(int state)
+{
+    if (!g_sessionFailed.load(std::memory_order_acquire)) g_desktopState.store(state, std::memory_order_release);
+}
+
+// Publishes the swap-chain surface: the managed side starts showing it as soon as the handle is non-zero, and reports the
+// media as opened, so the duration is published first.
+static void PublishSurface(uint64_t handle, int w, int h, int64_t durationMs)
+{
+    g_desktopDurationMs.store(durationMs, std::memory_order_release);
     g_desktopHandle.store(handle, std::memory_order_release);
     g_desktopWidth.store(w, std::memory_order_release);
     g_desktopHeight.store(h, std::memory_order_release);
-    g_desktopState.store(2, std::memory_order_release);
+    StoreSessionState(g_desktopDesiredPlay.load(std::memory_order_acquire) != 0 ? 2 : 3);
 }
 
 // Media engine events: playing/paused/ended/error.
@@ -253,7 +285,7 @@ struct MediaEngineNotify : public IMFMediaEngineNotify
                 // end still works, and the managed side sees the end (state 6) instead of a plain pause.
                 playing = false;
                 LogLine("[playready] ended");
-                g_desktopState.store(6, std::memory_order_release);
+                StoreSessionState(6);
                 break;
             case MF_MEDIA_ENGINE_EVENT_ERROR:
                 error = true; errCode = (int)p1; errHr = (int)p2;
@@ -341,7 +373,7 @@ static void ReconcileTransport(IMFMediaEngine* engine, IMFMediaEngineEx* engineE
     // 6 = ended: play intent is standing but the clock sits at the end of the presentation. Storing plain paused (3)
     // here would overwrite the ENDED event's state every tick and hide the end from the managed side. The atEnd check
     // also covers a missed ENDED event. A seek to the end while PAUSED keeps reading as paused (no play intent).
-    g_desktopState.store(wantsPlay && atEnd ? 6 : paused ? 3 : 2, std::memory_order_release);
+    StoreSessionState(wantsPlay && atEnd ? 6 : paused ? 3 : 2);
     g_desktopPositionMs.store((int64_t)(nowSec * 1000.0), std::memory_order_release);
 }
 
@@ -384,8 +416,17 @@ static void QueryCdmKeyStatus()
 
 static void SurfaceLicenseError(HRESULT hr)
 {
-    g_desktopErrorHr.store((int)hr, std::memory_order_release);
-    g_desktopState.store(5, std::memory_order_release);   // 5 = error
+    SurfaceSessionError(hr);
+}
+
+// The license session is kept alive through decode (DriveCdmLicenseProactive); every exit of the session releases it.
+static void ReleaseCdmSession()
+{
+    if (g_cdmSession)
+    {
+        g_cdmSession->Release();
+        g_cdmSession = nullptr;
+    }
 }
 
 // The session's KeyMessage: hand the challenge to the managed license callback and Update() the session with the
@@ -848,7 +889,8 @@ static bool DriveCdmLicenseProactive(const std::vector<uint8_t>& initData)
         HRESULT hrg = session->GenerateRequest(L"cenc", initData.data(), (DWORD)initData.size());
         if (FAILED(hrg)) LogLine("[cdm] GenerateRequest failed hr=" + HrText(hrg));
         auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-        while (!g_cdmUsable && std::chrono::steady_clock::now() < dl)
+        while (!g_cdmUsable && !StopRequested() && !g_sessionFailed.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < dl)
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
         QueryCdmKeyStatus();
     }
@@ -881,8 +923,13 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
     std::wstring aSegPrefix = g_openAudioSegPrefix;
     std::wstring aSegSuffix = g_openAudioSegSuffix;
 
+    // A player disposed while its session opens (the app sets another source, or leaves the page) stops the session: the
+    // next one cannot start before this one has ended
+    const std::function<bool()> stopFetch = []() { return StopRequested(); };
+
     int st = 0;
-    auto initSeg = HttpGetBytes(initUrl, st, segHeaders);
+    auto initSeg = HttpGetBytes(initUrl, st, segHeaders, false, stopFetch);
+    if (StopRequested()) return false;
     cenc::InitInfo info;
     if (!cenc::ParseInit(initSeg, info))
     {
@@ -900,7 +947,8 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
     if (!aInitUrl.empty())
     {
         int ast = 0;
-        auto aInitSeg = HttpGetBytes(aInitUrl, ast, segHeaders);
+        auto aInitSeg = HttpGetBytes(aInitUrl, ast, segHeaders, false, stopFetch);
+        if (StopRequested()) return false;
         if (ast == 200 && !aInitSeg.empty() && cenc::ParseInit(aInitSeg, audioInfo) &&
             audioInfo.kind == cenc::TrackKind::Audio)
         {
@@ -918,6 +966,7 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
     // Four segments: enough buffered headroom for an adaptive-bitrate upshift to be possible from the start.
     constexpr int kInitialBurstSegments = 4;
     constexpr size_t kMaxSamplesAhead   = 900;  // fetch-ahead ceiling per track (~30s of video) so memory stays bounded
+    constexpr int    kSegmentRetries    = 3;    // retries of a failed media segment, 1 s, 2 s and 3 s apart
 
     std::vector<cenc::Sample> samples, audioSamples;
     uint64_t decodeTicks = 0, audioDecodeTicks = 0;
@@ -927,14 +976,16 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
     {
         int num = startNumber + i * segStride;
         std::wstring url = segBase + segPrefix + std::to_wstring(num) + segSuffix;
-        auto seg = HttpGetBytes(url, st, segHeaders, true);
+        auto seg = HttpGetBytes(url, st, segHeaders, true, stopFetch);
+        if (StopRequested()) return false;
         if (st != 200 || seg.empty()) { LogLine("[cenc] video segment " + std::to_string(num) + " failed (HTTP " + std::to_string(st) + ")"); break; }
         cenc::ParseSegment(seg, info, samples, decodeTicks);
         if (haveAudio)
         {
             int ast = 0;
             std::wstring aUrl = aSegBase + aSegPrefix + std::to_wstring(num) + aSegSuffix;
-            auto aSeg = HttpGetBytes(aUrl, ast, segHeaders, true);
+            auto aSeg = HttpGetBytes(aUrl, ast, segHeaders, true, stopFetch);
+            if (StopRequested()) return false;
             if (ast == 200 && !aSeg.empty())
             {
                 cenc::ParseSegment(aSeg, audioInfo, audioSamples, audioDecodeTicks);
@@ -973,21 +1024,32 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
     std::vector<uint8_t> initData = info.pssh;
     if (!g_openPssh.empty()) initData = g_openPssh;
     if (initData.empty()) initData = BuildPlayReadyPssh(info.kid, g_openLicenseUrl);
+    // A key that is not usable without a reported error still gets its chance with the engine (its status can settle
+    // late), but a rejected license, or a stop, ends the session here: publishing a surface would report the media as
+    // playing over the error, and show nothing.
     DriveCdmLicenseProactive(initData);
+    if (StopRequested() || g_sessionFailed.load(std::memory_order_acquire))
+    {
+        ReleaseCdmSession(); g_emeCdm->Release(); g_emeCdm = nullptr; dxgiMgr->Release(); d3d->Release(); return false;
+    }
 
     winrt::com_ptr<MediaEngineProtectionManager> pm;
     try { pm = winrt::make_self<MediaEngineProtectionManager>(g_emeCdm); }
-    catch (winrt::hresult_error const& e) { LogLine("[pmp] protection manager failed hr=" + HrText(e.code().value)); g_emeCdm->Release(); g_emeCdm=nullptr; dxgiMgr->Release(); d3d->Release(); return false; }
+    catch (winrt::hresult_error const& e) { LogLine("[pmp] protection manager failed hr=" + HrText(e.code().value)); ReleaseCdmSession(); g_emeCdm->Release(); g_emeCdm=nullptr; dxgiMgr->Release(); d3d->Release(); return false; }
 
     // ── 4. Build the custom source and wire it to the media engine through MF_MEDIA_ENGINE_EXTENSION. ─────────────
     CencAudioFeed audioFeed;
     if (haveAudio) { audioFeed.info = audioInfo; audioFeed.samples = std::move(audioSamples); }
-    // The WHOLE track's duration, extrapolated from the burst: segments are equal length, so the media time covered by
-    // `nextSegment` of them scales to `segCount`. Without it the presentation would claim to be only as long as the burst.
-    uint64_t burstEnd100ns = info.timescale ? (decodeTicks * 10000000ULL) / info.timescale : 0;
-    uint64_t total100ns = (streaming && nextSegment > 0)
-        ? burstEnd100ns * (uint64_t)segCount / (uint64_t)nextSegment
-        : 0;
+    // The WHOLE track's duration: the manifest's, when the descriptor carries it. Without it, it is extrapolated from the
+    // burst (the media time covered by `nextSegment` segments scaled to `segCount`), which runs long when the last segment
+    // is shorter, so the end of the media would never be reached. Without either the presentation would claim to be only
+    // as long as the burst.
+    uint64_t burstEnd100ns = info.timescale ? MFllMulDiv((LONGLONG)decodeTicks, 10000000LL, (LONGLONG)info.timescale, 0) : 0;
+    uint64_t total100ns = g_openDurationMs > 0
+        ? (uint64_t)g_openDurationMs * 10000ULL
+        : (streaming && nextSegment > 0)
+            ? burstEnd100ns * (uint64_t)segCount / (uint64_t)nextSegment
+            : 0;
     {
         char cc[5] = { (char)(info.codec4cc >> 24), (char)(info.codec4cc >> 16), (char)(info.codec4cc >> 8), (char)info.codec4cc, 0 };
         LogLine("[playready] opened: video " + std::to_string(info.width) + "x" + std::to_string(info.height) + " " + cc +
@@ -1134,6 +1196,15 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
                         std::to_wstring(num) + requestedRepresentation.segmentSuffix
                     : segBase + segPrefix + std::to_wstring(num) + segSuffix;
                 auto seg = HttpGetBytes(videoUrl, status, segHeaders, true, cancelFetch);
+                // A network blip or a busy CDN fails one request: retry it, after a growing pause, before giving up
+                for (int attempt = 1; !switching && (status != 200 || seg.empty()) && attempt <= kSegmentRetries &&
+                                      !cancelFetch(); attempt++)
+                {
+                    for (int waited = 0; waited < attempt * 1000 && !cancelFetch(); waited += 50)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    if (cancelFetch()) break;
+                    seg = HttpGetBytes(videoUrl, status, segHeaders, true, cancelFetch);
+                }
                 if (aborting()) break;
                 // Cancelled mid-flight because a NEWER seek landed: drop this segment and let the loop top retarget.
                 if (g_desktopSeekRequestSeq.load(std::memory_order_acquire) > servingSeek) continue;
@@ -1149,8 +1220,14 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
                     seenSwitch = requestedSwitch;
                     g_videoSwitchAppliedSeq.store(requestedSwitch, std::memory_order_release);
                 }
+                // The rest of the media cannot be played: a failure, not its end (ending the streams would report it as
+                // played to the end)
                 if (status != 200 || seg.empty())
-                { LogLine("[cenc-feed] video segment " + std::to_string(num) + " failed (HTTP " + std::to_string(status) + "); stopping the feed"); break; }
+                {
+                    LogLine("[cenc-feed] video segment " + std::to_string(num) + " failed (HTTP " + std::to_string(status) + "); the session fails");
+                    SurfaceSessionError(MF_E_NET_READ);
+                    break;
+                }
                 std::vector<cenc::Sample> more;
                 cenc::ParseSegment(seg, switching ? requestedInfo : info, more, vTicks);
                 if (switching && !more.empty() && more[0].keyframe)
@@ -1183,7 +1260,8 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
                         if (fallbackStatus != 200 || fallback.empty())
                         {
                             LogLine("[cenc-feed] video segment " + std::to_string(num) + " failed (HTTP " +
-                                    std::to_string(fallbackStatus) + "); stopping the feed");
+                                    std::to_string(fallbackStatus) + "); the session fails");
+                            SurfaceSessionError(MF_E_NET_READ);
                             break;
                         }
                         cenc::ParseSegment(fallback, info, more, vTicks);
@@ -1253,13 +1331,13 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
     if (FAILED(hr) || !trustedInput)
     {
         LogLine("[cenc] CreateTrustedInput failed hr=" + HrText(hr));
-        g_emeCdm->Release(); g_emeCdm = nullptr; dxgiMgr->Release(); d3d->Release(); return false;
+        ReleaseCdmSession(); g_emeCdm->Release(); g_emeCdm = nullptr; dxgiMgr->Release(); d3d->Release(); return false;
     }
     source->m_trustedInput.attach(trustedInput);
 
     IMFMediaEngineClassFactory* factory = nullptr;
     if (FAILED(hr = CoCreateInstance(CLSID_MFMediaEngineClassFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))))
-    { LogLine("[cenc] CoCreateInstance(MFMediaEngineClassFactory) failed hr=" + HrText(hr)); g_emeCdm->Release(); g_emeCdm=nullptr; dxgiMgr->Release(); d3d->Release(); return false; }
+    { LogLine("[cenc] CoCreateInstance(MFMediaEngineClassFactory) failed hr=" + HrText(hr)); ReleaseCdmSession(); g_emeCdm->Release(); g_emeCdm=nullptr; dxgiMgr->Release(); d3d->Release(); return false; }
 
     CustomSourceEngineExtension* ext = new CustomSourceEngineExtension();
     source->QueryInterface(__uuidof(::IUnknown), (void**)&ext->m_source);   // the engine resolves SetSource to it
@@ -1281,7 +1359,7 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
     if (FAILED(hr) || !engine)
     {
         LogLine("[cenc] IMFMediaEngine CreateInstance failed hr=" + HrText(hr));
-        needKey->Release(); notify->Release(); ext->Release(); factory->Release(); if (g_emeCdm){g_emeCdm->Release();g_emeCdm=nullptr;} dxgiMgr->Release(); d3d->Release(); return false;
+        needKey->Release(); notify->Release(); ext->Release(); factory->Release(); ReleaseCdmSession(); if (g_emeCdm){g_emeCdm->Release();g_emeCdm=nullptr;} dxgiMgr->Release(); d3d->Release(); return false;
     }
 
     IMFMediaEngineProtectedContent* prot = nullptr;
@@ -1305,15 +1383,13 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
 
     bool ok = false; HANDLE swHandle = nullptr; DWORD nvw = 0, nvh = 0;
     auto metaDl = std::chrono::steady_clock::now() + std::chrono::seconds(45);
-    while (!notify->canplay && !notify->metadata && !notify->error && std::chrono::steady_clock::now() < metaDl)
+    while (!notify->canplay && !notify->metadata && !notify->error && !StopRequested() &&
+           std::chrono::steady_clock::now() < metaDl)
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    if (notify->error && FAILED(notify->errHr))
-    {
-        g_desktopErrorHr.store(notify->errHr, std::memory_order_release);
-        g_desktopState.store(5, std::memory_order_release);
-    }
+    if (notify->error)
+        SurfaceSessionError(FAILED(notify->errHr) ? (HRESULT)notify->errHr : MF_E_UNEXPECTED);
 
-    if ((notify->metadata || notify->canplay) && engineEx)
+    if ((notify->metadata || notify->canplay) && engineEx && !StopRequested() && !g_sessionFailed.load(std::memory_order_acquire))
     {
         engineEx->GetNativeVideoSize(&nvw, &nvh); if (!nvw) { nvw = info.width ? info.width : 1280; nvh = info.height ? info.height : 720; }
         // MF only creates the windowless swap chain once UpdateVideoStream has given it a NON-ZERO destination
@@ -1321,7 +1397,7 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
         RECT dst = { 0, 0, (LONG)nvw, (LONG)nvh }; MFARGB border = { 0, 0, 0, 255 };
         auto handleUsable = [](HRESULT h, HANDLE v) { return SUCCEEDED(h) && v != nullptr && v != INVALID_HANDLE_VALUE; };
         auto hdlDl = std::chrono::steady_clock::now() + std::chrono::seconds(12);
-        while (std::chrono::steady_clock::now() < hdlDl && !notify->error)
+        while (std::chrono::steady_clock::now() < hdlDl && !notify->error && !StopRequested())
         {
             LONGLONG pts; engine->OnVideoStreamTick(&pts);
             engineEx->UpdateVideoStream(nullptr, &dst, &border);
@@ -1346,10 +1422,20 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
         engineEx->UpdateVideoStream(nullptr, &dst, &border);
         std::stringstream hs; hs << "0x" << std::hex << (uint64_t)(uintptr_t)swHandle;
         LogLine("[playready] first frame: swap-chain handle " + hs.str() + " " + std::to_string(nvw) + "x" + std::to_string(nvh));
-        PublishSurface((uint64_t)(uintptr_t)swHandle, (int)nvw, (int)nvh);
-        while (!StopRequested())   // until CtmPlayReadyStop
+        double startDurSec = engine->GetDuration();
+        PublishSurface((uint64_t)(uintptr_t)swHandle, (int)nvw, (int)nvh,
+                       std::isfinite(startDurSec) && startDurSec > 0.0 ? (int64_t)(startDurSec * 1000.0) : 0);
+        // Until the player stops the session, or the session fails: an engine error after the first frame (a lost
+        // device, an output protection failure), a rejected license renewal, or a segment the feeder could not get
+        while (!StopRequested() && !g_sessionFailed.load(std::memory_order_acquire))
         {
             std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            if (notify->error)
+            {
+                LogLine("[playready] media engine error code=" + std::to_string((int)notify->errCode) + " during playback");
+                SurfaceSessionError(FAILED(notify->errHr) ? (HRESULT)notify->errHr : MF_E_UNEXPECTED);
+                break;
+            }
             LONGLONG pts; engine->OnVideoStreamTick(&pts);
             engineEx->UpdateVideoStream(nullptr, nullptr, nullptr);
             // The seek gate, re-evaluated against the CURRENT buffer every tick. If the target already lies in both
@@ -1369,7 +1455,9 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
                 }
             }
             ReconcileTransport(engine, engineEx, true);
-            g_desktopDurationMs.store((int64_t)(engine->GetDuration() * 1000.0), std::memory_order_release);
+            double durSec = engine->GetDuration();
+            if (std::isfinite(durSec) && durSec > 0.0)
+                g_desktopDurationMs.store((int64_t)(durSec * 1000.0), std::memory_order_release);
             g_desktopForwardBufferedMs.store(source->m_streams[0]->AheadDurationMs(), std::memory_order_release);
         }
     }
@@ -1381,7 +1469,7 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
     if (feeder.joinable()) feeder.join();
 
     engine->Shutdown();
-    if (g_cdmSession) { g_cdmSession->Release(); g_cdmSession = nullptr; }
+    ReleaseCdmSession();
     if (engineEx) engineEx->Release();
     if (prot) prot->Release();
     engine->Release();
@@ -1405,15 +1493,27 @@ extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyRunEx(const wchar_t* 
     bool expected = false;
     if (!g_desktopRunning.compare_exchange_strong(expected, true)) return HRESULT_FROM_WIN32(ERROR_BUSY);
 
+    // A session whose player was disposed before it got here does not start: its state would replace the state of the
+    // player that is current
+    uint64_t sessionId = desc && CTM_DESC_HAS(desc, sessionId) ? desc->sessionId : 0;
+    if (sessionId != 0 && sessionId <= g_stopThroughSessionId.load(std::memory_order_acquire))
+    {
+        g_desktopRunning.store(false, std::memory_order_release);
+        return S_FALSE;
+    }
+
     g_shutdownRequested.store(false, std::memory_order_release);
+    g_sessionFailed.store(false, std::memory_order_release);
     // The play/pause level is preserved: the managed side may request Play before this worker enters RunEx. One-shot
     // requests left by a previous session are acknowledged so they do not replay. Play is intentionally not acknowledged
     // here: the session loop must reach the requested level first.
     g_desktopSeekAppliedSeq.store(g_desktopSeekRequestSeq.load(std::memory_order_acquire), std::memory_order_release);
     g_desktopSeekBufferedSeq.store(g_desktopSeekRequestSeq.load(std::memory_order_acquire), std::memory_order_release);
     g_desktopSeekMode.store(0, std::memory_order_release);
-    g_desktopVolumeAppliedSeq.store(g_desktopVolumeRequestSeq.load(std::memory_order_acquire), std::memory_order_release);
-    g_desktopRateAppliedSeq.store(g_desktopRateRequestSeq.load(std::memory_order_acquire), std::memory_order_release);
+    // Volume and rate are levels, like play/pause: the managed side sets them for this session, possibly before this worker
+    // gets here, so the latest of each is applied to the new engine instead of being acknowledged unapplied.
+    g_desktopVolumeAppliedSeq.store(0, std::memory_order_release);
+    g_desktopRateAppliedSeq.store(0, std::memory_order_release);
     g_desktopPlayAppliedSeq.store(0, std::memory_order_release);
     g_desktopErrorHr.store(0);
     g_desktopHandle.store(0);
@@ -1422,6 +1522,8 @@ extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyRunEx(const wchar_t* 
     g_desktopBytesDownloaded.store(0); g_desktopDownloadElapsedMs.store(0); g_desktopForwardBufferedMs.store(0);
     g_desktopActiveVideoRepresentation.store(-1);
     g_desktopState.store(1, std::memory_order_release);
+    // Published after the reset above: a snapshot with this id never shows the previous session's values
+    g_activeSessionId.store(sessionId, std::memory_order_release);
 
     if (!desc || desc->mode != 0)
     {
@@ -1436,6 +1538,8 @@ extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyRunEx(const wchar_t* 
     g_openAudioInitUrl.clear(); g_openAudioSegBase.clear(); g_openAudioSegPrefix.clear(); g_openAudioSegSuffix.clear();
     g_openStartNumber = 1; g_openSegCount = 6; g_openSegStride = 1;
     g_openPersistentLicense = false;
+    g_openDurationMs = 0;
+    if (CTM_DESC_HAS(desc, durationMs) && desc->durationMs > 0) g_openDurationMs = desc->durationMs;
     if (desc->initUrl)          g_openInitUrl     = desc->initUrl;
     if (desc->segmentBaseUrl)   g_openSegBase     = desc->segmentBaseUrl;
     if (desc->segmentPrefix)    g_openSegPrefix   = desc->segmentPrefix;
@@ -1487,8 +1591,12 @@ extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyRunEx(const wchar_t* 
     if (uninit) CoUninitialize();
     // Drop the managed callback: it must not be invoked after this call returns (the managed GCHandle is freed then).
     g_licenseCallback = nullptr; g_licenseCtx = nullptr;
-    if (!ok && g_desktopState.load() != 5) g_desktopState.store(5);
-    else if (g_desktopState.load() != 5) g_desktopState.store(4);
+    // A session that failed, or that could not start without being asked to stop, ends in error; a stopped one in Stopped
+    if (!g_sessionFailed.load(std::memory_order_acquire))
+    {
+        if (!ok && !StopRequested()) SurfaceSessionError(FAILED(g_desktopErrorHr.load()) ? (HRESULT)g_desktopErrorHr.load() : E_FAIL);
+        else g_desktopState.store(4, std::memory_order_release);
+    }
     g_desktopRunning.store(false, std::memory_order_release);
     if (ok)
     {
@@ -1582,6 +1690,19 @@ extern "C" __declspec(dllexport) void __stdcall CtmPlayReadyStop()
 {
     g_desktopDesiredPlay.store(0, std::memory_order_release);
     g_shutdownRequested.store(true, std::memory_order_release);
+}
+// Stops the session `sessionId` and every older one, whether it is running, still opening, or not started yet. A newer
+// session is left alone. The play level is not touched: it belongs to the newest player.
+extern "C" __declspec(dllexport) void __stdcall CtmPlayReadyStopSession(uint64_t sessionId)
+{
+    uint64_t current = g_stopThroughSessionId.load(std::memory_order_acquire);
+    while (sessionId > current &&
+           !g_stopThroughSessionId.compare_exchange_weak(current, sessionId, std::memory_order_acq_rel)) { }
+}
+// The session the snapshot belongs to (0 before the first session that has an id).
+extern "C" __declspec(dllexport) uint64_t __stdcall CtmPlayReadyGetSessionId()
+{
+    return g_activeSessionId.load(std::memory_order_acquire);
 }
 // mode: 0 = exact (frame-accurate; the commit of a scrub, or a direct jump), 1 = approximate (nearest keyframe; what a
 // scrub/preview wants, with no preroll decode). ONE latest-wins slot either way: seeks are never queued, because MF

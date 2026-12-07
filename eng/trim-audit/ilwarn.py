@@ -40,7 +40,7 @@
 
 warnings-unique.tsv has one row per distinct warning, tab separated: bucket, tool, code, origin_assembly, member, location, message
 bucket: where the member that triggers the warning lives.
-  toolkit      a member of CommunityToolkit.Maui, .Core, .Camera or .MediaElement, or of generated code that one of their DLLs defines
+  toolkit      a member of CommunityToolkit.Maui, .Core, .Camera, .MediaElement or .MediaElement.PlayReady, or of generated code that one of their DLLs defines
                (judged by the type names in the DLLs and the warning's source path), or code of the toolkit's own source generators in an app
                (a source path under /CommunityToolkit.Maui.SourceGenerators/ or /CommunityToolkit.Maui.MediaElement.SourceGenerators/)
   toolkit-api  Sample (or device-test) code that calls a toolkit API marked RequiresUnreferencedCode/RequiresDynamicCode/RequiresAssemblyFiles

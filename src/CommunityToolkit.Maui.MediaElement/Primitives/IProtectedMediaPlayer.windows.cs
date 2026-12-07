@@ -52,4 +52,11 @@ public interface IProtectedMediaPlayer : IDisposable
 	/// </summary>
 	/// <param name="aspect">How the video is scaled.</param>
 	void SetAspect(Aspect aspect);
+
+	/// <summary>
+	/// Tells the player whether <see cref="View"/> is shown full screen, for its full-screen button. The window can enter or leave full
+	/// screen without the view doing so (F11, for example), so the player cannot tell this from the window.
+	/// </summary>
+	/// <param name="isShownFullScreen">Whether the view is shown full screen.</param>
+	void SetIsShownFullScreen(bool isShownFullScreen);
 }

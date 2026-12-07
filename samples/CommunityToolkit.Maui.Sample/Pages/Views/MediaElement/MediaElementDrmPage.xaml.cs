@@ -171,7 +171,7 @@ public partial class MediaElementDrmPage : BasePage<MediaElementDrmViewModel>
 			return (appleTestVector, DrmScheme.FairPlay);
 		}
 
-		// Unsupported platform — fall back to clear content
+		// No DRM test vector for this platform: the page shows that it has none
 		return (null, DrmScheme.Unknown);
 	}
 
