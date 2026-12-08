@@ -1165,6 +1165,27 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
                        (!audioTrack || audioTrack->CanSeekTo(targetMs, false));
             };
             bool hasFedLastSegment = false;
+            // Segments come again: a stream that ended, at the end of the media or (audio) on a failed segment, must wait for
+            // them instead of ending at once
+            auto reopenFeeds = [&]()
+            {
+                if (hasFedLastSegment)
+                {
+                    hasFedLastSegment = false;
+                    videoStream->Reopen();
+                }
+                if (!audioStream && audioTrack)
+                {
+                    audioTrack->Reopen();
+                    audioStream = audioTrack;
+                }
+            };
+            // The segment that starts nearest to `ms`: a run ends on a segment boundary, and the nearest one absorbs the error
+            // of the average segment duration either way
+            auto segmentNearest = [&](int64_t ms) -> int
+            {
+                return std::clamp((int)(((uint64_t)(ms > 0 ? ms : 0) + segmentDurationMs / 2) / segmentDurationMs), 0, segCount);
+            };
             while (true)
             {
                 if (i >= segCount)
@@ -1192,10 +1213,28 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
                     int64_t targetMs = g_desktopSeekMs.load(std::memory_order_acquire);
                     if (bufferedSeekTarget(targetMs))
                     {
-                        // The target is already in memory: open the transport gate now and keep feeding sequentially.
-                        // Rewinding the feeder would refetch it and leave the sample buffer duplicated.
+                        // The target is already in memory: open the transport gate now and keep feeding from the end of
+                        // the run that holds it. Rewinding the feeder would refetch it and leave the sample buffer duplicated.
                         seenSeek = requestedSeek;
                         g_desktopSeekBufferedSeq.store(requestedSeek, std::memory_order_release);
+
+                        // The cursor can point elsewhere: an earlier seek that the buffer could not serve moved it (a seek
+                        // far ahead, then one back into the buffer before the far segment arrived), or a run was fed there
+                        // since. Fed from there, the far run would play right after this one and skip everything between.
+                        const int64_t videoRunEndMs = videoStream->RunEndMs(targetMs, true);
+                        const int64_t audioRunEndMs = audioTrack ? audioTrack->RunEndMs(targetMs, false) : videoRunEndMs;
+                        // -1 only if playback trimmed the run since bufferedSeekTarget: the cursor then stays
+                        if (videoRunEndMs >= 0 && audioRunEndMs >= 0)
+                        {
+                            const int videoRunEnd = segmentNearest(videoRunEndMs);
+                            const int audioRunEnd = segmentNearest(audioRunEndMs);
+                            if (videoRunEnd != i || audioRunEnd != audioNextSegment)
+                            {
+                                i = videoRunEnd;
+                                audioNextSegment = audioRunEnd;
+                                if (i < segCount) reopenFeeds();
+                            }
+                        }
                     }
                     else
                     {
@@ -1203,18 +1242,7 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
                         i = std::clamp(boundary, 0, segCount - 1);
                         audioNextSegment = i;
                         seeking = true;
-                        // Segments come again: a stream that ended must wait for them instead of ending at once
-                        if (hasFedLastSegment)
-                        {
-                            hasFedLastSegment = false;
-                            videoStream->Reopen();
-                        }
-                        // An audio feed that ended, at the end of the media or on a failed segment, starts again
-                        if (!audioStream && audioTrack)
-                        {
-                            audioTrack->Reopen();
-                            audioStream = audioTrack;
-                        }
+                        reopenFeeds();
                     }
                 }
                 // A seek that was already buffered changes nothing at the end of the media: wait for the next one

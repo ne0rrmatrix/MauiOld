@@ -1,3 +1,5 @@
+using System.Diagnostics.CodeAnalysis;
+
 namespace CommunityToolkit.Maui.Core;
 
 /// <summary>
@@ -7,7 +9,9 @@ namespace CommunityToolkit.Maui.Core;
 /// The MediaElement calls it on the UI thread, shows <see cref="View"/> in place of its
 /// <see cref="Microsoft.UI.Xaml.Controls.MediaPlayerElement"/>, and disposes of it when the source changes or the MediaElement is disposed.
 /// Right after creating it, the MediaElement sets its aspect, volume, mute and speed, then calls <see cref="Play"/> or <see cref="Pause"/>.
+/// <para>Experimental (CTMPROTECTEDMEDIA001): it can change in any release while the CommunityToolkit.Maui.MediaElement.PlayReady package is in preview.</para>
 /// </remarks>
+[Experimental("CTMPROTECTEDMEDIA001", UrlFormat = "https://github.com/CommunityToolkit/Maui/issues/3488")]
 public interface IProtectedMediaPlayer : IDisposable
 {
 	/// <summary>

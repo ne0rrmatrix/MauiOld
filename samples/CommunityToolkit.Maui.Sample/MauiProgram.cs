@@ -74,7 +74,6 @@ public static class MauiProgram
 								{
 									options.SetDefaultAndroidViewType(AndroidViewType.TextureView);
 								})
-								.UseMauiCommunityToolkitMediaElementPlayReady()
 								.ConfigureMauiHandlers(static handlers =>
 								{
 #if IOS || MACCATALYST
@@ -92,6 +91,12 @@ public static class MauiProgram
 								{
 									fonts.AddFont("Font Awesome 6 Brands-Regular-400.otf", FontFamilies.FontAwesomeBrands);
 								});
+
+		// It only does something on Windows, where PlayReady needs Windows 10 version 2004 (10.0.19041), newer than this app's minimum
+		if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041))
+		{
+			builder.UseMauiCommunityToolkitMediaElementPlayReady();
+		}
 
 		builder.ConfigureLifecycleEvents(events =>
 		{

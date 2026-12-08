@@ -59,4 +59,21 @@ public class DrmConfigurationTests
 
 		Assert.Empty(config.LicenseRequestHeaders);
 	}
+
+	[Fact]
+	public void DrmConfiguration_UrlsCanBeSetFromXaml()
+	{
+		const string xaml = """
+			<toolkit:DrmConfiguration xmlns:toolkit="http://schemas.microsoft.com/dotnet/2022/maui/toolkit"
+			                          Scheme="FairPlay"
+			                          LicenseServerUrl="https://license.example.com/"
+			                          FairPlayCertificateUrl="https://license.example.com/fairplay.cer" />
+			""";
+
+		var config = Microsoft.Maui.Controls.Xaml.Extensions.LoadFromXaml(new DrmConfiguration(), xaml);
+
+		Assert.Equal(DrmScheme.FairPlay, config.Scheme);
+		Assert.Equal(new Uri("https://license.example.com/"), config.LicenseServerUrl);
+		Assert.Equal(new Uri("https://license.example.com/fairplay.cer"), config.FairPlayCertificateUrl);
+	}
 }

@@ -1191,6 +1191,10 @@ public partial class MediaManager : Java.Lang.Object, IPlayerListener
 			if (drmConfig.LicenseServerUrl is not null)
 			{
 				drmConfigBuilder.SetLicenseUri(drmConfig.LicenseServerUrl.AbsoluteUri);
+
+				// Media3 otherwise posts to the license URL that the content names (a PlayReady Object's LA_URL), with the app's headers:
+				// the app's server must win, as it does on Windows and Apple
+				drmConfigBuilder.SetForceDefaultLicenseUri(true);
 			}
 
 			if (drmConfig.LicenseRequestHeaders.Count > 0)

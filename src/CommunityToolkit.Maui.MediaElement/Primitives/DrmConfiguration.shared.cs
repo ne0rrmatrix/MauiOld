@@ -1,3 +1,6 @@
+using System.ComponentModel;
+using UriTypeConverter = Microsoft.Maui.Controls.UriTypeConverter;
+
 namespace CommunityToolkit.Maui.Core;
 
 /// <summary>
@@ -13,7 +16,8 @@ namespace CommunityToolkit.Maui.Core;
 /// <item><description><b>iOS / macOS:</b> FairPlay Streaming via <c>AVContentKeySession</c></description></item>
 /// </list>
 /// <para>The platform player reads the configuration when the source is applied: a change to it, or to
-/// <see cref="LicenseRequestHeaders"/>, takes effect when the source is assigned again.</para>
+/// <see cref="LicenseRequestHeaders"/>, takes effect when the configuration is assigned to UriMediaSource.DrmConfiguration again.
+/// Setting MediaElement.Source to the source it already holds changes nothing.</para>
 /// </remarks>
 public sealed class DrmConfiguration
 {
@@ -35,10 +39,11 @@ public sealed class DrmConfiguration
 	/// Gets or sets the license server URL for acquiring DRM content keys.
 	/// </summary>
 	/// <remarks>
-	/// The platform's DRM subsystem will POST license challenges to this URL.
+	/// The platform's DRM subsystem will POST license challenges to this URL, also when the content names a license server of its own.
 	/// The server must respond with the appropriate license/key response blob
 	/// for the configured <see cref="Scheme"/>.
 	/// </remarks>
+	[TypeConverter(typeof(UriTypeConverter))]
 	public Uri? LicenseServerUrl { get; set; }
 
 	/// <summary>
@@ -53,7 +58,7 @@ public sealed class DrmConfiguration
 	/// <item><description><c>CustomData</c> for additional license request payload</description></item>
 	/// </list>
 	/// <para>Mutating the dictionary after playback has started will NOT take effect
-	/// until the source is re-assigned, which triggers a full platform pipeline rebuild.</para>
+	/// until the configuration is assigned to UriMediaSource.DrmConfiguration again, which rebuilds the platform pipeline.</para>
 	/// </remarks>
 	public IDictionary<string, string> LicenseRequestHeaders { get; } = new Dictionary<string, string>();
 
@@ -64,5 +69,6 @@ public sealed class DrmConfiguration
 	/// Required for FairPlay DRM on Apple platforms: without it the source fails. The certificate, which the
 	/// FairPlay provider issues, is downloaded and used to generate the Server Playback Context (SPC) for license acquisition.
 	/// </remarks>
+	[TypeConverter(typeof(UriTypeConverter))]
 	public Uri? FairPlayCertificateUrl { get; set; }
 }

@@ -856,9 +856,26 @@ struct CencMediaStream : winrt::implements<CencMediaStream, IMFMediaStream>
     bool CanSeekTo(int64_t targetMs, bool requireKeyframe)
     {
         std::lock_guard<std::mutex> g(m_mx);
+        uint64_t target = 0, reach = 0;
+        return TryGetRunEndLocked(targetMs, requireKeyframe, target, reach) && reach > target;
+    }
+
+    /// The end, in ms, of the contiguous buffered run that a seek to `targetMs` plays from, or -1 when the buffer cannot serve it.
+    /// After such a seek the feeder must continue from there: the buffer can hold another run further on (fed for an earlier
+    /// forward seek), which would otherwise play right after this one.
+    int64_t RunEndMs(int64_t targetMs, bool requireKeyframe)
+    {
+        std::lock_guard<std::mutex> g(m_mx);
+        uint64_t target = 0, reach = 0;
+        if (!TryGetRunEndLocked(targetMs, requireKeyframe, target, reach) || reach <= target) return -1;
+        return (int64_t)((reach * 1000ULL) / m_info.timescale);
+    }
+
+    bool TryGetRunEndLocked(int64_t targetMs, bool requireKeyframe, uint64_t& target, uint64_t& reach)
+    {
         if (m_shutdown || m_info.timescale == 0 || m_samples.empty()) return false;
         if (targetMs < 0) targetMs = 0;
-        const uint64_t target = ((uint64_t)targetMs * m_info.timescale) / 1000ULL;
+        target = ((uint64_t)targetMs * m_info.timescale) / 1000ULL;
         size_t anchor = m_samples.size();
         for (size_t i = 0; i < m_samples.size(); i++)
         {
@@ -866,14 +883,14 @@ struct CencMediaStream : winrt::implements<CencMediaStream, IMFMediaStream>
             if (!requireKeyframe || m_samples[i].keyframe) anchor = i;
         }
         if (anchor == m_samples.size()) return false;
-        uint64_t reach = m_samples[anchor].timeTicks;
+        reach = m_samples[anchor].timeTicks;
         for (size_t i = anchor; i < m_samples.size(); i++)
         {
             if (m_samples[i].timeTicks > reach) break;   // gap in the buffer — coverage ends here
             const uint64_t end = m_samples[i].timeTicks + m_samples[i].durTicks;
             if (end > reach) reach = end;
         }
-        return reach > target;
+        return true;
     }
 
     bool IsShutdown() { std::lock_guard<std::mutex> g(m_mx); return m_shutdown; }

@@ -26,8 +26,10 @@
 			</Grid.RowDefinitions>
 
 			<!-- Media Player -->
+			<!-- SurfaceView, not the Sample's default TextureView: only a SurfaceView can show hardware-secured (Widevine L1) video -->
 			<toolkit:MediaElement
 				x:Name="MediaElement"
+				AndroidViewType="SurfaceView"
 				ShouldAutoPlay="True"
 				ShouldShowPlaybackControls="True"
 				MediaEnded="OnMediaEnded"

@@ -14,6 +14,12 @@ sealed class PlayReadyMediaPlayerFactory : IProtectedMediaPlayerFactory
 		ArgumentNullException.ThrowIfNull(request);
 		ArgumentNullException.ThrowIfNull(host);
 
+		// Its Media Foundation CDM (IMFContentDecryptionModuleFactory) came with Windows 10 version 2004
+		if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041))
+		{
+			throw new PlatformNotSupportedException("PlayReady playback needs Windows 10 version 2004 (10.0.19041) or later.");
+		}
+
 		if (!PlayReadyNativePlayer.IsAvailable)
 		{
 			throw new InvalidOperationException("PlayReady is unavailable: its native component (CommunityToolkit.Maui.MediaElement.PlayReady.Native.dll) could not be loaded.");

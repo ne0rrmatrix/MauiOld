@@ -62,8 +62,8 @@ Play, Pause, Stop, SeekTo, Speed, Volume, ShouldMute and Aspect work as they do 
 
 ## Requirements
 
-- Windows 10 version 1809 (10.0.17763) or later, x64 or ARM64. The PlayReady CDM is part of Windows; the N editions need the Media Feature Pack.
-- Apps that use the package from NuGet need nothing else. Building the package from source needs Visual Studio 2022 or later with the "Desktop development with C++" workload, which builds its native component; without it the build fails with CTMPLAYREADY001.
+- Windows 10 version 2004 (10.0.19041) or later, x64 or ARM64: on an older version a protected source fails with MediaFailed, and `UseMauiCommunityToolkitMediaElementPlayReady` is marked `[SupportedOSPlatform("windows10.0.19041.0")]`. The PlayReady CDM is part of Windows; the N editions need the Media Feature Pack.
+- Apps that use the package from NuGet need nothing else. Building the package from source needs Visual Studio 2022 or later with the "Desktop development with C++" workload, which builds its native component. Without it a build warns with CTMPLAYREADY002 and leaves the component out, so protected media fails with MediaFailed; packing fails with CTMPLAYREADY001, and needs the ARM64 C++ tools (component Microsoft.VisualStudio.Component.VC.Tools.ARM64) as well.
 
 ## Limitations
 

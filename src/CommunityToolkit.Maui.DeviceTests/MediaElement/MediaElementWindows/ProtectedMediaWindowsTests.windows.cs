@@ -1,9 +1,11 @@
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using CommunityToolkit.Maui.Core;
 using CommunityToolkit.Maui.Views;
 using FrameworkElement = Microsoft.UI.Xaml.FrameworkElement;
 using MediaPlayerElement = Microsoft.UI.Xaml.Controls.MediaPlayerElement;
 using MediaTransportControls = Microsoft.UI.Xaml.Controls.MediaTransportControls;
+using Stretch = Microsoft.UI.Xaml.Media.Stretch;
 
 namespace CommunityToolkit.Maui.DeviceTests;
 
@@ -397,6 +399,94 @@ public class ProtectedMediaWindowsTests : WinMediaTestBase
 		Assert.Equal(volume / 3, view.Volume);
 		Assert.Empty(failures);
 		Assert.Empty(player.TakeCalls());
+	}
+
+	[Fact]
+	public async Task AnUnprotectedSourceAfterProtectedMediaPlaysWithTheSettingsChangedMeanwhile()
+	{
+		var factory = new WinFakeProtectedMediaPlayerFactory();
+		var (view, handler, player) = await ConnectProtectedAsync(factory);
+
+		// These reach only the protected player while it plays
+		await InvokeOnMainThreadAsync(() =>
+		{
+			view.Aspect = Aspect.Fill;
+			view.Speed = 1.5;
+			view.Volume = 0.3;
+		});
+		Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetVolume), 0.3), player.TakeCalls());
+
+		await SetSourceAsync(view, MediaSource.FromFile(WinMediaAssets.VideoPath));
+
+		await WaitUntilAsync(() => player.IsDisposed, "The unprotected source never disposed the protected media player.");
+		await WaitUntilOnUiAsync(() => ShowsMediaPlayerElement(handler), "The unprotected source never put the MediaPlayerElement back.");
+
+		var mediaPlayer = await GetPlayerAsync(handler);
+		await WaitUntilOnUiAsync(() => Math.Abs(mediaPlayer.Volume - 0.3) < 0.001, "The Volume set during protected media never reached the MediaPlayer.");
+		await InvokeOnMainThreadAsync(() =>
+		{
+			Assert.Equal(1.5, mediaPlayer.PlaybackRate, 3);
+			Assert.Equal(Stretch.Fill, handler.MauiView.Children.OfType<MediaPlayerElement>().Single().Stretch);
+		});
+
+		await InvokeOnMainThreadAsync(() => view.ShouldMute = true);
+		await SetSourceAsync(view, NewProtectedSource());
+		await WaitUntilAsync(() => factory.Players.Count is 2, "The second protected source never created a player.");
+		await SetSourceAsync(view, MediaSource.FromFile(WinMediaAssets.VideoPath));
+
+		await WaitUntilOnUiAsync(() => ShowsMediaPlayerElement(handler) && mediaPlayer.IsMuted, "ShouldMute set during protected media never reached the MediaPlayer.");
+	}
+
+	[Fact]
+	public async Task AProtectedSourceAfterUnprotectedMediaShowsThePlayersViewWithTheMediaElementsSettings()
+	{
+		var factory = new WinFakeProtectedMediaPlayerFactory();
+		SetupProtectedMediaBuilder(factory);
+		await RequireMediaPlayerAsync();
+
+		var view = NewMediaElement(view => view.Source = MediaSource.FromFile(WinMediaAssets.VideoPath));
+		var handler = await ConnectAsync(view);
+		await InvokeOnMainThreadAsync(() =>
+		{
+			view.Volume = 0.6;
+			view.Aspect = Aspect.AspectFill;
+		});
+
+		await SetSourceAsync(view, NewProtectedSource());
+
+		await WaitUntilOnUiAsync(() => factory.Players.TryPeek(out var shown) && handler.MauiView.Children.Contains(shown.View),
+			"The view of the protected media player was never shown.");
+		var player = Assert.Single(factory.Players);
+		Assert.False(await InvokeOnMainThreadAsync(() => ShowsMediaPlayerElement(handler)));
+
+		var calls = player.TakeCalls();
+		Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetVolume), 0.6), calls);
+		Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetAspect), Aspect.AspectFill), calls);
+	}
+
+	[Fact]
+	public async Task TheProtectedPlayerIsCollectedOnceItsSourceIsReplaced()
+	{
+		var factory = new WinFakeProtectedMediaPlayerFactory();
+		var (view, handler, playerReference, playerViewReference) = await ConnectProtectedAndAbandonThePlayerAsync(factory);
+
+		await SetSourceAsync(view, null);
+		await WaitUntilOnUiAsync(() => ShowsMediaPlayerElement(handler), "A null source never put the MediaPlayerElement back.");
+
+		await AssertionExtensions.WaitForGC(playerReference, playerViewReference);
+	}
+
+	// Only weak references to the player and its view leave this method, and it is not inlined, so only the MediaElement can still hold them.
+	// The factory's own records of the player go too.
+	[MethodImpl(MethodImplOptions.NoInlining)]
+	async Task<(MediaElement View, WinMediaHandler Handler, WeakReference Player, WeakReference PlayerView)> ConnectProtectedAndAbandonThePlayerAsync(
+		WinFakeProtectedMediaPlayerFactory factory)
+	{
+		var (view, handler, player) = await ConnectProtectedAsync(factory);
+		factory.Players.Clear();
+		factory.Hosts.Clear();
+
+		return (view, handler, new WeakReference(player), new WeakReference(player.View));
 	}
 
 	[Fact]

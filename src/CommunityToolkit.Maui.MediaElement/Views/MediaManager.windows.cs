@@ -512,8 +512,14 @@ partial class MediaManager : IDisposable
 			return;
 		}
 
+		var wasPlayingProtectedMedia = protectedMediaPlayer is not null;
 		CleanupProtectedMediaPlayer();
 		shouldPlayOpenedProtectedMedia = null;
+
+		if (wasPlayingProtectedMedia)
+		{
+			ApplySettingsToMediaPlayer(Player);
+		}
 
 		// The native states of a new source are reported as they come
 		lock (playbackStateLock)
@@ -1267,6 +1273,17 @@ partial class MediaManager : IDisposable
 
 		protectedMediaPlayer.Seek(position);
 		MediaElement.SeekCompleted();
+	}
+
+	// While protected media played, the MediaElement sent Aspect, Volume, ShouldMute and Speed to its player, not to the MediaPlayer,
+	// which still has the values from before: the next source would play with them
+	void ApplySettingsToMediaPlayer(MediaPlayerElement player)
+	{
+		PlatformUpdateAspect();
+		player.MediaPlayer.PlaybackRate = MediaElement.Speed;
+
+		// Applies Volume as well, unless muted
+		PlatformUpdateShouldMute();
 	}
 
 	void CleanupProtectedMediaPlayer()

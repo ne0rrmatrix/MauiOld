@@ -1,3 +1,5 @@
+using System.Diagnostics.CodeAnalysis;
+
 namespace CommunityToolkit.Maui.Core;
 
 /// <summary>
@@ -9,7 +11,9 @@ namespace CommunityToolkit.Maui.Core;
 /// with the factory registered in the app's services, such as the one that
 /// <c>UseMauiCommunityToolkitMediaElementPlayReady</c> of the <c>CommunityToolkit.Maui.MediaElement.PlayReady</c> package registers.
 /// Without a factory that can play the scheme, the source fails.
+/// <para>Experimental (CTMPROTECTEDMEDIA001): it can change in any release while the CommunityToolkit.Maui.MediaElement.PlayReady package is in preview.</para>
 /// </remarks>
+[Experimental("CTMPROTECTEDMEDIA001", UrlFormat = "https://github.com/CommunityToolkit/Maui/issues/3488")]
 public interface IProtectedMediaPlayerFactory
 {
 	/// <summary>

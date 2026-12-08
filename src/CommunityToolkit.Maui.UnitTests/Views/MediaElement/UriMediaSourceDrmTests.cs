@@ -91,4 +91,24 @@ public class UriMediaSourceDrmTests
 
 		Assert.Equal(1, sourceChangedCount);
 	}
+
+	[Fact]
+	public void UriMediaSource_DrmConfigurationCanBeSetFromXaml()
+	{
+		const string xaml = """
+			<toolkit:UriMediaSource xmlns:toolkit="http://schemas.microsoft.com/dotnet/2022/maui/toolkit"
+			                        Uri="https://cdn.example.com/movie/manifest.mpd">
+			    <toolkit:UriMediaSource.DrmConfiguration>
+			        <toolkit:DrmConfiguration Scheme="Widevine" LicenseServerUrl="https://license.example.com/" />
+			    </toolkit:UriMediaSource.DrmConfiguration>
+			</toolkit:UriMediaSource>
+			""";
+
+		var source = Microsoft.Maui.Controls.Xaml.Extensions.LoadFromXaml(new UriMediaSource(), xaml);
+
+		Assert.Equal(new Uri("https://cdn.example.com/movie/manifest.mpd"), source.Uri);
+		var drmConfiguration = Assert.IsType<DrmConfiguration>(source.DrmConfiguration);
+		Assert.Equal(DrmScheme.Widevine, drmConfiguration.Scheme);
+		Assert.Equal(new Uri("https://license.example.com/"), drmConfiguration.LicenseServerUrl);
+	}
 }

@@ -11,6 +11,8 @@
     <TrimMode>full</TrimMode>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AllowMissingPrunePackageData>true</AllowMissingPrunePackageData>
+    <!-- CTMPROTECTEDMEDIA001: the experimental Windows extension point for protected media is declared and used here -->
+    <NoWarn>$(NoWarn);CTMPROTECTEDMEDIA001</NoWarn>
     
     <SupportedOSPlatformVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'ios'">15.0</SupportedOSPlatformVersion>
     <SupportedOSPlatformVersion Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'maccatalyst'">17.0</SupportedOSPlatformVersion>

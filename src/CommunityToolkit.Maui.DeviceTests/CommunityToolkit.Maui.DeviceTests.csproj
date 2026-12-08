@@ -12,7 +12,8 @@
     <!-- This app is not a `dotnet test` project: global.json runs `dotnet test` with Microsoft.Testing.Platform, which rejects
          the whole run when a test project is not an MTP application. XHarness (eng/devices) runs it on devices instead. -->
     <IsTestProject>false</IsTestProject>
-    <NoWarn>$(NoWarn);CA1416</NoWarn>
+    <!-- CTMPROTECTEDMEDIA001: the tests of MediaElement's experimental Windows extension point for protected media -->
+    <NoWarn>$(NoWarn);CA1416;CTMPROTECTEDMEDIA001</NoWarn>
     <!-- Same as dotnet/maui: one Mac Catalyst RID (the host's) to work around a parallel build issue, two Android RIDs so the
          APK runs on arm64 (Apple silicon) and x86_64 (Linux CI) emulators. -->
     <RuntimeIdentifier Condition="$(TargetFramework.Contains('-maccatalyst'))">maccatalyst-x64</RuntimeIdentifier>
@@ -87,6 +88,8 @@
     <ProjectReference Include="..\CommunityToolkit.Maui.MediaElement\CommunityToolkit.Maui.MediaElement.csproj" />
     <ProjectReference Include="..\CommunityToolkit.Maui.MediaElement.Analyzers\CommunityToolkit.Maui.MediaElement.Analyzers.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\CommunityToolkit.Maui.MediaElement.SourceGenerators\CommunityToolkit.Maui.MediaElement.SourceGenerators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+    <!-- Only its Windows build has code: the tests of its manifest parser -->
+    <ProjectReference Include="..\CommunityToolkit.Maui.MediaElement.PlayReady\CommunityToolkit.Maui.MediaElement.PlayReady.csproj" Condition="$(TargetFramework.Contains('-windows'))" />
     <ProjectReference Include="..\CommunityToolkit.Maui.Camera\CommunityToolkit.Maui.Camera.csproj" />
     <ProjectReference Include="..\CommunityToolkit.Maui.Camera.Analyzers\CommunityToolkit.Maui.Camera.Analyzers.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
   </ItemGroup>

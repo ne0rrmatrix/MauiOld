@@ -85,6 +85,9 @@
          InvalidCastException in InitializeComponent on every platform. It is a regression from dotnet/maui#32780: MAUI 10.0.0 and 10.0.11 add
          the child; 10.0.20 through 10.0.110 and 11.0.0-rc.1 cast it. Remove this once the source generator adds the child. -->
     <MauiXaml Update="Pages\Layouts\StateContainerPage.xaml" Inflator="XamlC" />
+    <!-- MediaElementDrmPage sets AndroidViewType, an init-only property: the source generator assigns it after the constructor (CS8852),
+         XamlC sets it when the element is created. SurfaceView, because only a SurfaceView can show hardware-secured (Widevine L1) video. -->
+    <MauiXaml Update="Pages\Views\MediaElement\MediaElementDrmPage.xaml" Inflator="XamlC" />
   </ItemGroup>
 
   <!-- .NET MAUI 11's minimum OS versions, except Android 26: the Sample calls UseMauiCommunityToolkitMediaElement at startup, and

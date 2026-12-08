@@ -1,9 +1,15 @@
+using System.Diagnostics.CodeAnalysis;
+
 namespace CommunityToolkit.Maui.Core;
 
 /// <summary>
 /// The MediaElement that an <see cref="IProtectedMediaPlayer"/> plays for. The player calls it on the UI thread; once the
 /// MediaElement has replaced or disposed of the player, the calls do nothing.
 /// </summary>
+/// <remarks>
+/// <para>Experimental (CTMPROTECTEDMEDIA001): it can change in any release while the CommunityToolkit.Maui.MediaElement.PlayReady package is in preview.</para>
+/// </remarks>
+[Experimental("CTMPROTECTEDMEDIA001", UrlFormat = "https://github.com/CommunityToolkit/Maui/issues/3488")]
 public interface IProtectedMediaPlayerHost
 {
 	/// <summary>
