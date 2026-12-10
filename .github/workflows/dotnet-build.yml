@@ -197,8 +197,9 @@ jobs:
             -   name: 'Build CommunityToolkit.Maui.MediaElement'
                 run: dotnet build ${{ env.PathToCommunityToolkitMediaElementCsproj }} -c Release -p:PackageVersion=${{ env.NugetPackageVersionMediaElement }} -p:Version=${{ env.NugetPackageVersionMediaElement }}
 
-            # Released with MediaElement (the -mediaelement tags), whose Windows extension point it implements. On Windows it builds its native
-            # PlayReady component (x64 and ARM64) with the C++ tools of the runner's Visual Studio; elsewhere it has no Windows target.
+            # Released with MediaElement (the -mediaelement tags), whose Windows extension point it implements. On Windows the build makes its
+            # native PlayReady component for the runner's architecture, and the pack step makes it for x64 and ARM64, with the C++ tools of the
+            # runner's Visual Studio; elsewhere it has no Windows target.
             -   name: 'Build CommunityToolkit.Maui.MediaElement.PlayReady'
                 run: dotnet build ${{ env.PathToCommunityToolkitMediaElementPlayReadyCsproj }} -c Release -p:PackageVersion=${{ env.NugetPackageVersionMediaElement }} -p:Version=${{ env.NugetPackageVersionMediaElement }}
 

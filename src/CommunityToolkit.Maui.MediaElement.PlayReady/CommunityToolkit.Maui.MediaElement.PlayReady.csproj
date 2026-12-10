@@ -70,7 +70,8 @@
     found with vswhere: the MSBuild of the .NET SDK cannot build a vcxproj (MSB4278 when it evaluates one), so it is not a
     ProjectReference. A build makes the DLL of the machine's architecture only, and without Visual Studio's C++ tools it skips it with
     a warning, so that the Sample and the solution build without them (protected media then fails with MediaFailed on Windows).
-    A pack needs both architectures, so it needs the C++ tools of both.
+    A pack needs both architectures, so it needs the C++ tools of both. PlayReadyNativePackMode=HostOnly packs only the DLL of the
+    machine's architecture, or none without the C++ tools: for checks of the managed code such as eng/trim-audit, never for a release.
   -->
   <PropertyGroup>
     <_IsPlayReadyNativeBuild Condition="$(TargetFramework.Contains('-windows')) and $([MSBuild]::IsOSPlatform('windows'))">true</_IsPlayReadyNativeBuild>
@@ -106,7 +107,7 @@
   </Target>
 
   <!-- The package carries the DLLs of both architectures: it cannot ship without them -->
-  <Target Name="BuildPlayReadyNativeForPackage" DependsOnTargets="BuildPlayReadyNative">
+  <Target Name="BuildPlayReadyNativeForPackage" DependsOnTargets="BuildPlayReadyNative" Condition="'$(PlayReadyNativePackMode)' != 'HostOnly'">
     <Error Condition="'$(_HasPlayReadyNativeMSBuild)' != 'true'"
            Code="CTMPLAYREADY001"
            Text="Packing CommunityToolkit.Maui.MediaElement.PlayReady needs $(_PlayReadyNativeToolsText) for x64 and ARM64 (components Microsoft.VisualStudio.Component.VC.Tools.x86.x64 and Microsoft.VisualStudio.Component.VC.Tools.ARM64): they build its native PlayReady component. Install them, or set PlayReadyNativeMSBuildPath to a Visual Studio MSBuild.exe that has them." />
@@ -126,10 +127,13 @@
     <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);AddPlayReadyNativeToPackage</TargetsForTfmSpecificContentInPackage>
   </PropertyGroup>
 
-  <Target Name="AddPlayReadyNativeToPackage" DependsOnTargets="BuildPlayReadyNativeForPackage">
-    <ItemGroup>
+  <Target Name="AddPlayReadyNativeToPackage" DependsOnTargets="BuildPlayReadyNative;BuildPlayReadyNativeForPackage">
+    <ItemGroup Condition="'$(PlayReadyNativePackMode)' != 'HostOnly'">
       <TfmSpecificPackageFile Include="$(_PlayReadyNativeOutput)\x64\Release\CommunityToolkit.Maui.MediaElement.PlayReady.Native.dll" PackagePath="runtimes/win-x64/native/" />
       <TfmSpecificPackageFile Include="$(_PlayReadyNativeOutput)\ARM64\Release\CommunityToolkit.Maui.MediaElement.PlayReady.Native.dll" PackagePath="runtimes/win-arm64/native/" />
+    </ItemGroup>
+    <ItemGroup Condition="'$(PlayReadyNativePackMode)' == 'HostOnly' and '$(_IsPlayReadyNativeBuild)' == 'true' and '$(_HasPlayReadyNativeMSBuild)' == 'true'">
+      <TfmSpecificPackageFile Include="$(_PlayReadyNativeOutput)\$(_PlayReadyNativeArchitecture)\Release\CommunityToolkit.Maui.MediaElement.PlayReady.Native.dll" PackagePath="runtimes/win-$(_PlayReadyNativeArchitecture.ToLowerInvariant())/native/" />
     </ItemGroup>
   </Target>
 

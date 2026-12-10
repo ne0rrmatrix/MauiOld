@@ -1141,6 +1141,9 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
             uint64_t vTicks = decodeTicks, aTicks = audioDecodeTicks;
             int i = nextSegment;
             int audioNextSegment = nextSegment;
+            // The segment whose samples were appended last, per track: vTicks and aTicks hold where it ends
+            int lastFedVideoSegment = nextSegment - 1;
+            int lastFedAudioSegment = nextSegment - 1;
             auto aborting = [&]() -> bool
             {
                 return feedStop.load(std::memory_order_acquire) || StopRequested() || videoStream->IsShutdown();
@@ -1223,11 +1226,29 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
                         // since. Fed from there, the far run would play right after this one and skip everything between.
                         const int64_t videoRunEndMs = videoStream->RunEndMs(targetMs, true);
                         const int64_t audioRunEndMs = audioTrack ? audioTrack->RunEndMs(targetMs, false) : videoRunEndMs;
-                        // -1 only if playback trimmed the run since bufferedSeekTarget: the cursor then stays
+                        // -1 when the stream shut down since bufferedSeekTarget: the cursors then stay
                         if (videoRunEndMs >= 0 && audioRunEndMs >= 0)
                         {
-                            const int videoRunEnd = segmentNearest(videoRunEndMs);
-                            const int audioRunEnd = segmentNearest(audioRunEndMs);
+                            // A run that reaches the end of the last segment fed for its track continues right after that
+                            // segment. The average segment duration is only an estimate for a run that ends earlier: used
+                            // for every run, it maps the end of a short last segment back to its start, so a seek near
+                            // the end would fetch the last segment again.
+                            auto segmentAfterRun = [&](int64_t runEndMs, int lastFedSegment, uint64_t fedTicks, uint64_t timescale) -> int
+                            {
+                                const int64_t fedEndMs = timescale > 0 ? (int64_t)((fedTicks * 1000ULL) / timescale) : -1;
+                                return lastFedSegment >= 0 && fedEndMs >= 0 && runEndMs >= fedEndMs
+                                    ? lastFedSegment + 1
+                                    : segmentNearest(runEndMs);
+                            };
+                            int videoRunEnd = segmentAfterRun(videoRunEndMs, lastFedVideoSegment, vTicks, info.timescale);
+                            const int audioRunEnd = audioTrack
+                                ? segmentAfterRun(audioRunEndMs, lastFedAudioSegment, aTicks, audioInfo.timescale)
+                                : videoRunEnd;
+                            // Video never continues ahead of a feeding audio track. A newer seek can cancel the audio request
+                            // after the video segment of the same number was appended; video would then stay a segment ahead
+                            // for the rest of the media, and the end of the media, which waits for video only, would end the
+                            // audio without its last segment. The video segment fetched again replaces itself in the buffer.
+                            if (audioStream) videoRunEnd = (std::min)(videoRunEnd, audioRunEnd);
                             if (videoRunEnd != i || audioRunEnd != audioNextSegment)
                             {
                                 i = videoRunEnd;
@@ -1354,6 +1375,7 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
                     segSuffix = requestedRepresentation.segmentSuffix;
                     info = std::move(requestedInfo);
                     videoStream->SwitchVideoRepresentation(info, std::move(more));
+                    lastFedVideoSegment = i;
                     seenSwitch = requestedSwitch;
                     g_desktopActiveVideoRepresentation.store(requestedRepresentation.index, std::memory_order_release);
                     g_videoSwitchAppliedSeq.store(requestedSwitch, std::memory_order_release);
@@ -1385,6 +1407,7 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
                         g_videoSwitchAppliedSeq.store(requestedSwitch, std::memory_order_release);
                     }
                     videoStream->AppendSamples(std::move(more));
+                    lastFedVideoSegment = i;
                 }
                 g_desktopForwardBufferedMs.store(videoStream->AheadDurationMs(), std::memory_order_release);
 
@@ -1414,6 +1437,7 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
                         std::vector<cenc::Sample> aMore;
                         cenc::ParseSegment(aSeg, audioInfo, aMore, aTicks);
                         audioStream->AppendSamples(std::move(aMore));
+                        lastFedAudioSegment = audioNextSegment;
                         audioNextSegment++;
                     }
                     else if (g_desktopSeekRequestSeq.load(std::memory_order_acquire) > servingSeek)

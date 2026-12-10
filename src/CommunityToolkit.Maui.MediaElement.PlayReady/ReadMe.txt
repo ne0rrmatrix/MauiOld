@@ -18,9 +18,14 @@ public static class MauiProgram
 		var builder = MauiApp.CreateBuilder();
 		builder
 			.UseMauiApp<App>()
-			.UseMauiCommunityToolkitMediaElement(isAndroidForegroundServiceEnabled: false)
-			// Plays PlayReady-protected media on Windows
-			.UseMauiCommunityToolkitMediaElementPlayReady();
+			.UseMauiCommunityToolkitMediaElement(isAndroidForegroundServiceEnabled: false);
+
+		// Plays PlayReady-protected media on Windows, which needs Windows 10 version 2004 (10.0.19041). An app whose Windows
+		// minimum is 10.0.19041 or later can call it without the check.
+		if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041))
+		{
+			builder.UseMauiCommunityToolkitMediaElementPlayReady();
+		}
 
 		return builder.Build();
 	}

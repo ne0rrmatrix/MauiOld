@@ -429,9 +429,16 @@ public class ProtectedMediaWindowsTests : WinMediaTestBase
 			Assert.Equal(Stretch.Fill, handler.MauiView.Children.OfType<MediaPlayerElement>().Single().Stretch);
 		});
 
-		await InvokeOnMainThreadAsync(() => view.ShouldMute = true);
 		await SetSourceAsync(view, NewProtectedSource());
 		await WaitUntilAsync(() => factory.Players.Count is 2, "The second protected source never created a player.");
+		var secondPlayer = factory.Players.Last();
+		await WaitUntilOnUiAsync(() => handler.MauiView.Children.Contains(secondPlayer.View), "The second protected player's view was never shown.");
+
+		// Set while protected media plays, so only the re-applied settings can mute the MediaPlayer
+		await InvokeOnMainThreadAsync(() => view.ShouldMute = true);
+		Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetIsMuted), true), secondPlayer.TakeCalls());
+		Assert.False(await InvokeOnMainThreadAsync(() => mediaPlayer.IsMuted));
+
 		await SetSourceAsync(view, MediaSource.FromFile(WinMediaAssets.VideoPath));
 
 		await WaitUntilOnUiAsync(() => ShowsMediaPlayerElement(handler) && mediaPlayer.IsMuted, "ShouldMute set during protected media never reached the MediaPlayer.");

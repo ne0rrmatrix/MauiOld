@@ -135,7 +135,11 @@ try {
             if ($LASTEXITCODE -ne 0) { Exit-WithAuditError "packing failed: building $name" 5 }
         }
         foreach ($name in 'CommunityToolkit.Maui.Core', 'CommunityToolkit.Maui', 'CommunityToolkit.Maui.Camera', 'CommunityToolkit.Maui.MediaElement', 'CommunityToolkit.Maui.MediaElement.PlayReady') {
-            & dotnet pack (Join-Path $sourceRepo "src\$name\$name.csproj") -c Release "-p:Version=$Version" "-p:PackageVersion=$Version" -o $feedFolder -nologo
+            # The audit checks managed code: PlayReady packs without the native DLL of the other architecture, whose C++ tools
+            # a contributor may not have
+            $packArguments = @()
+            if ($name -eq 'CommunityToolkit.Maui.MediaElement.PlayReady') { $packArguments += '-p:PlayReadyNativePackMode=HostOnly' }
+            & dotnet pack (Join-Path $sourceRepo "src\$name\$name.csproj") -c Release "-p:Version=$Version" "-p:PackageVersion=$Version" -o $feedFolder -nologo @packArguments
             if ($LASTEXITCODE -ne 0) { Exit-WithAuditError "packing failed: packing $name" 5 }
         }
         Get-ChildItem $feedFolder -Filter '*.snupkg' | Remove-Item -Force

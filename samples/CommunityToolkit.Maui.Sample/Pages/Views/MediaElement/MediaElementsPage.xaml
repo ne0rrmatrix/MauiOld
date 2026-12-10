@@ -10,6 +10,8 @@
     <ContentPage.Content>
         <ScrollView>
             <VerticalStackLayout Spacing="12">
+                <Label Text="MediaElement plays audio and video. Choose a sample below: the full player, playback from a stream, protected video with DRM, or MediaElement in several windows, a CarouselView and a CollectionView." TextColor="{StaticResource NormalLabelTextColor}" />
+
                 <Button Text="MediaElement" Clicked="HandleMediaElementButtonClicked" />
 
                 <Button Text="MediaElement from Stream" Clicked="HandleMediaElementFromStreamButtonClicked" />

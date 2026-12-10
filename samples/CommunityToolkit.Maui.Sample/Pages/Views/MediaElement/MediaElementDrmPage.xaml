@@ -17,6 +17,7 @@
 	<ScrollView>
 		<Grid RowSpacing="8" Padding="12">
 			<Grid.RowDefinitions>
+				<RowDefinition Height="Auto" />
 				<RowDefinition Height="512" />
 				<RowDefinition Height="Auto" />
 				<RowDefinition Height="Auto" />
@@ -25,10 +26,13 @@
 				<RowDefinition Height="Auto" />
 			</Grid.RowDefinitions>
 
+			<Label Text="MediaElement plays DRM-protected video: Widevine on Android, FairPlay on iOS and Mac Catalyst, and PlayReady on Windows. The page starts a public test stream for this platform on its own; use Play, Pause, Stop, Mute and the slider to control it, and read the DRM details below." TextColor="{StaticResource NormalLabelTextColor}" />
+
 			<!-- Media Player -->
 			<!-- SurfaceView, not the Sample's default TextureView: only a SurfaceView can show hardware-secured (Widevine L1) video -->
 			<toolkit:MediaElement
 				x:Name="MediaElement"
+				Grid.Row="1"
 				AndroidViewType="SurfaceView"
 				ShouldAutoPlay="True"
 				ShouldShowPlaybackControls="True"
@@ -40,7 +44,7 @@
 				SeekCompleted="OnSeekCompleted"/>
 
 			<!-- Status Bar -->
-			<HorizontalStackLayout Grid.Row="1" Spacing="8">
+			<HorizontalStackLayout Grid.Row="2" Spacing="8">
 				<Label x:Name="StatusLabel" VerticalOptions="Center">
 					<Label.FormattedText>
 						<FormattedString>
@@ -55,7 +59,7 @@
 			</HorizontalStackLayout>
 
 			<!-- Transport Controls -->
-			<Grid Grid.Row="2" Padding="0,4" ColumnDefinitions="*,*,*,*" ColumnSpacing="5">
+			<Grid Grid.Row="3" Padding="0,4" ColumnDefinitions="*,*,*,*" ColumnSpacing="5">
 				<Button Grid.Column="0" Text="Play" Clicked="OnPlayClicked" />
 				<Button Grid.Column="1" Text="Pause" Clicked="OnPauseClicked" />
 				<Button Grid.Column="2" Text="Stop" Clicked="OnStopClicked" />
@@ -65,12 +69,12 @@
 			<!-- Position Slider -->
 			<Slider
 				x:Name="PositionSlider"
-				Grid.Row="3"
+				Grid.Row="4"
 				MinimumTrackColor="Gray"
 				DragStarted="Slider_DragStarted"
 				DragCompleted="Slider_DragCompleted"/>
 
-			<Grid Grid.Row="4">
+			<Grid Grid.Row="5">
 				<Label HorizontalOptions="Start" x:DataType="toolkit:MediaElement"
 					   Text="{Binding Position, Source={x:Reference MediaElement}, Converter={StaticResource SecondsToStringConverter}}" />
 				<Label HorizontalOptions="End" HorizontalTextAlignment="End" x:DataType="toolkit:MediaElement"
@@ -78,7 +82,7 @@
 			</Grid>
 
 			<!-- DRM Playback Info -->
-			<VerticalStackLayout Grid.Row="5" Spacing="4" Padding="0,12,0,0">
+			<VerticalStackLayout Grid.Row="6" Spacing="4" Padding="0,12,0,0">
 				<Label Text="DRM Playback Info" FontSize="18" FontAttributes="Bold" />
 				<Label x:Name="DrmInfoLabel" FontSize="14" TextColor="Gray"
 					   Text="Loading device-specific DRM content…" />

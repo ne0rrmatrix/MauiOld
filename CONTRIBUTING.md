@@ -46,7 +46,7 @@ We will take appropriate actions and measures if necessary.
 
 1. Install latest stable [.NET SDK](https://dotnet.microsoft.com/en-us/download)
 1. Install .NET MAUI workloads (we recommend using Visual Studio installer)
-1. On Windows, for `CommunityToolkit.Maui.MediaElement.PlayReady`: Visual Studio 2022 or later with the "Desktop development with C++" workload, which builds its native PlayReady component. Without it the Sample and the solution still build, with warning CTMPLAYREADY002, but protected media fails on Windows. Packing the package also needs the ARM64 C++ tools (component `Microsoft.VisualStudio.Component.VC.Tools.ARM64`).
+1. On Windows, for `CommunityToolkit.Maui.MediaElement.PlayReady`: Visual Studio 2022 or later with the "Desktop development with C++" workload, which builds its native PlayReady component. Without it the Sample and the solution still build, with warning CTMPLAYREADY002, but protected media fails on Windows. Packing the package also needs the ARM64 C++ tools (component `Microsoft.VisualStudio.Component.VC.Tools.ARM64`); the trim audit (`eng/trim-audit/run.ps1`) does not, as it packs it with `-p:PlayReadyNativePackMode=HostOnly`.
 
 > You will need to complete a Contribution License Agreement before any pull request can be accepted. Complete the CLA at <https://cla.dotnetfoundation.org/>. This will also be triggered whenever you open a PR and the link should guide you through it.
 
