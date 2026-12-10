@@ -97,6 +97,7 @@ struct InitInfo
     std::vector<uint8_t> constIv;      // tenc default constant IV (when perSampleIvSize == 0)
     std::vector<uint8_t> pssh;         // concatenated pssh box(es) — the "cenc" init data for GenerateRequest
     uint8_t nalLenSize = 4;            // AVC NAL length prefix size (from avcC)
+    int64_t editMediaTime = 0;         // media time that presentation time 0 shows (edts/elst), in media timescale ticks
 };
 
 // Build SPS/PPS Annex-B from an AVCDecoderConfigurationRecord.
@@ -297,6 +298,27 @@ static bool ParseInit(const std::vector<uint8_t>& data, InitInfo& info)
             if (v == 1 && mdhd.payloadLen >= 24) info.timescale = rd32(mdhd.payload + 4 + 16);
             else if (v != 1) info.timescale = rd32(mdhd.payload + 4 + 8);
         }
+        // The edit list says which media time is presented at 0: the composition offset of the first frame with B-frames, the
+        // priming of AAC. Presenting the media times as they are would shift each track by its own amount, the picture behind
+        // the sound (83 ms of video against 23 ms of audio on the Axinom vectors), and leave no frame at 0 for a seek to it.
+        // Only the first edit that is not empty (media_time -1) is applied: an empty edit delays the whole track, which DASH
+        // content does not do.
+        Box edts, elst;
+        if (FindBox(trak.payload, trak.payloadLen, fourcc("edts"), edts) &&
+            FindBox(edts.payload, edts.payloadLen, fourcc("elst"), elst) && elst.payloadLen >= 8)
+        {
+            const uint8_t v = elst.payload[0];
+            const uint32_t entries = rd32(elst.payload + 4);
+            const size_t entrySize = v == 1 ? 20 : 12;
+            const uint8_t* entry = elst.payload + 8;
+            for (uint32_t e = 0; e < entries && (size_t)(entry - elst.payload) + entrySize <= elst.payloadLen; e++, entry += entrySize)
+            {
+                const int64_t mediaTime = v == 1 ? (int64_t)rd64(entry + 8) : (int64_t)(int32_t)rd32(entry + 4);
+                if (mediaTime < 0) continue;
+                info.editMediaTime = mediaTime;
+                break;
+            }
+        }
         Box minf, stbl, stsd;
         if (FindBox(mdia.payload, mdia.payloadLen, fourcc("minf"), minf) &&
             FindBox(minf.payload, minf.payloadLen, fourcc("stbl"), stbl) &&
@@ -311,6 +333,9 @@ static bool ParseInit(const std::vector<uint8_t>& data, InitInfo& info)
                      : (info.sampleRate > 0 && !info.asc.empty());
         }
     });
+    if (ok && info.editMediaTime != 0)
+        LogLine(std::string("[cenc] ") + (info.kind == TrackKind::Video ? "video" : "audio") + " edit list starts at media time " +
+                std::to_string(info.editMediaTime) + "/" + std::to_string(info.timescale));
     if (ok && info.kind == TrackKind::Video) ExtractSpsPps(info.avcC, info);
     if (info.timescale == 0) info.timescale = info.kind == TrackKind::Audio ? 48000 : 90000;
     return ok;
@@ -480,7 +505,15 @@ static int ParseSegment(const std::vector<uint8_t>& seg, const InitInfo& info, s
         s.data.assign(seg.data() + cursor, seg.data() + cursor + sz);
         s.durTicks = dur;
         s.decodeTicks = runningDecodeTicks;
-        int64_t t = (int64_t)s.decodeTicks + cto;
+        int64_t t = (int64_t)s.decodeTicks + cto - info.editMediaTime;
+        // An audio sample that ends before 0 is priming that the edit list cuts: presenting it at 0 would put the sound
+        // ahead of the picture. Video is never dropped, since later frames are decoded from it.
+        if (info.kind == TrackKind::Audio && t + (int64_t)dur <= 0)
+        {
+            cursor += sz;
+            runningDecodeTicks += dur;
+            continue;
+        }
         s.timeTicks = t < 0 ? 0 : (uint64_t)t;
         // Every AAC access unit is independently decodable, so an audio track is all sync samples regardless of what the
         // trun flags happen to say (some muxers set the non-sync bit on audio, which would leave a seek with no
@@ -578,6 +611,7 @@ struct CencMediaStream : winrt::implements<CencMediaStream, IMFMediaStream>
     // whole track to download. Until m_complete is set, running out of samples is STARVATION (park the request and
     // satisfy it when more arrive), not end-of-stream — reporting EOS there would truncate the track to its prefix.
     bool m_complete = false;
+    uint64_t m_mediaStartDecodeTicks = 0;   // decode time of the media's first sample: the startup burst starts at its first segment
     std::vector<winrt::com_ptr<::IUnknown>> m_pausedRequests;
     std::vector<winrt::com_ptr<::IUnknown>> m_starvedRequests;
     std::mutex m_mx;
@@ -884,6 +918,12 @@ struct CencMediaStream : winrt::implements<CencMediaStream, IMFMediaStream>
             if (m_samples[i].timeTicks > target) break;
             if (!requireKeyframe || m_samples[i].keyframe) anchor = i;
         }
+        // A target before the first frame: with B-frames and no edit list the first keyframe is presented after 0 (its
+        // composition offset), so a seek to 0 (Stop, a replay) finds no keyframe at or before it. While the buffer still holds
+        // the media's first sample, the media plays from there, which is where Start() repositions to.
+        if (anchor == m_samples.size() && m_samples.front().decodeTicks == m_mediaStartDecodeTicks &&
+            (!requireKeyframe || m_samples.front().keyframe))
+            anchor = 0;
         if (anchor == m_samples.size()) return false;
         // Samples are stored in decode order, so the buffer is contiguous where DECODE times are. Presentation times are not
         // in order with B-frames: they jump ahead right after every keyframe, so checking them would end every run one frame
@@ -1326,6 +1366,7 @@ static winrt::com_ptr<CencMediaSource> BuildCencSource(const cenc::InitInfo& inf
     stream->m_sd = sd;
     stream->m_source = (IMFMediaSource*)source.get();   // weak — source holds the strong ref
     stream->m_info = info;
+    if (!samples.empty()) stream->m_mediaStartDecodeTicks = samples.front().decodeTicks;
     stream->m_samples = std::move(samples);
     stream->m_streamId = 1;
     stream->m_complete = !streaming;
@@ -1338,6 +1379,7 @@ static winrt::com_ptr<CencMediaSource> BuildCencSource(const cenc::InitInfo& inf
         astream->m_sd = audioSd;
         astream->m_source = (IMFMediaSource*)source.get();
         astream->m_info = audio->info;
+        if (!audio->samples.empty()) astream->m_mediaStartDecodeTicks = audio->samples.front().decodeTicks;
         astream->m_samples = std::move(audio->samples);
         astream->m_streamId = 2;
         astream->m_complete = !streaming;

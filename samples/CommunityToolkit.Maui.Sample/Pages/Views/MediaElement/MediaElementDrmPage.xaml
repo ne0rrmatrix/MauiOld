@@ -71,8 +71,8 @@
 				x:Name="PositionSlider"
 				Grid.Row="4"
 				MinimumTrackColor="Gray"
-				DragStarted="Slider_DragStarted"
-				DragCompleted="Slider_DragCompleted"/>
+				DragStarted="OnSliderDragStarted"
+				DragCompleted="OnSliderDragCompleted"/>
 
 			<Grid Grid.Row="5">
 				<Label HorizontalOptions="Start" x:DataType="toolkit:MediaElement"

@@ -17,21 +17,15 @@ static class FairPlayHelper
 	/// </summary>
 	/// <param name="licenseServerUri">The FairPlay license server URL (KSM).</param>
 	/// <param name="certificateUri">The URL of the FairPlay application certificate.</param>
-	/// <param name="licenseRequestHeaders">Custom HTTP headers for license requests.</param>
+	/// <param name="licenseRequestHeaders">Custom HTTP headers for license requests: a copy, which the key session's queue reads.</param>
 	/// <param name="logger">Logs the failures of the key exchange.</param>
 	/// <param name="delegate">When this method returns, contains the created delegate
 	/// that should be disposed when playback ends.</param>
-	/// <returns>A configured <see cref="AVContentKeySession"/> ready for playback.</returns>
-	/// <remarks>
-	/// The returned session's <see cref="AVContentKeySession.ContentProtectionSessionIdentifier"/>
-	/// must be passed as the <c>AVURLAssetContentProtectionSessionIdentifierKey</c> option
-	/// when creating the <see cref="AVUrlAsset"/>. This tells AVFoundation which key session
-	/// to use for decrypting FairPlay-protected content.
-	/// </remarks>
+	/// <returns>A configured <see cref="AVContentKeySession"/>, to which the asset is added as a content key recipient.</returns>
 	public static AVContentKeySession CreateFairPlayKeySession(
 		Uri licenseServerUri,
 		Uri certificateUri,
-		IDictionary<string, string> licenseRequestHeaders,
+		IReadOnlyDictionary<string, string> licenseRequestHeaders,
 		ILogger logger,
 		out FairPlayContentKeySessionDelegate @delegate)
 	{

@@ -1,3 +1,4 @@
+using CommunityToolkit.Maui.Core;
 using CommunityToolkit.Maui.Views;
 using FluentAssertions;
 using Xunit;
@@ -50,6 +51,51 @@ public class UriMediaSourceTests : BaseViewTest
 		source.HttpHeaders.Add("Authorization", "Bearer abc123");
 
 		sourceChangedFired.Should().BeTrue();
+	}
+
+	// The documented way to apply a changed DrmConfiguration, a new license token for example, is to assign it again: the MediaElement
+	// must then update its source, also when the instance is the one it already holds
+	[Fact]
+	public void DrmConfiguration_AssigningItAgainUpdatesTheSourceOfTheMediaElement()
+	{
+		var source = new UriMediaSource { Uri = new Uri("https://example.com/manifest.mpd") };
+		var drmConfiguration = new DrmConfiguration { Scheme = DrmScheme.Widevine };
+		var mediaElement = new global::CommunityToolkit.Maui.Views.MediaElement { Source = source };
+		var sourceChangedCount = CountSourceChanges(mediaElement);
+
+		source.DrmConfiguration = drmConfiguration;
+		drmConfiguration.LicenseRequestHeaders["X-AxDRM-Message"] = "new-token";
+		source.DrmConfiguration = drmConfiguration;
+
+		sourceChangedCount().Should().Be(2);
+	}
+
+	[Fact]
+	public void DrmConfiguration_ChangingTheConfigurationThatTheSourceHoldsDoesNotUpdateTheSource()
+	{
+		var drmConfiguration = new DrmConfiguration { Scheme = DrmScheme.Widevine };
+		var source = new UriMediaSource { Uri = new Uri("https://example.com/manifest.mpd"), DrmConfiguration = drmConfiguration };
+		var mediaElement = new global::CommunityToolkit.Maui.Views.MediaElement { Source = source };
+		var sourceChangedCount = CountSourceChanges(mediaElement);
+
+		drmConfiguration.LicenseRequestHeaders["X-AxDRM-Message"] = "new-token";
+		drmConfiguration.LicenseServerUrl = new Uri("https://license.example.com/");
+
+		sourceChangedCount().Should().Be(0);
+	}
+
+	static Func<int> CountSourceChanges(global::CommunityToolkit.Maui.Views.MediaElement mediaElement)
+	{
+		var count = 0;
+		mediaElement.PropertyChanged += (_, e) =>
+		{
+			if (e.PropertyName == nameof(global::CommunityToolkit.Maui.Views.MediaElement.Source))
+			{
+				count++;
+			}
+		};
+
+		return () => count;
 	}
 
 	[Fact]

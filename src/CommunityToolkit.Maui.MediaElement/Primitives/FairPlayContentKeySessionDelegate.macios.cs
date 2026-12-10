@@ -8,15 +8,25 @@ namespace CommunityToolkit.Maui.Core;
 /// Delegate for <see cref="AVContentKeySession"/> that handles FairPlay Streaming
 /// SPC/CKC key exchange using the modern <c>AVContentKeySession</c> API (iOS 11.2+).
 /// </summary>
+/// <remarks>
+/// The exchange follows the common FairPlay key server protocol: the application certificate is downloaded (GET, DER) once per
+/// source, and each SPC is POSTed raw as <c>application/octet-stream</c> with the license request headers. The response is the raw CKC.
+/// </remarks>
 sealed class FairPlayContentKeySessionDelegate(
 	Uri licenseServerUri,
 	Uri certificateUri,
-	IDictionary<string, string> licenseRequestHeaders,
+	IReadOnlyDictionary<string, string> licenseRequestHeaders,
 	ILogger logger) : AVContentKeySessionDelegate
 {
 	const string errorDomain = "CommunityToolkit.Maui.MediaElement.FairPlay";
 
 	readonly HttpClient httpClient = new();
+	readonly Lock certificateLock = new();
+
+	// Every key request of the source (one per key, and each renewal) needs the same certificate: it is downloaded once. A download that
+	// failed is not kept, so the next key request tries again.
+	Task<byte[]>? certificateTask;
+	volatile bool isDisposed;
 
 	// AVFoundation calls these overrides on the key session's dispatch queue and waits for no result, so async void is the only way to await the
 	// key exchange here. HandleKeyRequestAsync catches every exception: none can reach the queue.
@@ -40,8 +50,7 @@ sealed class FairPlayContentKeySessionDelegate(
 	{
 		try
 		{
-			using var certificateRequest = new HttpRequestMessage(HttpMethod.Get, certificateUri);
-			var certificate = await SendAndReadBytesAsync(certificateRequest, "the FairPlay application certificate").ConfigureAwait(false);
+			var certificate = await GetCertificateAsync().ConfigureAwait(false);
 
 			// The content ID is the key request's identifier without its skd:// scheme
 			var identifier = keyRequest.Identifier?.ToString() ?? string.Empty;
@@ -54,15 +63,54 @@ sealed class FairPlayContentKeySessionDelegate(
 			using var licenseRequest = new HttpRequestMessage(HttpMethod.Post, licenseServerUri) { Content = content };
 			foreach (var (name, value) in licenseRequestHeaders)
 			{
-				licenseRequest.Headers.TryAddWithoutValidation(name, value);
+				// Content headers, such as the Content-Type that some key servers require, belong to the content of the request. Remove
+				// throws for a name that the content does not take, which NonValidated.Contains never does
+				if (licenseRequest.Headers.TryAddWithoutValidation(name, value))
+				{
+					continue;
+				}
+
+				if (content.Headers.NonValidated.Contains(name))
+				{
+					content.Headers.Remove(name);
+				}
+
+				if (!content.Headers.TryAddWithoutValidation(name, value))
+				{
+					logger.LogWarning("The FairPlay license request header {HeaderName} is left out: it is not a valid request or content header", name);
+				}
 			}
 
 			var ckc = await SendAndReadBytesAsync(licenseRequest, "the FairPlay license (CKC)").ConfigureAwait(false);
 			keyRequest.Process(AVContentKeyResponse.Create(NSData.FromArray(ckc)));
 		}
+		catch (Exception) when (isDisposed)
+		{
+			// The source was replaced or the handler disconnected during the exchange: the key session is gone and nothing waits for this key
+			logger.LogDebug("A FairPlay key exchange ended because its source was released");
+		}
 		catch (Exception ex)
 		{
 			FailKeyRequest(keyRequest, ex);
+		}
+	}
+
+	Task<byte[]> GetCertificateAsync()
+	{
+		lock (certificateLock)
+		{
+			if (certificateTask is null || certificateTask.IsFaulted || certificateTask.IsCanceled)
+			{
+				certificateTask = DownloadCertificateAsync();
+			}
+
+			return certificateTask;
+		}
+
+		async Task<byte[]> DownloadCertificateAsync()
+		{
+			using var certificateRequest = new HttpRequestMessage(HttpMethod.Get, certificateUri);
+			return await SendAndReadBytesAsync(certificateRequest, "the FairPlay application certificate").ConfigureAwait(false);
 		}
 	}
 
@@ -90,7 +138,10 @@ sealed class FairPlayContentKeySessionDelegate(
 		using var response = await httpClient.SendAsync(request).ConfigureAwait(false);
 		if (!response.IsSuccessStatusCode)
 		{
-			throw new HttpRequestException($"{request.RequestUri} answered {(int)response.StatusCode} {response.ReasonPhrase} to the request for {what}.", null, response.StatusCode);
+			// The path, query and user information of a license or certificate URL can carry a token: the message, which is logged and
+			// reaches MediaFailed, names the server only
+			var server = request.RequestUri is Uri uri ? $"{uri.Scheme}://{uri.Authority}" : null;
+			throw new HttpRequestException($"{server} answered {(int)response.StatusCode} {response.ReasonPhrase} to the request for {what}.", null, response.StatusCode);
 		}
 
 		return await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
@@ -118,6 +169,7 @@ sealed class FairPlayContentKeySessionDelegate(
 	{
 		if (disposing)
 		{
+			isDisposed = true;
 			httpClient.Dispose();
 		}
 

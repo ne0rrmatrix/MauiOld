@@ -12,7 +12,7 @@ public partial class MediaElementDrmPage : BasePage<MediaElementDrmViewModel>
 	// ──────────────────────────────────────────────
 	//  Axinom public test vectors — v10
 	//  https://github.com/Axinom/public-test-vectors
-	//  License tokens from ContentKeys/ directory.
+	//  The license token carries its key inline; it was checked with PlayReady on Windows and Widevine on Android.
 	// ──────────────────────────────────────────────
 
 	// DASH / HLS H.264 Single Key
@@ -36,7 +36,7 @@ public partial class MediaElementDrmPage : BasePage<MediaElementDrmViewModel>
 		"",
 		tokenDashH264SingleKey);
 
-	// iOS / macOS: FairPlay + HLS
+	// iOS / Mac Catalyst: FairPlay + HLS (not in the iOS simulator)
 	static readonly DrmTestVector appleTestVector = new(
 		"HLS H.264 Single Key",
 		"HLS",
@@ -54,7 +54,7 @@ public partial class MediaElementDrmPage : BasePage<MediaElementDrmViewModel>
 		InitializeComponent();
 
 		this.logger = logger;
-		MediaElement.PropertyChanged += MediaElement_PropertyChanged;
+		MediaElement.PropertyChanged += OnMediaElementPropertyChanged;
 	}
 
 	protected override void OnAppearing()
@@ -71,20 +71,31 @@ public partial class MediaElementDrmPage : BasePage<MediaElementDrmViewModel>
 	protected override void OnNavigatedFrom(NavigatedFromEventArgs args)
 	{
 		base.OnNavigatedFrom(args);
-		MediaElement.Stop();
-		MediaElement.Handler?.DisconnectHandler();
+
+		switch (args.NavigationType)
+		{
+			case NavigationType.Pop or NavigationType.PopToRoot or NavigationType.Remove:
+				MediaElement.Stop();
+				MediaElement.Handler?.DisconnectHandler();
+				break;
+
+			// The page stays in the navigation stack and can be shown again, when Shell comes back to it for example: a disconnected
+			// handler would leave it without a player and the protected media would not load again, so the media only pauses
+			default:
+				MediaElement.Pause();
+				break;
+		}
 	}
 
 	void LoadDeviceSpecificDrmContent()
 	{
 		var (testVector, scheme) = GetDeviceSpecificContent();
-		if(testVector is null)
+		if (testVector is null)
 		{
 			logger.LogWarning("No DRM test vector available for this platform: {Platform}", DeviceInfo.Platform);
 			DrmInfoLabel.Text = "Error: No DRM test vector available for this platform.";
 			return;
 		}
-		// Determine the manifest URL based on the DRM scheme
 		var sourceUrl = scheme switch
 		{
 			DrmScheme.FairPlay => string.IsNullOrWhiteSpace(testVector.HlsManifestUrl)
@@ -102,20 +113,17 @@ public partial class MediaElementDrmPage : BasePage<MediaElementDrmViewModel>
 			return;
 		}
 
-		// Build DRM configuration
 		var drmConfig = new DrmConfiguration
 		{
 			Scheme = scheme,
 		};
 
-		// Set the FairPlay certificate URL for Apple platforms
 		if (scheme is DrmScheme.FairPlay)
 		{
 			// Axinom evaluation certificate for public test vectors
 			drmConfig.FairPlayCertificateUrl = new Uri("https://tools.axinom.com/FPScert/fairplay.cer");
 		}
 
-		// Set the license server URL based on the DRM scheme
 		if (scheme is not DrmScheme.Unknown)
 		{
 			var licenseUrl = scheme switch
@@ -132,7 +140,6 @@ public partial class MediaElementDrmPage : BasePage<MediaElementDrmViewModel>
 			}
 		}
 
-		// Add the Axinom license token header if present
 		if (!string.IsNullOrWhiteSpace(testVector.LicenseToken))
 		{
 			drmConfig.LicenseRequestHeaders["X-AxDRM-Message"] = testVector.LicenseToken;
@@ -175,7 +182,7 @@ public partial class MediaElementDrmPage : BasePage<MediaElementDrmViewModel>
 		return (null, DrmScheme.Unknown);
 	}
 
-	void MediaElement_PropertyChanged(object? sender, PropertyChangedEventArgs e)
+	void OnMediaElementPropertyChanged(object? sender, PropertyChangedEventArgs e)
 	{
 		if (e.PropertyName == MediaElement.DurationProperty.PropertyName)
 		{
@@ -219,7 +226,7 @@ public partial class MediaElementDrmPage : BasePage<MediaElementDrmViewModel>
 
 	void OnMuteClicked(object? sender, EventArgs? e) => MediaElement.ShouldMute = !MediaElement.ShouldMute;
 
-	async void Slider_DragCompleted(object? sender, EventArgs? e)
+	async void OnSliderDragCompleted(object? sender, EventArgs? e)
 	{
 		ArgumentNullException.ThrowIfNull(sender);
 
@@ -229,7 +236,7 @@ public partial class MediaElementDrmPage : BasePage<MediaElementDrmViewModel>
 		MediaElement.Play();
 	}
 
-	void Slider_DragStarted(object? sender, EventArgs? e)
+	void OnSliderDragStarted(object? sender, EventArgs? e)
 	{
 		MediaElement.Pause();
 	}

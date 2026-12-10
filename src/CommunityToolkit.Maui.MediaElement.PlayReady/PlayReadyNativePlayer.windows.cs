@@ -300,13 +300,23 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 			};
 			httpRequest.Headers.TryAddWithoutValidation(soapActionHeader, acquireLicenseSoapAction);
 
-			// The app's headers replace these defaults
+			// The app's headers replace these defaults. Remove and Contains throw for the name of a content header on the request (and
+			// the other way round) and for a name that is not valid: only the collection that holds the header removes it, and a header
+			// that neither collection takes is left out
 			foreach (var header in openRequest.LicenseRequestHeaders)
 			{
-				httpRequest.Headers.Remove(header.Key);
+				if (httpRequest.Headers.NonValidated.Contains(header.Key))
+				{
+					httpRequest.Headers.Remove(header.Key);
+				}
+
 				if (!httpRequest.Headers.TryAddWithoutValidation(header.Key, header.Value))
 				{
-					content.Headers.Remove(header.Key);
+					if (content.Headers.NonValidated.Contains(header.Key))
+					{
+						content.Headers.Remove(header.Key);
+					}
+
 					content.Headers.TryAddWithoutValidation(header.Key, header.Value);
 				}
 			}

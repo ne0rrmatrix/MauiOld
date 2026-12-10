@@ -465,8 +465,65 @@ public partial class MediaManager : Java.Lang.Object, IPlayerListener
 	{
 	}
 
+	// Media3 raises no error for encrypted tracks that the device cannot decrypt (the content has no key system data for the scheme, for
+	// example): it selects none of them, and the media would open and play without picture or sound to its end. Like a source that cannot be
+	// applied, such media fails before it opens.
 	public void OnTracksChanged(Tracks? tracks)
 	{
+		if (Player is null || tracks is null || !isWaitingForMediaToOpen || cancellationTokenSource is not { IsCancellationRequested: false })
+		{
+			return;
+		}
+
+		var undecryptableTrackType = IsUndecryptable(tracks, C.TrackTypeVideo) ? "video"
+			: IsUndecryptable(tracks, C.TrackTypeAudio) ? "audio"
+			: null;
+		if (undecryptableTrackType is null)
+		{
+			return;
+		}
+
+		isWaitingForMediaToOpen = false;
+		isMediaOpenWaitingForPlayWhenReady = false;
+		Player.Stop();
+		Player.ClearMediaItems();
+
+		var message = MediaElement.Source is UriMediaSource { DrmConfiguration: DrmConfiguration { Scheme: not DrmScheme.Unknown } drmConfig }
+			? $"The {undecryptableTrackType} of the media is encrypted and cannot be decrypted with the {drmConfig.Scheme} DRM scheme of the source on this device."
+			: $"The {undecryptableTrackType} of the media is encrypted, and the source has no {nameof(DrmConfiguration)} to decrypt it.";
+		MediaElement.MediaFailed(new MediaFailedEventArgs(message));
+		Logger.LogError("{LogMessage}", message);
+
+		static bool IsUndecryptable(Tracks tracks, int trackType)
+		{
+			if (!tracks.ContainsType(trackType) || tracks.IsTypeSupported(trackType, true))
+			{
+				return false;
+			}
+
+			if (tracks.Groups is not System.Collections.IEnumerable groups)
+			{
+				return false;
+			}
+
+			foreach (var item in groups)
+			{
+				if (item is not Tracks.Group group || group.Type != trackType)
+				{
+					continue;
+				}
+
+				for (var i = 0; i < group.Length; i++)
+				{
+					if (group.GetTrackSupport(i) is C.FormatUnsupportedDrm)
+					{
+						return true;
+					}
+				}
+			}
+
+			return false;
+		}
 	}
 
 	protected virtual partial void PlatformPlay()
@@ -1169,6 +1226,8 @@ public partial class MediaManager : Java.Lang.Object, IPlayerListener
 
 	async Task<MediaItem.Builder> CreateMediaItem(string url, CancellationToken cancellationToken = default)
 	{
+		var drmSchemeUuid = GetDrmSchemeUuidOfSource();
+
 		MediaMetadata.Builder mediaMetaData = new();
 		mediaMetaData.SetArtist(MediaElement.MetadataArtist);
 		mediaMetaData.SetTitle(MediaElement.MetadataTitle);
@@ -1182,9 +1241,8 @@ public partial class MediaManager : Java.Lang.Object, IPlayerListener
 		mediaItem.SetUri(url);
 		mediaItem.SetMediaId(url);
 
-		// A source with a DRM scheme that Media3 supports gets its license server and request headers
-		if (MediaElement.Source is UriMediaSource { DrmConfiguration: DrmConfiguration { Scheme: not DrmScheme.Unknown } drmConfig }
-			&& DrmHelper.ToMedia3Uuid(drmConfig.Scheme) is Java.Util.UUID schemeUuid)
+		if (drmSchemeUuid is Java.Util.UUID schemeUuid
+			&& MediaElement.Source is UriMediaSource { DrmConfiguration: DrmConfiguration drmConfig })
 		{
 			var drmConfigBuilder = new MediaItem.DrmConfiguration.Builder(schemeUuid);
 
@@ -1207,6 +1265,26 @@ public partial class MediaManager : Java.Lang.Object, IPlayerListener
 		mediaItem.SetMediaMetadata(mediaMetaData.Build());
 
 		return mediaItem;
+	}
+
+	// Media3 plays protected media that it cannot decrypt without an error: it selects none of the encrypted tracks, so the media would open and
+	// play black and silent to its end. A scheme that Android or the device does not support fails the source instead, as it does on Windows.
+	Java.Util.UUID? GetDrmSchemeUuidOfSource()
+	{
+		if (MediaElement.Source is not UriMediaSource { DrmConfiguration: DrmConfiguration { Scheme: not DrmScheme.Unknown } drmConfig })
+		{
+			return null;
+		}
+
+		var schemeUuid = DrmHelper.ToMedia3Uuid(drmConfig.Scheme)
+			?? throw new NotSupportedException($"{drmConfig.Scheme} is not supported on Android: use {nameof(DrmScheme.Widevine)} or {nameof(DrmScheme.PlayReady)}.");
+
+		if (!Android.Media.MediaDrm.IsCryptoSchemeSupported(schemeUuid))
+		{
+			throw new NotSupportedException($"{drmConfig.Scheme} is not supported on this device: it has no {drmConfig.Scheme} content decryption module.");
+		}
+
+		return schemeUuid;
 	}
 
 	async Task<MediaItem.Builder> CreateMediaItemFromStream(Stream stream, CancellationToken cancellationToken)

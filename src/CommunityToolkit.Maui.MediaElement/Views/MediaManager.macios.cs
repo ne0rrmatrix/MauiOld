@@ -545,40 +545,15 @@ public partial class MediaManager : IDisposable
 
 		ReleaseFairPlayKeySession();
 
-		// The AVContentKeySession comes first: its ContentProtectionSessionIdentifier goes into the options of the AVURLAsset
+		// The key session's queue reads the headers during the playback: it gets a copy, which the app can't change under it
 		fairPlayKeySession = FairPlayHelper.CreateFairPlayKeySession(
 			licenseServerUrl,
 			certificateUrl,
-			drmConfig.LicenseRequestHeaders,
+			new Dictionary<string, string>(drmConfig.LicenseRequestHeaders),
 			Logger,
 			out fairPlayKeyDelegate);
 
-		var keys = new List<NSObject>();
-		var values = new List<NSObject>();
-
-		if (headers.Count > 0)
-		{
-			var pairs = headers.ToArray();
-			keys.Add(new NSString("AVURLAssetHTTPHeaderFieldsKey"));
-			values.Add(NSDictionary.FromObjectsAndKeys(
-				pairs.Select(p => p.Value).ToArray<object>(),
-				pairs.Select(p => p.Key).ToArray<object>()));
-		}
-
-		var sessionId = fairPlayKeySession.ContentProtectionSessionIdentifier;
-		if (sessionId is null)
-		{
-			Logger.LogWarning("The FairPlay content key session has no content protection session identifier, so the asset cannot use it");
-		}
-		else
-		{
-			keys.Add(new NSString("AVURLAssetContentProtectionSessionIdentifierKey"));
-			values.Add(sessionId);
-		}
-
-		var urlAsset = keys.Count > 0
-			? new AVUrlAsset(nsUrl, new AVUrlAssetOptions(NSDictionary.FromObjectsAndKeys(values.ToArray(), keys.ToArray())))
-			: new AVUrlAsset(nsUrl);
+		var urlAsset = CreateUrlAsset(nsUrl, headers);
 
 		// addContentKeyRecipient: is not bound in .NET: it makes AVFoundation associate the key session with this asset
 		try
@@ -593,6 +568,21 @@ public partial class MediaManager : IDisposable
 		return urlAsset;
 	}
 
+	static AVUrlAsset CreateUrlAsset(NSUrl nsUrl, IDictionary<string, string> headers)
+	{
+		if (headers.Count is 0)
+		{
+			return new AVUrlAsset(nsUrl);
+		}
+
+		var pairs = headers.ToArray();
+		var nativeHeaders = NSDictionary.FromObjectsAndKeys(
+			pairs.Select(p => p.Value).ToArray<object>(),
+			pairs.Select(p => p.Key).ToArray<object>());
+		var options = new NSDictionary("AVURLAssetHTTPHeaderFieldsKey", nativeHeaders);
+		return new AVUrlAsset(nsUrl, new AVUrlAssetOptions(options));
+	}
+
 	AVAsset? CreateAsset()
 	{
 		AVAsset? asset = null;
@@ -603,23 +593,16 @@ public partial class MediaManager : IDisposable
 			{
 				var nsUrl = new NSUrl(uri.AbsoluteUri);
 				var headers = uriMediaSource.HttpHeaders;
-				if (uriMediaSource.DrmConfiguration is DrmConfiguration { Scheme: DrmScheme.FairPlay } drmConfig)
+				asset = uriMediaSource.DrmConfiguration switch
 				{
-					asset = CreateFairPlayAsset(nsUrl, headers, drmConfig);
-				}
-				else if (headers.Count > 0)
-				{
-					var pairs = headers.ToArray();
-					var nativeHeaders = NSDictionary.FromObjectsAndKeys(
-						pairs.Select(p => p.Value).ToArray<object>(),
-						pairs.Select(p => p.Key).ToArray<object>());
-					var options = new NSDictionary("AVURLAssetHTTPHeaderFieldsKey", nativeHeaders);
-					asset = new AVUrlAsset(nsUrl, new AVUrlAssetOptions(options));
-				}
-				else
-				{
-					asset = AVAsset.FromUrl(nsUrl);
-				}
+					DrmConfiguration { Scheme: DrmScheme.FairPlay } drmConfig => CreateFairPlayAsset(nsUrl, headers, drmConfig),
+
+					// Like Android and Windows, a scheme that the platform cannot decrypt fails the source instead of loading the media
+					DrmConfiguration { Scheme: not DrmScheme.Unknown } drmConfig => throw new NotSupportedException(
+						$"{drmConfig.Scheme} is not supported on iOS and Mac Catalyst: use {nameof(DrmScheme.FairPlay)}."),
+
+					_ => CreateUrlAsset(nsUrl, headers),
+				};
 			}
 		}
 		else if (MediaElement.Source is FileMediaSource fileMediaSource)
