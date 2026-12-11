@@ -7,20 +7,12 @@ using CoreGraphics;
 using CoreMedia;
 using Foundation;
 using Microsoft.Extensions.Logging;
-using System.Runtime.InteropServices;
 using UIKit;
 
 namespace CommunityToolkit.Maui.Core.Views;
 
 public partial class MediaManager : IDisposable
 {
-	// P/Invoke to call native Objective-C methods not bound in .NET
-	[DllImport("/usr/lib/libobjc.dylib", EntryPoint = "objc_msgSend")]
-	static extern void objc_msgSend_IntPtr(IntPtr receiver, IntPtr selector, IntPtr arg1);
-
-	[DllImport("/usr/lib/libobjc.dylib", EntryPoint = "sel_registerName")]
-	static extern IntPtr sel_registerName(string name);
-
 	const string playableKey = "playable";
 	const string tracksKey = "tracks";
 	const string noTracksToPlayMessage = "The media has no tracks to play.";
@@ -555,10 +547,10 @@ public partial class MediaManager : IDisposable
 
 		var urlAsset = CreateUrlAsset(nsUrl, headers);
 
-		// addContentKeyRecipient: is not bound in .NET: it makes AVFoundation associate the key session with this asset
+		// Add binds addContentKeyRecipient:, which makes AVFoundation associate the key session with this asset
 		try
 		{
-			objc_msgSend_IntPtr(fairPlayKeySession.Handle, sel_registerName("addContentKeyRecipient:"), urlAsset.Handle);
+			fairPlayKeySession.Add(urlAsset);
 		}
 		catch (Exception ex)
 		{
