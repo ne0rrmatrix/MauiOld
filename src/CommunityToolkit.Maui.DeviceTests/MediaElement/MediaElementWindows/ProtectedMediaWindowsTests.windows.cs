@@ -638,6 +638,68 @@ public class ProtectedMediaWindowsTests : WinMediaTestBase
 		Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetIsShownFullScreen), false), player.TakeCalls());
 	}
 
+	// A playlist can go from unprotected to protected media while it is shown full screen, and back after the user left full screen.
+	// Catches: leaving full screen resizing only the protected player's view, which left the MediaPlayerElement as large as the display in the page.
+	[Fact]
+	public async Task LeavingFullScreenDuringProtectedMediaRestoresTheSizeOfTheMediaPlayerElement()
+	{
+		// Arrange
+		var factory = new WinFakeProtectedMediaPlayerFactory();
+		SetupProtectedMediaBuilder(factory);
+		await RequireMediaPlayerAsync();
+		var mediaElement = NewMediaElement();
+		var handler = await ConnectAsync(mediaElement);
+		var platformView = await InvokeOnMainThreadAsync(() => handler.MauiView);
+		await InvokeOnMainThreadAsync(() =>
+		{
+			platformView.Width = 320;
+			platformView.Height = 180;
+		});
+
+		await HostAsync(platformView, window => RunAgainstTheRunnerPageAsync(async (_, _) =>
+		{
+			var mediaPlayerElement = handler.PlayerElement;
+			var popup = WinMediaReflection.GetField<Microsoft.UI.Xaml.Controls.Primitives.Popup>(platformView, "popup");
+
+			try
+			{
+				// Act: full screen starts with the MediaPlayerElement, and protected media replaces it there
+				WinMediaReflection.Invoke(platformView, "OnFullScreenButtonClick", null, null);
+				await SetSourceAsync(mediaElement, NewProtectedSource());
+				await AssertionExtensions.AssertEventually(
+					() => factory.Players.TryPeek(out var shown) && popup.Child is Microsoft.UI.Xaml.Controls.Grid popupGrid && popupGrid.Children.Contains(shown.View),
+					5000, 50, "The view of the protected media player was never shown full screen.");
+
+				// Assert
+				var player = Assert.Single(factory.Players);
+				Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetIsShownFullScreen), true), player.TakeCalls());
+
+				// Act
+				player.Host.ToggleFullScreen();
+
+				// Assert
+				Assert.False(popup.IsOpen);
+				Assert.Same(player.View, Assert.Single(platformView.Children));
+				Assert.Equal(MediaElementScreenState.Default, mediaElement.FullScreenState);
+				Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetIsShownFullScreen), false), player.TakeCalls());
+
+				// Act
+				await SetSourceAsync(mediaElement, null);
+				await AssertionExtensions.AssertEventually(() => platformView.Children.Contains(mediaPlayerElement), 5000, 50,
+					"A null source never put the MediaPlayerElement back in place of the protected player's view.");
+
+				// Assert
+				Assert.Equal(320, mediaPlayerElement.Width);
+				Assert.Equal(180, mediaPlayerElement.Height);
+			}
+			finally
+			{
+				window.AppWindow.SetPresenter(Microsoft.UI.Windowing.AppWindowPresenterKind.Default);
+				popup.IsOpen = false;
+			}
+		}));
+	}
+
 	[Fact]
 	public async Task DisconnectingTheHandlerDisposesTheProtectedPlayer()
 	{

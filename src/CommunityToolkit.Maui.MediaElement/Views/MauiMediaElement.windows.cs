@@ -383,6 +383,10 @@ public partial class MauiMediaElement : Grid, IDisposable
 		activeSurface.Width = parent?.Width ?? activeSurface.Width;
 		activeSurface.Height = parent?.Height ?? activeSurface.Height;
 
+		// Protected media can have replaced the MediaPlayerElement in full screen: it still has the display's size then, and shows again later
+		mediaPlayerElement.Width = activeSurface.Width;
+		mediaPlayerElement.Height = activeSurface.Height;
+
 		customTransportControls?.UpdateFullScreenButtonIcon(isElementShownFullScreen: false);
 		protectedMediaPlayer?.SetIsShownFullScreen(false);
 		RaiseFullScreenStateChanged(MediaElementScreenState.FullScreen, MediaElementScreenState.Default);
