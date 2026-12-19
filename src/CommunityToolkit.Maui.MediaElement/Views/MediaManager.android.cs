@@ -115,6 +115,13 @@ public partial class MediaManager : Java.Lang.Object, IPlayerListener
 			return;
 		}
 
+		// OnTracksChanged stops media that cannot be decrypted. Media3 can have queued the ready state of that media together with its tracks, and
+		// still reports it after the stop: the source stays failed.
+		if (playbackState is not idleState && Player.PlaybackState is idleState && MediaElement.CurrentState is MediaElementState.Failed)
+		{
+			return;
+		}
+
 		// ExoPlayer reports Media3's Player.STATE_* values (idleState to endedState), not android.media.session.PlaybackState values: the
 		// PlaybackState arms only map the values that are not Media3 states.
 		var newState = playbackState switch

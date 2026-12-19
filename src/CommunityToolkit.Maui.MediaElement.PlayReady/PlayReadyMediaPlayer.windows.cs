@@ -42,7 +42,7 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		this.nativePlayer = nativePlayer;
 		this.host = host;
 
-		transportControls = new DrmTransportOverlay();
+		transportControls = new DrmTransportOverlay(host.EnterFullScreenText, host.ExitFullScreenText);
 		if (host.TransportControlsStyle is Style style)
 		{
 			transportControls.Style = style;
@@ -109,7 +109,7 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		Seek(TimeSpan.Zero);
 	}
 
-	public void Seek(TimeSpan position) => requestedSeekSequence = nativePlayer.Seek(position);
+	public void Seek(TimeSpan position) => requestedSeekSequence = nativePlayer.Seek(ClampToTheMedia(position, lastDuration));
 
 	public void SetSpeed(double speed) => nativePlayer.SetRate(speed);
 
@@ -129,7 +129,7 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 
 	public void SetAspect(Aspect aspect) => view.SetAspect(aspect);
 
-	public void SetIsShownFullScreen(bool isShownFullScreen) => transportControls.UpdateFullScreenButtonIcon(isShownFullScreen);
+	public void SetIsShownFullScreen(bool isShownFullScreen) => transportControls.UpdateFullScreenButton(isShownFullScreen);
 
 	public void Dispose()
 	{
@@ -151,10 +151,20 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		&& (lastState is PlayReadyNativeState.Ended
 			|| (lastDuration > TimeSpan.Zero && lastPosition >= lastDuration - TimeSpan.FromMilliseconds(50)));
 
-	void SeekRelative(double seconds)
+	void SeekRelative(double seconds) => Seek(lastPosition + TimeSpan.FromSeconds(seconds));
+
+	/// <summary>
+	/// Keeps a seek inside the media, as the MediaElement does for other media: skipping forward near the end goes to the end.
+	/// <paramref name="duration"/> is <see cref="TimeSpan.Zero"/> while it is not known.
+	/// </summary>
+	internal static TimeSpan ClampToTheMedia(TimeSpan position, TimeSpan duration)
 	{
-		var position = lastPosition + TimeSpan.FromSeconds(seconds);
-		Seek(position < TimeSpan.Zero ? TimeSpan.Zero : position);
+		if (position < TimeSpan.Zero)
+		{
+			return TimeSpan.Zero;
+		}
+
+		return duration > TimeSpan.Zero && position > duration ? duration : position;
 	}
 
 	void ReportSnapshot()

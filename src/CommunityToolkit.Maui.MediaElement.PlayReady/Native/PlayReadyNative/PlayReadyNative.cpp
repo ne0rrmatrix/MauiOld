@@ -1597,15 +1597,17 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
             engineEx->UpdateVideoStream(nullptr, nullptr, nullptr);
             // The seek gate, re-evaluated against the CURRENT buffer every tick. If the target already lies in both
             // tracks' buffers the gate opens here with no download, so SetCurrentTime fires on this tick instead of
-            // waiting for the feeder. The feeder opens the same gate for a target it had to fetch.
+            // waiting for the feeder. The feeder opens the same gate for a target it had to fetch. Media that the startup
+            // burst loaded whole has no feeder: nothing more will arrive, so the gate opens for every target, also one at
+            // or past the end of a track (Start() repositions to the last keyframe before it, and the streams then end).
             {
                 uint64_t pendingSeek = g_desktopSeekRequestSeq.load(std::memory_order_acquire);
                 if (pendingSeek != g_desktopSeekBufferedSeq.load(std::memory_order_acquire) &&
                     pendingSeek != g_desktopSeekAppliedSeq.load(std::memory_order_acquire))
                 {
                     int64_t targetMs = g_desktopSeekMs.load(std::memory_order_acquire);
-                    bool videoReady = source->m_streams[0]->CanSeekTo(targetMs, true);
-                    bool audioReady = source->m_streams.size() < 2 ||
+                    bool videoReady = !streaming || source->m_streams[0]->CanSeekTo(targetMs, true);
+                    bool audioReady = !streaming || source->m_streams.size() < 2 ||
                                       source->m_streams[1]->CanSeekTo(targetMs, false);
                     if (videoReady && audioReady)
                         g_desktopSeekBufferedSeq.store(pendingSeek, std::memory_order_release);

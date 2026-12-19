@@ -44,19 +44,17 @@
 				SeekCompleted="OnSeekCompleted"/>
 
 			<!-- Status Bar -->
-			<HorizontalStackLayout Grid.Row="2" Spacing="8">
-				<Label x:Name="StatusLabel" VerticalOptions="Center">
-					<Label.FormattedText>
-						<FormattedString>
-							<Span Text="State: " FontAttributes="Bold" />
-							<Span x:Name="StateText" Text="None" />
-							<Span Text="  |  " />
-							<Span Text="Dim: " FontAttributes="Bold" />
-							<Span x:Name="DimensionsText" Text="0x0" />
-						</FormattedString>
-					</Label.FormattedText>
-				</Label>
-			</HorizontalStackLayout>
+			<Label x:Name="StatusLabel" Grid.Row="2" VerticalOptions="Center">
+				<Label.FormattedText>
+					<FormattedString>
+						<Span Text="State: " FontAttributes="Bold" />
+						<Span x:Name="StateText" Text="None" />
+						<Span Text="  |  " />
+						<Span Text="Dim: " FontAttributes="Bold" />
+						<Span x:Name="DimensionsText" Text="0x0" />
+					</FormattedString>
+				</Label.FormattedText>
+			</Label>
 
 			<!-- Transport Controls -->
 			<Grid Grid.Row="3" Padding="0,4" ColumnDefinitions="*,*,*,*" ColumnSpacing="5">

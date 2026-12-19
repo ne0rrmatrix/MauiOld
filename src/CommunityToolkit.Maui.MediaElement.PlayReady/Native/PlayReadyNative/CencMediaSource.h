@@ -444,6 +444,8 @@ static int ParseSegment(const std::vector<uint8_t>& seg, const InitInfo& info, s
     size_t recordSize = ((trFlags & 0x000100) ? 4 : 0) + ((trFlags & 0x000200) ? 4 : 0) +
                         ((trFlags & 0x000400) ? 4 : 0) + ((trFlags & 0x000800) ? 4 : 0);
     if (trun.payloadLen < trunHeader || (uint64_t)sampleCount * recordSize > trun.payloadLen - trunHeader) return 0;
+    // Without per-sample fields nothing above limits the count, and a sample has at least one byte
+    if (sampleCount > seg.size()) return 0;
     const uint8_t* tp = trun.payload + 8;
     int32_t dataOffset = 0; bool haveDataOffset = false;
     if (trFlags & 0x000001) { dataOffset = (int32_t)rd32(tp); tp += 4; haveDataOffset = true; }
@@ -462,7 +464,7 @@ static int ParseSegment(const std::vector<uint8_t>& seg, const InitInfo& info, s
         const uint8_t* sp = sencBox.payload + 8;
         const uint8_t* send = sencBox.payload + sencBox.payloadLen;
         uint8_t ivSize = info.perSampleIvSize ? info.perSampleIvSize : 0;
-        for (uint32_t i = 0; i < count && sp <= send; i++)
+        for (uint32_t i = 0; i < count && i < sampleCount && sp <= send; i++)
         {
             SencEntry e;
             if (ivSize > 0) { if (sp + ivSize > send) break; e.iv.assign(sp, sp + ivSize); sp += ivSize; }

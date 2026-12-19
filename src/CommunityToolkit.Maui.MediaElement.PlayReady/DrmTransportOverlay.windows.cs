@@ -23,6 +23,8 @@ namespace CommunityToolkit.Maui.PlayReady;
 sealed partial class DrmTransportOverlay : MediaTransportControls
 {
 	readonly DispatcherTimer autoHideTimer;
+	readonly string enterFullScreenText;
+	readonly string exitFullScreenText;
 	bool isViewShownFullScreen;
 
 	AppBarButton? playPauseButton;
@@ -95,8 +97,13 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 	/// Initializes a new instance of the <see cref="DrmTransportOverlay"/> class. The player gives it the style of the
 	/// MediaElement's transport controls (IProtectedMediaPlayerHost.TransportControlsStyle).
 	/// </summary>
-	public DrmTransportOverlay()
+	/// <param name="enterFullScreenText">The name and tooltip of the full-screen button while it shows the view full screen.</param>
+	/// <param name="exitFullScreenText">The name and tooltip of the full-screen button while it leaves full screen.</param>
+	public DrmTransportOverlay(string enterFullScreenText, string exitFullScreenText)
 	{
+		this.enterFullScreenText = enterFullScreenText;
+		this.exitFullScreenText = exitFullScreenText;
+
 		IsVolumeButtonVisible = true;
 		IsSeekBarVisible = true;
 		IsZoomButtonVisible = true;	
@@ -135,9 +142,9 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 	}
 
 	/// <summary>Fades the button and slider bar in or out.</summary>
-	void SetControlPanelVisible(bool visible)
+	void SetControlPanelVisible(bool isVisible)
 	{
-		WinVisualStateManager.GoToState(this, visible ? "ControlPanelFadeIn" : "ControlPanelFadeOut", true);
+		WinVisualStateManager.GoToState(this, isVisible ? "ControlPanelFadeIn" : "ControlPanelFadeOut", true);
 	}
 
 	/// <inheritdoc/>
@@ -178,7 +185,7 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 		audioMuteButton?.Click += OnMuteToggleClick;
 		volumeSlider?.ValueChanged += OnVolumeSliderChanged;
 		fullWindowButton?.Click += OnFullWindowClick;
-		ApplyFullScreenButtonIcon();
+		ApplyFullScreenButtonState();
 		stopButton?.Click += OnStopClick;
 		zoomButton?.Click += OnZoomClick;
 		skipBackwardButton?.Click += OnSkipBackwardClick;
@@ -220,12 +227,12 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 	}
 
 	/// <summary>Updates the play/pause button state and control panel visibility.</summary>
-	public void UpdateIsPlaying(bool playing)
+	public void UpdateIsPlaying(bool isPlaying)
 	{
-		isPlaying = playing;
+		this.isPlaying = isPlaying;
 		UpdatePlayPauseVisual();
 
-		if (playing)
+		if (isPlaying)
 		{
 			ResetAutoHide();
 		}
@@ -256,9 +263,9 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 	}
 
 	/// <summary>Updates the mute state icon.</summary>
-	public void UpdateIsMuted(bool muted)
+	public void UpdateIsMuted(bool isMuted)
 	{
-		isMuted = muted;
+		this.isMuted = isMuted;
 		UpdateVolumeVisual();
 	}
 
@@ -409,13 +416,13 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 
 	void UpdateVolumeVisual()
 	{
-		var muted = isMuted || currentVolume == 0;
+		var isSilent = isMuted || currentVolume == 0;
 
-		audioMuteSymbol?.Symbol = muted ? Symbol.Mute : Symbol.Volume;
+		audioMuteSymbol?.Symbol = isSilent ? Symbol.Mute : Symbol.Volume;
 
-		volumeMuteSymbol?.Symbol = muted ? Symbol.Mute : Symbol.Volume;
+		volumeMuteSymbol?.Symbol = isSilent ? Symbol.Mute : Symbol.Volume;
 
-		WinVisualStateManager.GoToState(this, muted ? "MuteState" : "VolumeState", true);
+		WinVisualStateManager.GoToState(this, isSilent ? "MuteState" : "VolumeState", true);
 	}
 
 	void UnhookTemplateParts()
@@ -445,17 +452,30 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 		audioTracksSelectionButton?.Click -= OnAudioTracksSelectionClick;
 	}
 
-	/// <summary>Shows the full-screen button's icon for where the view is: the button leaves full screen while the view is shown full screen.</summary>
-	public void UpdateFullScreenButtonIcon(bool isShownFullScreen)
+	/// <summary>Shows the full-screen button's icon, name and tooltip for where the view is: the button leaves full screen while the view is shown full screen.</summary>
+	public void UpdateFullScreenButton(bool isShownFullScreen)
 	{
 		isViewShownFullScreen = isShownFullScreen;
-		ApplyFullScreenButtonIcon();
+		ApplyFullScreenButtonState();
 	}
 
-	// The template can load after the icon was set
-	void ApplyFullScreenButtonIcon() => fullWindowButton?.Icon = isViewShownFullScreen
-		? new SymbolIcon(Symbol.BackToWindow)
-		: new FontIcon { Glyph = "" };
+	// The template can load after the state was set. WinUI names the other buttons of the template, but not this one: the code that did is
+	// compiled out (DISABLE_FULL_WINDOW), so Narrator would read a button without a name.
+	void ApplyFullScreenButtonState()
+	{
+		if (fullWindowButton is null)
+		{
+			return;
+		}
+
+		fullWindowButton.Icon = isViewShownFullScreen
+			? new SymbolIcon(Symbol.BackToWindow)
+			: new FontIcon { Glyph = "" };
+
+		var text = isViewShownFullScreen ? exitFullScreenText : enterFullScreenText;
+		Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(fullWindowButton, text);
+		ToolTipService.SetToolTip(fullWindowButton, text);
+	}
 
 	/// <summary>Stops hiding the controls after a pause in the pointer's moves, for good: the player is being disposed.</summary>
 	public void StopAutoHide() => autoHideTimer.Stop();

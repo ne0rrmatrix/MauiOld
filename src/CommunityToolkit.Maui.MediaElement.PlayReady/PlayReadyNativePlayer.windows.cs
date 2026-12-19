@@ -99,7 +99,7 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 
 	Thread? thread;
 	PlayReadyOpenRequest? request;
-	volatile bool disposed;
+	volatile bool isDisposed;
 	volatile string? startupError;
 	volatile string? licenseError;
 
@@ -141,7 +141,7 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 	/// blocks for the lifetime of playback). No-op if a session is already running.</summary>
 	public void Start(PlayReadyOpenRequest openRequest)
 	{
-		ObjectDisposedException.ThrowIf(disposed, this);
+		ObjectDisposedException.ThrowIf(isDisposed, this);
 		if (thread?.IsAlive is true)
 		{
 			return;
@@ -208,17 +208,17 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 			// that is still closing makes this open fail with ERROR_BUSY. The older sessions are stopped (this one and
 			// newer ones are not) and the open is retried for a bounded time; past it, the media fails instead of
 			// staying in Opening.
-			if (hr == errorBusy && !disposed)
+			if (hr == errorBusy && !isDisposed)
 			{
 				var deadline = Environment.TickCount64 + 15_000;
-				while (hr == errorBusy && !disposed && Environment.TickCount64 < deadline)
+				while (hr == errorBusy && !isDisposed && Environment.TickCount64 < deadline)
 				{
 					Native.CtmPlayReadyStopSession(sessionId - 1);
 					Thread.Sleep(200);
 					hr = Native.CtmPlayReadyRunEx(dataRoot, ref desc, callback, ctx);
 				}
 
-				if (hr == errorBusy && !disposed)
+				if (hr == errorBusy && !isDisposed)
 				{
 					startupError = "PlayReady could not open the media: the previous PlayReady media is still closing.";
 				}
@@ -414,12 +414,12 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 	/// deterministically rather than left to finalization.</summary>
 	public void Dispose()
 	{
-		if (disposed)
+		if (isDisposed)
 		{
 			return;
 		}
 
-		disposed = true;
+		isDisposed = true;
 		try
 		{
 			// Stops this player's session even when it has not started yet, and never the session of a newer player

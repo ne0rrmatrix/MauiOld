@@ -116,6 +116,13 @@ public partial class MauiMediaElement : Grid, IDisposable
 
 		if (!Children.Contains(mediaPlayerElement) && !fullScreenGrid.Children.Contains(mediaPlayerElement))
 		{
+			// It kept its size in the page, and would show that small in full screen. Leaving full screen restores that size.
+			if (wasInFullScreen)
+			{
+				mediaPlayerElement.Width = fullScreenGrid.Width;
+				mediaPlayerElement.Height = fullScreenGrid.Height;
+			}
+
 			(wasInFullScreen ? fullScreenGrid.Children : Children).Add(mediaPlayerElement);
 		}
 	}

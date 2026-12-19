@@ -13,7 +13,7 @@ These scripts build the device test apps and run them headless on Android, iOS, 
 | `devices-coverage.ps1` | code coverage (`-Coverage`), dot-sourced by `android.ps1`, `ios.ps1`, `catalyst.ps1` and `windows.ps1` | coverlet |
 | `Run-PackagedAppAndWait.ps1` | starts a packaged Windows app and waits for its process | vendored from dotnet/maui (toolkit changes listed in its header) |
 
-There is one test app for every shipped package: `src/CommunityToolkit.Maui.DeviceTests` (`CommunityToolkit.Maui`, `.Core`, `.MediaElement` and `.Camera`). `dotnet test` does not run it.
+There is one test app for every shipped package: `src/CommunityToolkit.Maui.DeviceTests` (`CommunityToolkit.Maui`, `.Core`, `.MediaElement`, `.MediaElement.PlayReady` and `.Camera`). `dotnet test` does not run it.
 
 ## Prerequisites
 
@@ -224,7 +224,7 @@ Every match is reported, retried or not: the summary row says `RETRIED after 80 
 
 ## Code coverage
 
-`-Coverage` measures which lines of the toolkit assemblies (`CommunityToolkit.Maui`, `.Core`, `.MediaElement` and `.Camera`) the device tests run, with [coverlet](https://github.com/coverlet-coverage/coverlet) on Android, the iOS simulator, Mac Catalyst and Windows. In a test run (`testOnly` or `buildAndTest`; a `buildOnly` run collects nothing) the script:
+`-Coverage` measures which lines of the toolkit assemblies (`CommunityToolkit.Maui`, `.Core`, `.MediaElement`, `.MediaElement.PlayReady` and `.Camera`) the device tests run, with [coverlet](https://github.com/coverlet-coverage/coverlet) on Android, the iOS simulator, Mac Catalyst and Windows. In a test run (`testOnly` or `buildAndTest`; a `buildOnly` run collects nothing) the script:
 
 1. builds the toolkit projects the app references, copies their assemblies, with everything the app compiles against, into a temporary folder, instruments them there with coverlet, puts the instrumented copies in place of the toolkit projects' build outputs, and then builds the app with `/p:BuildProjectReferences=false`, so the app is compiled and packaged once, with the instrumented assemblies (in Release on iOS and Mac Catalyst, that includes the ahead-of-time compilation, which therefore runs once). Instrumenting before the build is why a `-Coverage` run builds the app itself, also with `-Target testOnly`: the coverlet process that instrumented the assemblies writes the report, so it must still run when the tests have run, and an app that an earlier run packaged without coverage is built again;
 2. runs the app as usual, with `CTM_COVERAGE_DIRECTORY` (an XHarness `--set-env` on iOS and Mac Catalyst, an instrumentation `--arg` on Android). When the tests have run, the headless runner writes the hits of each instrumented assembly there (`CoverageRecorder` in `CommunityToolkit.Maui.DeviceTests.Runners`): on iOS and Mac Catalyst to `<Results>/<project>/coverage/`, on Android to the app's external files folder, which XHarness copies to the same place (`--device-out-folder`);

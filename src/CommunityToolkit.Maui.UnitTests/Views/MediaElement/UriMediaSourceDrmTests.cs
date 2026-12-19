@@ -9,14 +9,17 @@ public class UriMediaSourceDrmTests
 	[Fact]
 	public void UriMediaSource_DrmConfigurationDefaultsToNull()
 	{
+		// Act
 		var source = new UriMediaSource();
 
+		// Assert
 		Assert.Null(source.DrmConfiguration);
 	}
 
 	[Fact]
 	public void UriMediaSource_CanSetDrmConfiguration()
 	{
+		// Act
 		var source = new UriMediaSource
 		{
 			Uri = new Uri("https://example.com/video.mp4"),
@@ -27,6 +30,7 @@ public class UriMediaSourceDrmTests
 			}
 		};
 
+		// Assert
 		Assert.NotNull(source.DrmConfiguration);
 		Assert.Equal(DrmScheme.Widevine, source.DrmConfiguration.Scheme);
 		Assert.Equal("https://license.example.com/wv", source.DrmConfiguration.LicenseServerUrl?.AbsoluteUri);
@@ -35,6 +39,7 @@ public class UriMediaSourceDrmTests
 	[Fact]
 	public void UriMediaSource_DrmConfigurationCanIncludeCustomHeaders()
 	{
+		// Arrange
 		var source = new UriMediaSource
 		{
 			Uri = new Uri("https://example.com/encrypted.mpd"),
@@ -44,8 +49,11 @@ public class UriMediaSourceDrmTests
 				LicenseServerUrl = new Uri("https://license.example.com/pr"),
 			}
 		};
+
+		// Act
 		source.DrmConfiguration.LicenseRequestHeaders["Authorization"] = "Bearer token123";
 
+		// Assert
 		Assert.Single(source.DrmConfiguration.LicenseRequestHeaders);
 		Assert.Equal("Bearer token123", source.DrmConfiguration.LicenseRequestHeaders["Authorization"]);
 	}
@@ -53,6 +61,7 @@ public class UriMediaSourceDrmTests
 	[Fact]
 	public void UriMediaSource_DrmConfigurationTriggersSourceChanged()
 	{
+		// Arrange
 		var source = new UriMediaSource
 		{
 			Uri = new Uri("https://example.com/video.mp4"),
@@ -61,19 +70,21 @@ public class UriMediaSourceDrmTests
 		var sourceChangedCount = 0;
 		source.SourceChanged += (_, _) => sourceChangedCount++;
 
-		// Setting DrmConfiguration should trigger OnSourceChanged
+		// Act
 		source.DrmConfiguration = new DrmConfiguration
 		{
 			Scheme = DrmScheme.PlayReady,
 			LicenseServerUrl = new Uri("https://license.example.com/pr"),
 		};
 
+		// Assert
 		Assert.Equal(1, sourceChangedCount);
 	}
 
 	[Fact]
 	public void UriMediaSource_DrmConfigurationSettingToNullTriggersSourceChanged()
 	{
+		// Arrange
 		var source = new UriMediaSource
 		{
 			Uri = new Uri("https://example.com/video.mp4"),
@@ -86,15 +97,17 @@ public class UriMediaSourceDrmTests
 		var sourceChangedCount = 0;
 		source.SourceChanged += (_, _) => sourceChangedCount++;
 
-		// Clearing DrmConfiguration should also trigger source change
+		// Act
 		source.DrmConfiguration = null;
 
+		// Assert
 		Assert.Equal(1, sourceChangedCount);
 	}
 
 	[Fact]
 	public void UriMediaSource_DrmConfigurationCanBeSetFromXaml()
 	{
+		// Arrange
 		const string xaml = """
 			<toolkit:UriMediaSource xmlns:toolkit="http://schemas.microsoft.com/dotnet/2022/maui/toolkit"
 			                        Uri="https://cdn.example.com/movie/manifest.mpd">
@@ -104,8 +117,10 @@ public class UriMediaSourceDrmTests
 			</toolkit:UriMediaSource>
 			""";
 
+		// Act
 		var source = Microsoft.Maui.Controls.Xaml.Extensions.LoadFromXaml(new UriMediaSource(), xaml);
 
+		// Assert
 		Assert.Equal(new Uri("https://cdn.example.com/movie/manifest.mpd"), source.Uri);
 		var drmConfiguration = Assert.IsType<DrmConfiguration>(source.DrmConfiguration);
 		Assert.Equal(DrmScheme.Widevine, drmConfiguration.Scheme);

@@ -38,6 +38,7 @@ public class DashManifestWindowsTests
 	[Fact]
 	public async Task ADurationTemplateGivesTheLowestBandwidthVideoTheFirstAudioAndTheirSegmentCounts()
 	{
+		// Arrange
 		const string manifest = """
 			<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT1M30.5S">
 			  <Period>
@@ -58,8 +59,10 @@ public class DashManifestWindowsTests
 			</MPD>
 			""";
 
+		// Act
 		var parsed = await LoadAsync(manifest);
 
+		// Assert
 		Assert.Equal(TimeSpan.FromSeconds(90.5), parsed.Duration);
 
 		Assert.Equal(new Uri("https://cdn.example/movies/42/v-low/init.mp4"), parsed.Video.InitUrl);
@@ -80,6 +83,7 @@ public class DashManifestWindowsTests
 	[Fact]
 	public async Task ASegmentTimelineCountsEverySegmentWithItsRepeats()
 	{
+		// Arrange
 		const string manifest = """
 			<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT20S">
 			  <Period>
@@ -97,8 +101,10 @@ public class DashManifestWindowsTests
 			</MPD>
 			""";
 
+		// Act
 		var parsed = await LoadAsync(manifest);
 
+		// Assert
 		Assert.Equal(5, parsed.Video.SegmentCount);
 		Assert.Equal(5, parsed.Video.StartNumber);
 		Assert.Equal("chunk_", parsed.Video.SegmentPrefix);
@@ -108,6 +114,7 @@ public class DashManifestWindowsTests
 	[Fact]
 	public async Task BaseUrlElementsMoveTheSegmentsRelativeToTheirParents()
 	{
+		// Arrange
 		const string manifest = """
 			<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S">
 			  <BaseURL>https://segments.example/root/</BaseURL>
@@ -123,8 +130,10 @@ public class DashManifestWindowsTests
 			</MPD>
 			""";
 
+		// Act
 		var parsed = await LoadAsync(manifest);
 
+		// Assert
 		Assert.Equal(new Uri("https://segments.example/root/period1/video/init.mp4"), parsed.Video.InitUrl);
 		Assert.Equal("https://segments.example/root/period1/video/", parsed.Video.SegmentBaseUrl);
 		Assert.Equal(2, parsed.Video.SegmentCount);
@@ -135,10 +144,13 @@ public class DashManifestWindowsTests
 	[InlineData("""<AdaptationSet contentType="video"><Representation id="v" bandwidth="1"><SegmentTemplate duration="4" initialization="i.mp4" media="$Time$.m4s" /></Representation></AdaptationSet>""", "$Number$")]
 	public async Task AManifestThePlayerCannotPlayFailsWithAMessageThatSaysWhy(string adaptationSet, string expectedMessagePart)
 	{
+		// Arrange
 		var manifest = $"""<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S"><Period>{adaptationSet}</Period></MPD>""";
 
+		// Act
 		var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => LoadAsync(manifest));
 
+		// Assert
 		Assert.Contains(expectedMessagePart, exception.Message, StringComparison.Ordinal);
 	}
 }

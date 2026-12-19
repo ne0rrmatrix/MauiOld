@@ -74,7 +74,7 @@ public sealed class DrmConfiguration
 	public IDictionary<string, string> LicenseRequestHeaders { get; } = new Dictionary<string, string>();
 
 	/// <summary>
-	/// Gets or sets the FairPlay application certificate URL (iOS/macOS only).
+	/// Gets or sets the FairPlay application certificate URL (iOS and Mac Catalyst only).
 	/// </summary>
 	/// <remarks>
 	/// Required for FairPlay DRM on Apple platforms: without it the source fails. The certificate, which the

@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using CommunityToolkit.Maui.Core.Extensions;
 using CommunityToolkit.Maui.Core.Primitives;
 using CommunityToolkit.Maui.Extensions;
+using CommunityToolkit.Maui.Primitives;
 using CommunityToolkit.Maui.Views;
 using Microsoft.Extensions.Logging;
 using Microsoft.UI.Xaml.Controls;
@@ -1312,6 +1313,10 @@ partial class MediaManager : IDisposable
 		bool isDetached;
 
 		public Microsoft.UI.Xaml.Style? TransportControlsStyle => manager.mauiMediaElement?.TransportControlsStyle;
+
+		public string EnterFullScreenText => CustomTransportControls.LoadEnterFullScreenText();
+
+		public string ExitFullScreenText => CustomTransportControls.LoadExitFullScreenText();
 
 		IMediaElement? MediaElement => isDetached || manager.isDisposed ? null : manager.MediaElement;
 

@@ -17,6 +17,7 @@ The team's release process for the .NET MAUI Community Toolkit, used by the `mau
 | CommunityToolkit.Maui.Core | Maui + Core (no tag of its own) | `X.Y.Z` | `vX.Y.Z: <Headline>` | with Maui | | `src/CommunityToolkit.Maui.Core/**` |
 | CommunityToolkit.Maui.Camera | Camera | `X.Y.Z-camera` | `Camera vX.Y.Z: <Headline>` | no | Maui notes | `src/CommunityToolkit.Maui.Camera/**`, `src/CommunityToolkit.Maui.Camera.Analyzers*/**` |
 | CommunityToolkit.Maui.MediaElement | MediaElement | `X.Y.Z-mediaelement` | `MediaElement vX.Y.Z: <Headline>` | no | Maui notes | `src/CommunityToolkit.Maui.MediaElement/**`, `src/CommunityToolkit.Maui.MediaElement.Analyzers*/**`, `src/CommunityToolkit.Maui.MediaElement.SourceGenerators/**` |
+| CommunityToolkit.Maui.MediaElement.PlayReady | MediaElement (no tag of its own) | `X.Y.Z-mediaelement` | `MediaElement vX.Y.Z: <Headline>` | with MediaElement | Maui notes | `src/CommunityToolkit.Maui.MediaElement.PlayReady/**` |
 
 Shared build files that count for every package: `Directory.Build.props`, `Directory.Build.targets`, `Directory.Packages.props`, `global.json`. A direct commit to them (for example the MAUI or Roslyn version) changes every package's dependencies.
 
@@ -26,6 +27,7 @@ CommunityToolkit.Maui.Maps released with the `-maps` suffix until it was retired
 
 - Rules: any breaking change gives a major, else a feature gives a minor, else a patch.
 - CommunityToolkit.Maui and Core share one version. A breaking change in either makes both major.
+- MediaElement and MediaElement.PlayReady share one version and one release: the `-mediaelement` tag builds and publishes both packages.
 - Version source: `tag`; changelog: none. Publish trigger: `push tag`.
 - CI derives the version from the tag (`.github/workflows/dotnet-build.yml`, workflow `Build`): the suffix (`-camera`, `-mediaelement`) is stripped, so `9.0.0-camera` builds Camera `9.0.0`.
 - Non-tag builds are `99.0.0-preview<run number>`.
@@ -88,14 +90,14 @@ CommunityToolkit.Maui.Maps released with the `-maps` suffix until it was retired
 - The tag build builds and signs, then the NuGet job waits at the `nuget-release-gate` environment. This takes about 40 minutes after publishing.
 - Approver: Gerald Versluis (@jfversluis) approves the NuGet publish at `nuget-release-gate` and merges the docs PR. Tag him on each release discussion and once on the docs PR, after each run is `waiting`. Discussion comments name the package ID; the docs-PR list uses each release's short name ("Camera v9.0.0").
 - Coverage celebration on the Maui release discussion, in the layout below.
-- After approval: check nuget.org versions, dependencies, README and icon, and build a new-template app with the published packages (NU1605).
+- After approval: check nuget.org versions, dependencies, README and icon of every package in the table, MediaElement.PlayReady included, and build a new-template app with the published packages (NU1605).
 - After the docs merge: check the Learn pages are live and the notes' links resolve.
 - Watch new issues that mention the new versions for a few days. For a major, list open PRs labeled `breaking change`.
 
 ### Coverage celebration layout (approved as the standard)
 
 - Source: the artifact `code-coverage-report` of the default-branch `Build` run at the target, file `summary.md`. Post on the Maui release discussion only.
-- Top comment: starts with the line "🎉 **Code coverage of this release**, from `main` at <sha> ([CI run](<url>))." and says that class names in the tables leave out the `CommunityToolkit.Maui.` prefix. Then the report header and totals, one `<details>` each for Maui, Core, Camera and MediaElement, the pointer to the reply, and the footer.
+- Top comment: starts with the line "🎉 **Code coverage of this release**, from `main` at <sha> ([CI run](<url>))." and says that class names in the tables leave out the `CommunityToolkit.Maui.` prefix. Then the report header and totals, one `<details>` each for Maui, Core, Camera, MediaElement and MediaElement.PlayReady, the pointer to the reply, and the footer.
 - Reply 1: the analyzers, code fixes and source generators, then the footer.
 - Final reply: the scale line (no heading), `<details>How this report is made</details>`, then the footer.
 - Always replies (`replyToId`), never extra top-level comments. A blank line before the footer after `</details>`.

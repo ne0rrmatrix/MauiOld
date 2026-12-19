@@ -263,6 +263,50 @@ public class MediaManagerSourceAppleTests : AppleMediaElementTestBase
 		});
 	}
 
+	// Media of another DRM scheme, or without what FairPlay needs, would stay black without a word: it fails with a message that says what to change.
+	[Theory]
+	[InlineData(DrmScheme.Widevine, true, true, "Widevine is not supported on iOS and Mac Catalyst")]
+	[InlineData(DrmScheme.PlayReady, true, true, "PlayReady is not supported on iOS and Mac Catalyst")]
+	[InlineData(DrmScheme.FairPlay, false, true, nameof(DrmConfiguration.LicenseServerUrl))]
+	[InlineData(DrmScheme.FairPlay, true, false, nameof(DrmConfiguration.FairPlayCertificateUrl))]
+	public async Task ProtectedSourceThatCannotPlayFailsWithAMessageThatSaysWhyAndLoadsNothing(DrmScheme scheme, bool hasLicenseServerUrl, bool hasCertificateUrl, string expectedMessagePart)
+	{
+		// Arrange
+		SetupApple();
+		using var server = new AppleLoopbackHttpServer();
+		server.Add("/video.mp4", File.ReadAllBytes(BundlePath("video", "mp4")), "video/mp4");
+		var mediaElement = CreateMediaElement();
+		var events = new MediaElementEvents(mediaElement);
+		var source = new UriMediaSource
+		{
+			Uri = server.GetUri("/video.mp4"),
+			DrmConfiguration = new DrmConfiguration
+			{
+				Scheme = scheme,
+				LicenseServerUrl = hasLicenseServerUrl ? server.GetUri("/license") : null,
+				FairPlayCertificateUrl = hasCertificateUrl ? server.GetUri("/fairplay.cer") : null,
+			},
+		};
+
+		await HostAsync(mediaElement, async handler =>
+		{
+			var manager = handler.Manager!;
+			await LoadAsync(mediaElement, handler, ResourceSource(VideoResource));
+
+			// Act
+			mediaElement.Source = source;
+			await manager.TakeSourceUpdates();
+			await DrainMainQueueAsync();
+
+			// Assert
+			Assert.Contains(expectedMessagePart, Assert.Single(events.Failures));
+			Assert.Equal(MediaElementState.Failed, mediaElement.CurrentState);
+			Assert.Null(manager.NativePlayer!.CurrentItem);
+			AotSafeAssert.Equal((0, 0), (mediaElement.MediaWidth, mediaElement.MediaHeight));
+			Assert.Empty(server.Requests);
+		});
+	}
+
 	// Not a failure: like a null Source, a source without data reports None on every platform.
 	[Theory]
 	[InlineData("a Uri source without Uri")]
