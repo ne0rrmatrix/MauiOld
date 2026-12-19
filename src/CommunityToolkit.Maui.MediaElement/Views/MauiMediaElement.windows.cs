@@ -1,5 +1,4 @@
 using System.Reflection;
-using System.Runtime.InteropServices;
 using CommunityToolkit.Maui.Extensions;
 using CommunityToolkit.Maui.Primitives;
 using CommunityToolkit.Maui.Views;
@@ -21,6 +20,7 @@ namespace CommunityToolkit.Maui.Core.Views;
 /// </summary>
 public partial class MauiMediaElement : Grid, IDisposable
 {
+	readonly WeakEventManager fullScreenEventManager = new();
 	readonly Popup popup = new();
 	readonly Grid fullScreenGrid = new();
 	readonly MediaPlayerElement mediaPlayerElement;
@@ -31,7 +31,14 @@ public partial class MauiMediaElement : Grid, IDisposable
 	IProtectedMediaPlayer? protectedMediaPlayer;
 
 	bool doesNavigationBarExistBeforeFullScreen;
+	bool didPageSetNavigationBarVisibility;
+	Page? pageWithHiddenNavigationBar;
 	bool isDisposed;
+
+	// Null unless the button itself made the window full screen: a window that the app made full screen (a kiosk app, its own full-screen key)
+	// stays full screen when the element leaves it. The presenter itself is kept, not its kind: SetPresenter(kind) applies the window's default
+	// presenter or a new one, which would drop the settings of a presenter the app applied (no resizing, a minimum size, a compact overlay size).
+	AppWindowPresenter? windowPresenterBeforeFullScreen;
 
 	/// <summary>
 	/// Initializes a new instance of the <see cref="MauiMediaElement"/> class.
@@ -52,6 +59,15 @@ public partial class MauiMediaElement : Grid, IDisposable
 	/// Finalizer
 	/// </summary>
 	~MauiMediaElement() => Dispose(false);
+
+	/// <summary>
+	/// Occurs when the element moved into its full-screen popup, or back out of it.
+	/// </summary>
+	internal event EventHandler<FullScreenStateChangedEventArgs> FullScreenStateChanged
+	{
+		add => fullScreenEventManager.AddEventHandler(value);
+		remove => fullScreenEventManager.RemoveEventHandler(value);
+	}
 
 	/// <summary>
 	/// Gets the presented page.
@@ -118,18 +134,6 @@ public partial class MauiMediaElement : Grid, IDisposable
 		GC.SuppressFinalize(this);
 	}
 
-	[LibraryImport("user32.dll")]
-	internal static partial IntPtr GetForegroundWindow();
-
-	/// <summary>
-	/// Safely gets the foreground window handle, returning null if no foreground window exists.
-	/// </summary>
-	internal static IntPtr? TryGetForegroundWindow()
-	{
-		var hwnd = GetForegroundWindow();
-		return hwnd == IntPtr.Zero ? null : hwnd;
-	}
-
 	/// <summary>
 	/// Releases the managed and unmanaged resources used by the <see cref="MauiMediaElement"/>.
 	/// </summary>
@@ -148,6 +152,21 @@ public partial class MauiMediaElement : Grid, IDisposable
 			if (customTransportControls?.FullScreenButton is not null)
 			{
 				customTransportControls.FullScreenButton.Click -= OnFullScreenButtonClick;
+			}
+
+			// Disposed while the element is shown full screen (the page was popped and the handler disconnected): its button stops working, so
+			// nothing else would take the window out of full screen, close the popup over the disposed player or bring the navigation bar back.
+			// The element's XamlRoot stays set after it left the tree, so its window is still known here.
+			if (fullScreenGrid.Children.Contains(mediaPlayerElement))
+			{
+				if (GetAppWindowOfThisElement() is AppWindow appWindow)
+				{
+					LeaveFullScreen(appWindow);
+				}
+				else
+				{
+					MoveElementOutOfFullScreen();
+				}
 			}
 
 			var mediaPlayer = mediaPlayerElement.MediaPlayer;
@@ -170,15 +189,11 @@ public partial class MauiMediaElement : Grid, IDisposable
 		isDisposed = true;
 	}
 
-	static AppWindow GetAppWindowForCurrentWindow()
-	{
-		var windowHandle = TryGetForegroundWindow() ?? throw new InvalidOperationException("No foreground window found.");
-		var id = Win32Interop.GetWindowIdFromWindow(windowHandle);
-		return AppWindow.GetFromWindowId(id);
-	}
+	// The view that is shown: the view of an IProtectedMediaPlayer while protected media plays, otherwise mediaPlayerElement
+	FrameworkElement ActiveSurface => protectedMediaView ?? mediaPlayerElement;
 
-	// The foreground window can be another one than this element's: another window of the app (or of another app) is in front when the
-	// button is pressed from the keyboard or by assistive technology.
+	// The window that hosts the element, not the foreground one: another window of the app (or of another app) is in front when the button is
+	// pressed from the keyboard or by assistive technology. The XamlRoot stays set once the element has been in a window, also after it left it.
 	AppWindow? GetAppWindowOfThisElement() =>
 		XamlRoot?.ContentIslandEnvironment is Microsoft.UI.Content.ContentIslandEnvironment environment && environment.AppWindowId.Value is not 0
 			? AppWindow.GetFromWindowId(environment.AppWindowId)
@@ -252,88 +267,127 @@ public partial class MauiMediaElement : Grid, IDisposable
 		return temp;
 	}
 
-	/// <summary>
-	/// Toggles full screen for the view that is shown: the view of an <see cref="IProtectedMediaPlayer"/> while protected
-	/// media plays, otherwise <see cref="mediaPlayerElement"/>.
-	/// </summary>
 	void OnFullScreenButtonClick(object sender, RoutedEventArgs e)
 	{
-		var appWindow = GetAppWindowOfThisElement() ?? GetAppWindowForCurrentWindow();
-		var currentPage = GetCurrentPageOfWindow(appWindow);
-		FrameworkElement activeSurface = protectedMediaView ?? mediaPlayerElement;
-
-		// The window can also enter or leave full screen without this button (F11, the app, the user), so the element, the navigation bar and
-		// the icon of the button are only changed when they are not already as the new presenter needs them.
-		var isElementInFullScreenPopup = fullScreenGrid.Children.Contains(activeSurface);
-
-		if (appWindow.Presenter.Kind is AppWindowPresenterKind.FullScreen)
+		// A button that can be pressed is in a window, so its element has one: without a window there is nothing to put in full screen
+		if (GetAppWindowOfThisElement() is not AppWindow appWindow)
 		{
-			appWindow.SetPresenter(AppWindowPresenterKind.Default);
+			return;
+		}
 
-			if (!isElementInFullScreenPopup)
-			{
-				return;
-			}
-
-			Shell.SetNavBarIsVisible(currentPage, doesNavigationBarExistBeforeFullScreen);
-
-			popup.IsOpen = false;
-			popup.Child = null;
-			fullScreenGrid.Children.Clear();
-			fullScreenGrid.ClearValue(WidthProperty);
-			fullScreenGrid.ClearValue(HeightProperty);
-			Children.Add(activeSurface);
-
-			var parent = activeSurface.Parent as FrameworkElement;
-			activeSurface.Width = parent?.Width ?? activeSurface.Width;
-			activeSurface.Height = parent?.Height ?? activeSurface.Height;
-
-			customTransportControls?.UpdateFullScreenButtonIcon(isElementShownFullScreen: false);
-			protectedMediaPlayer?.SetIsShownFullScreen(false);
+		// The app can also put its window in or out of full screen (a kiosk app, its own full-screen key), so the presenter of the window does not
+		// tell where the element is: the click does what the icon offers for the element.
+		if (fullScreenGrid.Children.Contains(ActiveSurface))
+		{
+			LeaveFullScreen(appWindow);
 		}
 		else
 		{
-			appWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
-
-			// The window left full screen without this button while the element was shown full screen: the element is still in the popup,
-			// and the navigation bar is still hidden, so its saved state must stay
-			if (isElementInFullScreenPopup)
-			{
-				return;
-			}
-
-			doesNavigationBarExistBeforeFullScreen = Shell.GetNavBarIsVisible(currentPage);
-			Shell.SetNavBarIsVisible(currentPage, false);
-
-			var displayInfo = DeviceDisplay.Current.MainDisplayInfo;
-			var fullScreenWidth = displayInfo.Width / displayInfo.Density;
-			var fullScreenHeight = displayInfo.Height / displayInfo.Density;
-			activeSurface.Width = fullScreenWidth;
-			activeSurface.Height = fullScreenHeight;
-
-			// A Popup measures its child without a limit, so the grid gets the display's size too
-			fullScreenGrid.Width = fullScreenWidth;
-			fullScreenGrid.Height = fullScreenHeight;
-
-			Children.Clear();
-			fullScreenGrid.Children.Add(activeSurface);
-
-			// The grid has the display's size, so pinning it at the top left of the root covers the screen
-			popup.XamlRoot = activeSurface.XamlRoot;
-			popup.HorizontalOffset = 0;
-			popup.VerticalOffset = 0;
-			popup.ShouldConstrainToRootBounds = false;
-			popup.VerticalAlignment = Microsoft.UI.Xaml.VerticalAlignment.Top;
-			popup.HorizontalAlignment = Microsoft.UI.Xaml.HorizontalAlignment.Left;
-			popup.Child = fullScreenGrid;
-
-			if (!popup.IsOpen)
-			{
-				popup.IsOpen = true;
-			}
-
-			customTransportControls?.UpdateFullScreenButtonIcon(isElementShownFullScreen: true);
-			protectedMediaPlayer?.SetIsShownFullScreen(true);
+			EnterFullScreen(appWindow, GetCurrentPageOfWindow(appWindow));
 		}
 	}
+
+	void EnterFullScreen(AppWindow appWindow, Page currentPage)
+	{
+		if (appWindow.Presenter.Kind is AppWindowPresenterKind.FullScreen)
+		{
+			windowPresenterBeforeFullScreen = null;
+		}
+		else
+		{
+			windowPresenterBeforeFullScreen = appWindow.Presenter;
+			appWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
+		}
+
+		// The page is kept, so the navigation bar comes back on the page it was hidden on, also when another page is current by then.
+		// Shell.GetNavBarIsVisible reads only the page's own value, while Shell also uses one set on a parent (its ShellContent, ShellSection,
+		// ShellItem or the Shell), so whether the page set one is kept too: a page that had none gets none back, and its parents decide again.
+		didPageSetNavigationBarVisibility = currentPage.IsSet(Shell.NavBarIsVisibleProperty);
+		doesNavigationBarExistBeforeFullScreen = Shell.GetNavBarIsVisible(currentPage);
+		Shell.SetNavBarIsVisible(currentPage, false);
+		pageWithHiddenNavigationBar = currentPage;
+
+		var displayInfo = DeviceDisplay.Current.MainDisplayInfo;
+		var fullScreenWidth = displayInfo.Width / displayInfo.Density;
+		var fullScreenHeight = displayInfo.Height / displayInfo.Density;
+		var activeSurface = ActiveSurface;
+		activeSurface.Width = fullScreenWidth;
+		activeSurface.Height = fullScreenHeight;
+
+		// A Popup measures its child without a limit, so the grid gets the display's size too
+		fullScreenGrid.Width = fullScreenWidth;
+		fullScreenGrid.Height = fullScreenHeight;
+
+		Children.Clear();
+		fullScreenGrid.Children.Add(activeSurface);
+
+		// The grid has the display's size, so pinning it at the top left of the root covers the screen
+		popup.XamlRoot = activeSurface.XamlRoot;
+		popup.HorizontalOffset = 0;
+		popup.VerticalOffset = 0;
+		popup.ShouldConstrainToRootBounds = false;
+		popup.VerticalAlignment = Microsoft.UI.Xaml.VerticalAlignment.Top;
+		popup.HorizontalAlignment = Microsoft.UI.Xaml.HorizontalAlignment.Left;
+		popup.Child = fullScreenGrid;
+
+		if (!popup.IsOpen)
+		{
+			popup.IsOpen = true;
+		}
+
+		customTransportControls?.UpdateFullScreenButtonIcon(isElementShownFullScreen: true);
+		protectedMediaPlayer?.SetIsShownFullScreen(true);
+		RaiseFullScreenStateChanged(MediaElementScreenState.Default, MediaElementScreenState.FullScreen);
+	}
+
+	// The one way the element leaves full screen, for the button and for Dispose. The presenter comes back only if the button replaced it and the
+	// window is still full screen: the app can have given it another presenter (a compact overlay, a kiosk's own) meanwhile, and that one stays.
+	void LeaveFullScreen(AppWindow appWindow)
+	{
+		if (windowPresenterBeforeFullScreen is AppWindowPresenter presenterToRestore && appWindow.Presenter.Kind is AppWindowPresenterKind.FullScreen)
+		{
+			appWindow.SetPresenter(presenterToRestore);
+		}
+
+		windowPresenterBeforeFullScreen = null;
+
+		MoveElementOutOfFullScreen();
+	}
+
+	void MoveElementOutOfFullScreen()
+	{
+		if (pageWithHiddenNavigationBar is Page page)
+		{
+			if (didPageSetNavigationBarVisibility)
+			{
+				Shell.SetNavBarIsVisible(page, doesNavigationBarExistBeforeFullScreen);
+			}
+			else
+			{
+				page.ClearValue(Shell.NavBarIsVisibleProperty);
+			}
+
+			pageWithHiddenNavigationBar = null;
+		}
+
+		popup.IsOpen = false;
+		popup.Child = null;
+		fullScreenGrid.Children.Clear();
+		fullScreenGrid.ClearValue(WidthProperty);
+		fullScreenGrid.ClearValue(HeightProperty);
+
+		var activeSurface = ActiveSurface;
+		Children.Add(activeSurface);
+
+		var parent = activeSurface.Parent as FrameworkElement;
+		activeSurface.Width = parent?.Width ?? activeSurface.Width;
+		activeSurface.Height = parent?.Height ?? activeSurface.Height;
+
+		customTransportControls?.UpdateFullScreenButtonIcon(isElementShownFullScreen: false);
+		protectedMediaPlayer?.SetIsShownFullScreen(false);
+		RaiseFullScreenStateChanged(MediaElementScreenState.FullScreen, MediaElementScreenState.Default);
+	}
+
+	void RaiseFullScreenStateChanged(MediaElementScreenState previousState, MediaElementScreenState newState) =>
+		fullScreenEventManager.HandleEvent(this, new FullScreenStateChangedEventArgs(previousState, newState), nameof(FullScreenStateChanged));
 }

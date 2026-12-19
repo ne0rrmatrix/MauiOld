@@ -164,11 +164,14 @@ static class WinMediaSeeks
 }
 
 /// <summary>
-/// MauiMediaElement toggles the window that hosts the element and falls back to GetForegroundWindow when it cannot resolve that window, so the
-/// full-screen tests bring their own window to the front first (Windows may refuse; the tests then skip visibly).
+/// MauiMediaElement toggles the window that hosts the element, whichever window is in front. A test that checks this puts another window in
+/// front first (Windows may refuse; the test then skips visibly).
 /// </summary>
 static class WinMediaWindowing
 {
+	[DllImport("user32.dll")]
+	static extern IntPtr GetForegroundWindow();
+
 	[DllImport("user32.dll")]
 	[return: MarshalAs(UnmanagedType.Bool)]
 	static extern bool SetForegroundWindow(IntPtr hWnd);
@@ -185,12 +188,14 @@ static class WinMediaWindowing
 
 	public static IntPtr GetHandle(Microsoft.UI.Xaml.Window window) => WinRT.Interop.WindowNative.GetWindowHandle(window);
 
+	static IntPtr? FindForegroundWindow() => GetForegroundWindow() is var handle && handle != IntPtr.Zero ? handle : null;
+
 	/// <summary>Call it on the thread of the window.</summary>
 	public static async Task<bool> TryBringToForegroundAsync(IntPtr handle)
 	{
 		for (var attempt = 0; attempt < 20; attempt++)
 		{
-			var foreground = Maui.Core.Views.MauiMediaElement.TryGetForegroundWindow();
+			var foreground = FindForegroundWindow();
 			if (foreground == handle)
 			{
 				return true;
@@ -217,12 +222,12 @@ static class WinMediaWindowing
 			await Task.Delay(100);
 		}
 
-		return Maui.Core.Views.MauiMediaElement.TryGetForegroundWindow() == handle;
+		return FindForegroundWindow() == handle;
 	}
 
 	public static string DescribeForegroundWindow()
 	{
-		if (Maui.Core.Views.MauiMediaElement.TryGetForegroundWindow() is not IntPtr foreground)
+		if (FindForegroundWindow() is not IntPtr foreground)
 		{
 			return "there is no foreground window";
 		}
@@ -397,6 +402,63 @@ static class WinMediaAutomation
 		var invoker = (Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)peer.GetPattern(Microsoft.UI.Xaml.Automation.Peers.PatternInterface.Invoke);
 		invoker.Invoke();
 	}
+
+	// What UI Automation, and so Narrator, reads as the element's name
+	public static string GetName(Microsoft.UI.Xaml.UIElement element) =>
+		Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(element).GetName();
+
+	// WinUI's MediaTransportControls stores a ToolTip whose Content is the text; a text set from code stays a string
+	public static string? GetToolTipText(Microsoft.UI.Xaml.DependencyObject element) =>
+		Microsoft.UI.Xaml.Controls.ToolTipService.GetToolTip(element) switch
+		{
+			string text => text,
+			Microsoft.UI.Xaml.Controls.ToolTip { Content: string text } => text,
+			_ => null
+		};
+}
+
+/// <summary>
+/// Changes the preferred UI language of one new thread only, so that Win32 string resources load in that language while the app keeps its own.
+/// </summary>
+static partial class WinMediaUILanguages
+{
+	const uint muiLanguageName = 0x8;
+
+	public static string LoadInLanguage(string languageName, Func<string> loadText)
+	{
+		string? text = null;
+		Exception? failure = null;
+		var thread = new Thread(() =>
+		{
+			try
+			{
+				// A multi-string: the marshaller's terminator after this one ends the list
+				if (!SetThreadPreferredUILanguages(muiLanguageName, languageName + "\0", out _))
+				{
+					throw new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError());
+				}
+
+				text = loadText();
+			}
+			catch (Exception ex)
+			{
+				failure = ex;
+			}
+		});
+		thread.Start();
+		thread.Join();
+
+		if (failure is not null)
+		{
+			ExceptionDispatchInfo.Throw(failure);
+		}
+
+		return text ?? throw new InvalidOperationException($"Loading the text in {languageName} returned nothing.");
+	}
+
+	[LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+	[return: MarshalAs(UnmanagedType.Bool)]
+	private static partial bool SetThreadPreferredUILanguages(uint flags, string languages, out uint languageCount);
 }
 
 /// <summary>

@@ -31,10 +31,19 @@ public partial class MediaElementHandler : ViewHandler<MediaElement, MauiMediaEl
 	}
 
 	/// <inheritdoc/>
+	protected override void ConnectHandler(MauiMediaElement platformView)
+	{
+		platformView.FullScreenStateChanged += OnFullScreenStateChanged;
+		base.ConnectHandler(platformView);
+	}
+
+	/// <inheritdoc/>
 	/// <exception cref="ArgumentNullException">Thrown when <paramref name="platformView"/> is <see langword="null"/>.</exception>
 	protected override void DisconnectHandler(MauiMediaElement platformView)
 	{
 		ArgumentNullException.ThrowIfNull(platformView);
+
+		platformView.FullScreenStateChanged -= OnFullScreenStateChanged;
 
 		Dispose();
 		UnloadPlatformView(platformView);
@@ -59,5 +68,10 @@ public partial class MediaElementHandler : ViewHandler<MediaElement, MauiMediaEl
 			mediaElement.Unloaded -= OnPlatformViewUnloaded;
 			mediaElement.Dispose();
 		}
+	}
+
+	void OnFullScreenStateChanged(object? sender, FullScreenStateChangedEventArgs e)
+	{
+		MediaManager?.ReportFullScreenState(e.NewState);
 	}
 }

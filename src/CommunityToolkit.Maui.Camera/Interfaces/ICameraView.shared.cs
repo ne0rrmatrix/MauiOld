@@ -73,6 +73,9 @@ public interface ICameraView : IView
 	/// <summary>Gets the scenario that processes the live preview. See <see cref="Views.CameraView.Scenario"/>.</summary>
 	CameraScenario? Scenario { get; }
 
+	/// <summary>Gets the effect that changes what the live preview shows. See <see cref="Views.CameraView.PreviewEffect"/>.</summary>
+	CameraPreviewEffect? PreviewEffect { get; }
+
 	/// <summary>
 	/// Triggers the camera to capture an image.
 	/// </summary>
@@ -92,7 +95,8 @@ public interface ICameraView : IView
 	/// <exception cref="CameraException">Thrown when the platform reports that the image could not be captured, for example when the camera
 	/// preview has not been started, when a photo effect throws (its exception is the <see cref="Exception.InnerException"/>), or when a handler disposed
 	/// the image of the MediaCaptured event; the view raises its MediaCaptureFailed event with the same reason.</exception>
-	/// <exception cref="OperationCanceledException">The caller cancelled the capture, or its handler disconnected before the view committed the result for delivery.</exception>
+	/// <exception cref="OperationCanceledException">Thrown when <paramref name="token"/> is cancelled, or the view's handler disconnects while the capture is in progress
+	/// (for example because the page closed), before the view raises its MediaCaptured event for the photo.</exception>
 	Task<Stream> CaptureImage(CancellationToken token);
 
 	/// <summary>
@@ -281,4 +285,10 @@ public interface ICameraView : IView
 	/// </summary>
 	/// <param name="exception">The failure, with the scenario and the original exception.</param>
 	internal void ReportScenarioFailure(CameraScenarioException exception);
+
+	/// <summary>
+	/// Reports that the <see cref="PreviewEffect"/> failed.
+	/// </summary>
+	/// <param name="exception">The failure, with the effect and the original exception.</param>
+	internal void ReportPreviewEffectFailure(CameraPreviewEffectException exception);
 }

@@ -62,7 +62,7 @@ public class MediaElementOptionsTests : BaseViewTest
 		// change defaults then create a new MediaElement and verify it picked them up
 		options.SetDefaultAndroidViewType(AndroidViewType.TextureView);
 		options.SetIsAndroidForegroundServiceEnabled(false);
-		options.UpdateIsAndroidForegroundServiceEnabledWithUseMauiCommunityToolkitMediaElementParameter(true);
+		MediaElementOptions.UpdateIsAndroidForegroundServiceEnabledWithUseMauiCommunityToolkitMediaElementParameter(true);
 
 		var mediaElement = new global::CommunityToolkit.Maui.Views.MediaElement();
 
@@ -78,7 +78,7 @@ public class MediaElementOptionsTests : BaseViewTest
 		// change defaults then create a new MediaElement and verify it picked them up
 		options.SetDefaultAndroidViewType(AndroidViewType.TextureView);
 		options.SetIsAndroidForegroundServiceEnabled(true);
-		options.UpdateIsAndroidForegroundServiceEnabledWithUseMauiCommunityToolkitMediaElementParameter(false);
+		MediaElementOptions.UpdateIsAndroidForegroundServiceEnabledWithUseMauiCommunityToolkitMediaElementParameter(false);
 
 		var mediaElement = new global::CommunityToolkit.Maui.Views.MediaElement();
 
@@ -94,7 +94,7 @@ public class MediaElementOptionsTests : BaseViewTest
 		// change defaults then create a new MediaElement and verify it picked them up
 		options.SetDefaultAndroidViewType(AndroidViewType.TextureView);
 		options.SetIsAndroidForegroundServiceEnabled(false);
-		options.UpdateIsAndroidForegroundServiceEnabledWithUseMauiCommunityToolkitMediaElementParameter(false);
+		MediaElementOptions.UpdateIsAndroidForegroundServiceEnabledWithUseMauiCommunityToolkitMediaElementParameter(false);
 
 		var mediaElement = new global::CommunityToolkit.Maui.Views.MediaElement();
 

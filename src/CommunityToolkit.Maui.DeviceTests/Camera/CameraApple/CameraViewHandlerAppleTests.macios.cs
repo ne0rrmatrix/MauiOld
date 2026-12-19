@@ -43,6 +43,7 @@ public class CameraViewHandlerAppleTests : CameraHandlerTestBase
 		Assert.Contains(nameof(ICameraView.ZoomFactor), keys);
 		Assert.Contains(nameof(ICameraView.ImageCaptureResolution), keys);
 		Assert.Contains(nameof(ICameraView.SelectedCamera), keys);
+		Assert.Contains(nameof(ICameraView.PreviewEffect), keys);
 	}
 
 	// Without custom mappers the handlers take CameraViewHandler's static PropertyMapper and CommandMapper when they are created, so the test
@@ -1170,7 +1171,7 @@ public class CameraViewHandlerAppleTests : CameraHandlerTestBase
 
 	// AttachAndRun looks for the key window of a ForegroundActive scene. A system alert that covers the app (for example a permission
 	// prompt that another test app left unanswered on a shared simulator) makes the scene ForegroundInactive.
-	async Task SkipIfTheWindowSceneIsNotActiveAsync()
+	static async Task SkipIfTheWindowSceneIsNotActiveAsync()
 	{
 		var activationState = await InvokeOnMainThreadAsync(() =>
 		{
