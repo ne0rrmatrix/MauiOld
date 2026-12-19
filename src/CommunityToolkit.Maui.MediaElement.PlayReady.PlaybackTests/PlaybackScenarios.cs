@@ -1,0 +1,269 @@
+namespace CommunityToolkit.Maui.PlayReady.PlaybackTests;
+
+/// <param name="Name">The name to run it by on the command line.</param>
+/// <param name="Description">What it checks.</param>
+/// <param name="RunAsync">Plays the scenario and throws if the player did not behave as expected.</param>
+/// <param name="SegmentLimit">Plays only the first segments of the media, or the whole media when <see langword="null"/>.</param>
+sealed record PlaybackScenario(string Name, string Description, Func<PlaybackSession, Task> RunAsync, int? SegmentLimit = null);
+
+static class PlaybackScenarios
+{
+	// Few enough that the startup burst loads the whole media: no feeder runs, and only the session tick can apply a seek
+	const int shortMediaSegmentCount = 4;
+
+	public static IReadOnlyList<PlaybackScenario> All { get; } =
+	[
+		new("play", "opens, gets a license and plays 8 s", ProtectedMedia_GetsALicenseAndPlays),
+		new("stop", "Stop (Pause and a seek to 0), then Play, plays from the start", StopThenPlay_PlaysFromTheStart),
+		new("pausestop", "Pause, then Stop, then Play plays from the start", PauseThenStopThenPlay_PlaysFromTheStart),
+		new("back", "a seek back into the buffer plays from there and fetches no earlier segment again", SeekBackIntoTheBuffer_PlaysOnWithoutFetchingEarlierSegmentsAgain),
+		new("race", "a buffered seek that cancels an audio request keeps audio and video on the same segment", BufferedSeekThatCancelsAnAudioRequest_KeepsAudioAndVideoOnTheSameSegment),
+		new("end", "plays to the end, fetching both last segments, then Play restarts from 0", PlayToTheEndThenPlay_FetchesBothLastSegmentsAndRestartsFromTheStart),
+		new("endseek", "at the end, a seek back into the buffer fetches no segment again and ends again", SeekBackIntoTheBufferAtTheEnd_FetchesNoSegmentAgainAndEndsAgain),
+		new("raceend", "the same race near the end: the last audio segment is still fetched and the media ends", BufferedSeekThatCancelsAnAudioRequestNearTheEnd_StillFetchesTheLastAudioSegmentAndEnds),
+		new("stopbuffered", "Stop at 4 s is served from the buffer: no segment is fetched again", StopEarly_IsServedFromTheBufferWithoutFetchingAgain),
+		new("shortstop", "media of 4 segments: Stop, then Play, plays from the start", StopThenPlay_PlaysFromTheStart, shortMediaSegmentCount),
+		new("shortnearend", "media of 4 segments: a seek to 13 s is applied and the media ends", session => SeekAndPlayOn_IsAppliedAndTheMediaEnds(session, TimeSpan.FromSeconds(13)), shortMediaSegmentCount),
+		new("shortend", "media of 4 segments: a seek to 16 s, where the last sample ends, is applied and the media ends", session => SeekAndPlayOn_IsAppliedAndTheMediaEnds(session, TimeSpan.FromSeconds(16)), shortMediaSegmentCount),
+		new("shortduration", "media of 4 segments: a seek to the reported duration is applied and the media ends", session => SeekAndPlayOn_IsAppliedAndTheMediaEnds(session, session.Duration), shortMediaSegmentCount),
+		new("shortpast", "media of 4 segments: skipping 30 s forward from 4 s is applied and the media ends", session => SeekAndPlayOn_IsAppliedAndTheMediaEnds(session, TimeSpan.FromSeconds(34)), shortMediaSegmentCount),
+		new("longpast", "the whole media: a seek 15 s past its end is applied and the media ends", session => SeekAndPlayOn_IsAppliedAndTheMediaEnds(session, session.Duration + TimeSpan.FromSeconds(15))),
+		new("shortreplay", "media of 4 segments: Play at the end plays from the start again", PlayAtTheEnd_PlaysFromTheStartAgain, shortMediaSegmentCount),
+	];
+
+	static async Task ProtectedMedia_GetsALicenseAndPlays(PlaybackSession session)
+	{
+		// Act
+		await session.PlayFromStartAsync();
+
+		// Assert
+		await session.WaitForPositionAsync(8_000, "playback never reached 8 s");
+	}
+
+	static async Task StopThenPlay_PlaysFromTheStart(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+		await session.WaitForPositionAsync(6_000, "playback never reached 6 s");
+
+		// Act
+		session.Player.Pause();
+		await session.SeekAndWaitAsync(TimeSpan.Zero);
+
+		// Assert
+		await session.WaitUntilAsync(s => s.State is (int)PlayReadyNativeState.Paused && s.PositionMs < 1_000, TimeSpan.FromSeconds(10), "Stop did not leave it paused at 0");
+
+		// Act
+		session.Player.Play();
+
+		// Assert
+		await session.WaitUntilAsync(s => s.State is (int)PlayReadyNativeState.Playing && s.PositionMs is >= 2_000 and < 8_000, TimeSpan.FromSeconds(15), "Play after Stop did not play from the start");
+	}
+
+	static async Task PauseThenStopThenPlay_PlaysFromTheStart(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+		await session.WaitForPositionAsync(6_000, "playback never reached 6 s");
+
+		// Act
+		session.Player.Pause();
+
+		// Assert
+		await session.WaitUntilAsync(s => s.State is (int)PlayReadyNativeState.Paused, TimeSpan.FromSeconds(10), "Pause did not pause");
+
+		// Act
+		await Task.Delay(1_000);
+		session.Player.Pause();
+		await session.SeekAndWaitAsync(TimeSpan.Zero);
+		session.Player.Play();
+
+		// Assert
+		await session.WaitUntilAsync(s => s.State is (int)PlayReadyNativeState.Playing && s.PositionMs is >= 2_000 and < 8_000, TimeSpan.FromSeconds(15), "Play after Pause and Stop did not play from the start");
+	}
+
+	static async Task SeekBackIntoTheBuffer_PlaysOnWithoutFetchingEarlierSegmentsAgain(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+		await session.WaitForPositionAsync(20_000, "playback never reached 20 s");
+		var eventCountBeforeSeek = session.Proxy.GetSegmentEvents().Count;
+		var highestVideoNumberBeforeSeek = session.GetHighestFetchedNumber("video");
+
+		// 5 s, not more: the buffer keeps 300 samples behind the playhead per track, about 12 s of this video but only about 7 s of its audio
+		var target = TimeSpan.FromMilliseconds(session.Position.TotalMilliseconds - 5_000);
+
+		// Act
+		await session.SeekAndWaitAsync(target);
+
+		// Assert
+		await session.WaitUntilAsync(s => s.State is (int)PlayReadyNativeState.Playing && s.PositionMs > target.TotalMilliseconds + 3_000, TimeSpan.FromSeconds(15), "it did not play on after the seek back");
+		var refetched = session.Proxy.GetSegmentEvents().Skip(eventCountBeforeSeek).Where(e => e.Kind is SegmentEventKind.Started && e.Number < highestVideoNumberBeforeSeek).ToList();
+		PlaybackSession.AssertTrue(refetched.Count is 0, $"the buffered seek fetched earlier segments again: {FormatSegments(refetched)}");
+	}
+
+	static async Task BufferedSeekThatCancelsAnAudioRequest_KeepsAudioAndVideoOnTheSameSegment(PlaybackSession session)
+	{
+		// Arrange
+		session.Proxy.AudioDelayMs = 1_500;
+		await session.PlayFromStartAsync();
+		await session.WaitForPositionAsync(10_000, "playback never reached 10 s");
+
+		// Act & Assert
+		await SeekWhileAnAudioRequestIsInFlightAndAssertTheTracksStayTogetherAsync(session);
+	}
+
+	static async Task PlayToTheEndThenPlay_FetchesBothLastSegmentsAndRestartsFromTheStart(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+		await session.WaitForPositionAsync(2_000, "playback never reached 2 s");
+
+		// Act
+		await session.SeekAndWaitAsync(session.Duration - TimeSpan.FromSeconds(14));
+
+		// Assert
+		await session.WaitForEndAsync(TimeSpan.FromSeconds(45));
+		session.AssertLastSegmentsWereFetched();
+
+		// Act: what PlayReadyMediaPlayer.Play does at the end
+		await session.SeekAndWaitAsync(TimeSpan.Zero);
+		session.Player.Play();
+
+		// Assert
+		await session.WaitUntilAsync(s => s.State is (int)PlayReadyNativeState.Playing && s.PositionMs is >= 2_000 and < 10_000, TimeSpan.FromSeconds(20), "Play at the end did not play from the start");
+	}
+
+	static async Task SeekBackIntoTheBufferAtTheEnd_FetchesNoSegmentAgainAndEndsAgain(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+		await session.WaitForPositionAsync(2_000, "playback never reached 2 s");
+		await session.SeekAndWaitAsync(session.Duration - TimeSpan.FromSeconds(14));
+		await session.WaitForEndAsync(TimeSpan.FromSeconds(45));
+		var eventCountBeforeSeek = session.Proxy.GetSegmentEvents().Count;
+
+		// Act
+		await session.SeekAndWaitAsync(session.Duration - TimeSpan.FromSeconds(4));
+		session.Player.Play();
+
+		// Assert
+		await session.WaitForEndAsync(TimeSpan.FromSeconds(20));
+		var fetched = session.Proxy.GetSegmentEvents().Skip(eventCountBeforeSeek).Where(e => e.Kind is SegmentEventKind.Started).ToList();
+		PlaybackSession.AssertTrue(fetched.Count is 0, $"the seek back into the buffer at the end fetched segments again: {FormatSegments(fetched)}");
+	}
+
+	static async Task BufferedSeekThatCancelsAnAudioRequestNearTheEnd_StillFetchesTheLastAudioSegmentAndEnds(PlaybackSession session)
+	{
+		// Arrange
+		session.Proxy.AudioDelayMs = 1_500;
+		session.Proxy.AudioDelayFromNumber = session.LastNumber - 12;
+		await session.PlayFromStartAsync();
+		await session.WaitForPositionAsync(2_000, "playback never reached 2 s");
+		await session.SeekAndWaitAsync(session.Duration - TimeSpan.FromSeconds(44));
+		await session.WaitForPositionAsync((long)(session.Duration.TotalMilliseconds - 40_000), "playback never resumed after the seek near the end");
+
+		// Act & Assert
+		await SeekWhileAnAudioRequestIsInFlightAndAssertTheTracksStayTogetherAsync(session);
+
+		// Assert
+		await session.WaitForEndAsync(TimeSpan.FromSeconds(70));
+		session.AssertLastSegmentsWereFetched();
+	}
+
+	static async Task StopEarly_IsServedFromTheBufferWithoutFetchingAgain(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+		await session.WaitForPositionAsync(4_000, "playback never reached 4 s");
+		var eventCountBeforeStop = session.Proxy.GetSegmentEvents().Count;
+
+		// Act
+		session.Player.Pause();
+		await session.SeekAndWaitAsync(TimeSpan.Zero);
+		session.Player.Play();
+
+		// Assert
+		await session.WaitUntilAsync(s => s.State is (int)PlayReadyNativeState.Playing && s.PositionMs is >= 1_000 and < 4_000, TimeSpan.FromSeconds(15), "Play after Stop did not play from the start");
+		var refetched = session.Proxy.GetSegmentEvents().Skip(eventCountBeforeStop).Where(e => e.Kind is SegmentEventKind.Started && e.Number == session.FirstNumber).ToList();
+		PlaybackSession.AssertTrue(refetched.Count is 0, $"Stop fetched the first segments again: {FormatSegments(refetched)}");
+	}
+
+	static async Task SeekAndPlayOn_IsAppliedAndTheMediaEnds(PlaybackSession session, TimeSpan target)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+		await session.WaitForPositionAsync(4_000, "playback never reached 4 s");
+		Console.WriteLine($"  seek to {target.TotalSeconds:F2} s (duration {session.Duration.TotalSeconds:F2} s)");
+
+		// Act
+		await session.SeekAndWaitAsync(target);
+
+		// Assert
+		session.PrintState();
+		await session.WaitForEndAsync(TimeSpan.FromSeconds(30));
+	}
+
+	static async Task PlayAtTheEnd_PlaysFromTheStartAgain(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+		await session.WaitForEndAsync(TimeSpan.FromSeconds(40));
+
+		// Act: what PlayReadyMediaPlayer.Play does at the end
+		await session.SeekAndWaitAsync(TimeSpan.Zero);
+		session.Player.Play();
+
+		// Assert
+		await session.WaitUntilAsync(s => s.State is (int)PlayReadyNativeState.Playing && s.PositionMs is >= 2_000 and < 10_000, TimeSpan.FromSeconds(20), "Play at the end did not play from the start");
+	}
+
+	// Waits until audio segment k is in flight after video segment k was appended, then seeks into the buffer, which cancels that
+	// audio request. The feeder once went on with video at k + 1 and audio at k, out of step for the rest of the media.
+	static async Task SeekWhileAnAudioRequestIsInFlightAndAssertTheTracksStayTogetherAsync(PlaybackSession session)
+	{
+		const int attemptCount = 6;
+		var unbufferedSeekCount = 0;
+		for (var attempt = 1; attempt <= attemptCount; attempt++)
+		{
+			var audioNumber = -1;
+			await session.WaitUntilOrTimeoutAsync(() => (audioNumber = session.Proxy.FindAudioInFlightAfterItsVideo()) >= 0, TimeSpan.FromSeconds(20));
+			PlaybackSession.AssertTrue(audioNumber >= 0, "no audio segment request was ever in flight after its video segment");
+
+			var eventCountBeforeSeek = session.Proxy.GetSegmentEvents().Count;
+
+			// Into segment k - 1, the last one both tracks have whole, and not behind the playhead, as the buffer behind it is trimmed
+			var target = TimeSpan.FromMilliseconds(Math.Max(session.Position.TotalMilliseconds, ((audioNumber - session.FirstNumber - 1) * session.SegmentDurationMs) + 500));
+			await session.SeekAndWaitAsync(target);
+
+			await session.WaitUntilOrTimeoutAsync(() => session.Proxy.GetSegmentEvents().Skip(eventCountBeforeSeek).Any(e => e.Track is "audio" && e.Number == audioNumber && e.Kind is not SegmentEventKind.Started), TimeSpan.FromSeconds(10));
+			var wasAudioRequestCancelled = session.Proxy.GetSegmentEvents().Skip(eventCountBeforeSeek).Any(e => e.Track is "audio" && e.Number == audioNumber && e.Kind is SegmentEventKind.Aborted);
+			var requestsAfterSeek = await session.WaitForRequestsAsync(eventCountBeforeSeek, 3, TimeSpan.FromSeconds(60));
+			var videoNumbers = requestsAfterSeek.Where(e => e.Track is "video").Select(e => e.Number).Take(3).ToList();
+			var audioNumbers = requestsAfterSeek.Where(e => e.Track is "audio").Select(e => e.Number).Take(3).ToList();
+			Console.WriteLine($"  attempt {attempt}: audio {audioNumber} in flight; seek to {target.TotalSeconds:F1} s; then video {string.Join(",", videoNumbers)} audio {string.Join(",", audioNumbers)}{(wasAudioRequestCancelled ? string.Empty : " (audio request finished, not cancelled)")}");
+
+			// A seek the buffer cannot serve restarts both tracks at the target's segment, so there is no race to check
+			var targetNumber = session.FirstNumber + (int)(target.TotalMilliseconds / session.SegmentDurationMs);
+			var wasSeekBuffered = videoNumbers.Count > 0 && videoNumbers[0] > targetNumber;
+			if (!wasSeekBuffered)
+			{
+				unbufferedSeekCount++;
+			}
+
+			if (!wasAudioRequestCancelled || !wasSeekBuffered || audioNumbers.Count is 0)
+			{
+				continue;
+			}
+
+			PlaybackSession.AssertTrue(videoNumbers.SequenceEqual(audioNumbers), $"audio and video went on from different segments after the buffered seek: video {string.Join(",", videoNumbers)}, audio {string.Join(",", audioNumbers)}");
+			return;
+		}
+
+		throw new InconclusiveException(unbufferedSeekCount is attemptCount
+			? $"none of the {attemptCount} seeks into the buffer was served from it, so the buffered-seek path never ran"
+			: $"no seek cancelled an audio request in {attemptCount} attempts");
+	}
+
+	static string FormatSegments(IEnumerable<SegmentEvent> events) => string.Join(", ", events.Select(e => $"{e.Track} {e.Number}"));
+}

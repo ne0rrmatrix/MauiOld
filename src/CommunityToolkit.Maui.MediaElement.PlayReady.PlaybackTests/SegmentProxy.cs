@@ -1,0 +1,188 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Text.RegularExpressions;
+
+namespace CommunityToolkit.Maui.PlayReady.PlaybackTests;
+
+enum SegmentEventKind { Started, Done, Aborted }
+
+/// <summary>One segment request the native feeder made, as the proxy saw it.</summary>
+sealed record SegmentEvent(long Ms, string Track, int Number, SegmentEventKind Kind, long RequestId);
+
+/// <summary>
+/// A localhost reverse proxy for the test vector: the manifest is served unchanged, so its relative segment URLs come back here.
+/// Logs every media segment request (start, done, aborted by the client) and can hold audio segments back, which widens the
+/// window in which a seek cancels an audio request after the video segment of the same number was appended.
+/// </summary>
+sealed partial class SegmentProxy : IAsyncDisposable
+{
+	readonly HttpListener listener = new();
+	readonly HttpClient upstream = new() { Timeout = TimeSpan.FromSeconds(60) };
+	readonly ConcurrentDictionary<string, byte[]> cache = new(StringComparer.Ordinal);
+	readonly ConcurrentQueue<SegmentEvent> events = new();
+	readonly Stopwatch clock = Stopwatch.StartNew();
+	readonly string upstreamBase;
+	readonly CancellationTokenSource stopping = new();
+	readonly Task acceptLoopTask;
+	long lastRequestId;
+
+	public SegmentProxy(string upstreamBase)
+	{
+		this.upstreamBase = upstreamBase;
+		var port = GetFreePort();
+		BaseUrl = $"http://localhost:{port}/";
+		listener.Prefixes.Add(BaseUrl);
+		listener.Start();
+		acceptLoopTask = AcceptLoopAsync();
+	}
+
+	public string BaseUrl { get; }
+
+	/// <summary>Audio segments numbered at least <see cref="AudioDelayFromNumber"/> wait this long before they are fetched.</summary>
+	public int AudioDelayMs { get; set; }
+
+	public int AudioDelayFromNumber { get; set; } = 5;
+
+	public long NowMs => clock.ElapsedMilliseconds;
+
+	public IReadOnlyList<SegmentEvent> GetSegmentEvents() => [.. events];
+
+	/// <summary>The number of an audio segment that is in flight while the video segment of the same number is done, or -1.</summary>
+	public int FindAudioInFlightAfterItsVideo()
+	{
+		var all = GetSegmentEvents();
+		var fetchedVideoNumbers = all.Where(e => e.Track is "video" && e.Kind is SegmentEventKind.Done).Select(e => e.Number).ToHashSet();
+		foreach (var started in all.Where(e => e.Track is "audio" && e.Kind is SegmentEventKind.Started).Reverse())
+		{
+			var isFinished = all.Any(e => e.RequestId == started.RequestId && e.Kind is not SegmentEventKind.Started);
+			if (!isFinished && fetchedVideoNumbers.Contains(started.Number))
+			{
+				return started.Number;
+			}
+		}
+
+		return -1;
+	}
+
+	async Task AcceptLoopAsync()
+	{
+		var handlers = new List<Task>();
+		while (!stopping.IsCancellationRequested)
+		{
+			HttpListenerContext context;
+			try
+			{
+				context = await listener.GetContextAsync().WaitAsync(stopping.Token);
+			}
+			catch (Exception ex) when (ex is OperationCanceledException or HttpListenerException or ObjectDisposedException)
+			{
+				break;
+			}
+
+			handlers.RemoveAll(t => t.IsCompleted);
+			handlers.Add(Task.Run(() => HandleAsync(context)));
+		}
+
+		await Task.WhenAll(handlers);
+	}
+
+	async Task HandleAsync(HttpListenerContext context)
+	{
+		var name = context.Request.Url?.AbsolutePath.TrimStart('/') ?? string.Empty;
+		var match = SegmentNameRegex().Match(name);
+		var track = match.Success ? (match.Groups["track"].Value.StartsWith("audio", StringComparison.Ordinal) ? "audio" : "video") : null;
+		var number = match.Success ? int.Parse(match.Groups["number"].Value, System.Globalization.CultureInfo.InvariantCulture) : -1;
+		var requestId = Interlocked.Increment(ref lastRequestId);
+
+		if (track is not null)
+		{
+			events.Enqueue(new(NowMs, track, number, SegmentEventKind.Started, requestId));
+		}
+
+		try
+		{
+			if (track is "audio" && AudioDelayMs > 0 && number >= AudioDelayFromNumber)
+			{
+				await Task.Delay(AudioDelayMs, stopping.Token);
+			}
+
+			var body = await GetUpstreamAsync(name);
+			context.Response.StatusCode = body is null ? 404 : 200;
+
+			// The native HTTP client (Windows.Web.Http) caches responses without cache headers: a segment fetched again would
+			// then never reach this proxy, and the log would miss it
+			context.Response.Headers["Cache-Control"] = "no-store";
+			if (body is not null)
+			{
+				context.Response.ContentType = name.EndsWith(".mpd", StringComparison.Ordinal) ? "application/dash+xml" : "video/mp4";
+				context.Response.ContentLength64 = body.Length;
+				await context.Response.OutputStream.WriteAsync(body, stopping.Token);
+			}
+
+			context.Response.Close();
+			if (track is not null)
+			{
+				events.Enqueue(new(NowMs, track, number, SegmentEventKind.Done, requestId));
+			}
+		}
+		catch (Exception)
+		{
+			// The feeder cancelled the request (a seek or a stop) and closed the connection
+			if (track is not null)
+			{
+				events.Enqueue(new(NowMs, track, number, SegmentEventKind.Aborted, requestId));
+			}
+
+			try
+			{
+				context.Response.Abort();
+			}
+			catch (Exception)
+			{
+				// Already gone
+			}
+		}
+	}
+
+	async Task<byte[]?> GetUpstreamAsync(string name)
+	{
+		if (cache.TryGetValue(name, out var cached))
+		{
+			return cached;
+		}
+
+		using var response = await upstream.GetAsync(upstreamBase + name, stopping.Token);
+		if (!response.IsSuccessStatusCode)
+		{
+			return null;
+		}
+
+		var bytes = await response.Content.ReadAsByteArrayAsync(stopping.Token);
+		cache[name] = bytes;
+		return bytes;
+	}
+
+	static int GetFreePort()
+	{
+		using var probe = new TcpListener(IPAddress.Loopback, 0);
+		probe.Start();
+		var port = ((IPEndPoint)probe.LocalEndpoint).Port;
+		probe.Stop();
+		return port;
+	}
+
+	public async ValueTask DisposeAsync()
+	{
+		await stopping.CancelAsync();
+		listener.Stop();
+		await acceptLoopTask;
+		listener.Close();
+		upstream.Dispose();
+		stopping.Dispose();
+	}
+
+	[GeneratedRegex(@"^(?<track>audio-[a-z]+|video-[^_]+)_(?<number>\d+)\.m4s$")]
+	private static partial Regex SegmentNameRegex();
+}

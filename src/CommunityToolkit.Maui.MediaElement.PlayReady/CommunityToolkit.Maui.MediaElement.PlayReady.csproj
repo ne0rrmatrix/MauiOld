@@ -57,6 +57,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- The playback tests drive the native player directly, without MediaElement and its UI -->
+    <InternalsVisibleTo Include="CommunityToolkit.Maui.MediaElement.PlayReady.PlaybackTests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\CommunityToolkit.Maui.MediaElement\CommunityToolkit.Maui.MediaElement.csproj" />
   </ItemGroup>
 

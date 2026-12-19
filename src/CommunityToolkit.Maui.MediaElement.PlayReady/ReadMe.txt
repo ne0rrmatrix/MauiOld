@@ -77,7 +77,7 @@ Play, Pause, Stop, SeekTo, Speed, Volume, ShouldMute and Aspect work as they do 
 - Only DASH manifests whose SegmentTemplate uses `$Number$` (with a SegmentTimeline or a duration) are supported, and only their first Period. `$RepresentationID$`, `$Bandwidth$` and BaseURL elements are resolved; `$Time$` and number formats such as `$Number%05d$` are not. The video Representation with the lowest bandwidth plays, with the first audio Representation if there is one; there is no adaptive bitrate switching. HLS and Smooth Streaming are not supported.
 - ShouldShowPlaybackControls and ShouldLoopPlayback have no effect on protected media: its transport controls are always shown, and it does not loop.
 - Licenses are requested as persistent licenses, and kept in %LOCALAPPDATA%\CommunityToolkit.Maui\PlayReady.
-- It has been tested on x64 with the PlayReady test vectors of Axinom. The package contains the native component for ARM64 too, but playback on ARM64 has not been tested.
+- It has been tested on x64 with the PlayReady test vectors of Axinom. On ARM64 the native player is tested with the same vectors (the license, playback, seeks and the end of the media), but not yet inside MediaElement.
 
 ## Third-party notice
 

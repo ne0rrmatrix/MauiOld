@@ -349,6 +349,69 @@ jobs:
                     if-no-files-found: ignore
                     retention-days: 14
     
+    # Plays PlayReady-protected media with the native player of CommunityToolkit.Maui.MediaElement.PlayReady: Axinom's public test vector,
+    # with a license from Axinom's test license server, so it needs the network. When Axinom cannot be reached the tests are skipped
+    # with a warning. windows-11-arm is the only CI coverage of the package's ARM64 native component. Tag builds skip it, as they skip
+    # the device tests.
+    playready_playback_tests:
+        name: PlayReady Playback Tests (${{ matrix.os }})
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 45
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [ windows-latest, windows-11-arm ]
+        steps:
+            -   name: Checkout code
+                uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+            -   name: Load shared environment variables
+                uses: ./.github/actions/load-shared-env
+
+            # As in device-tests.yml: the Windows Server runner images do not install Media Foundation, which PlayReady playback needs.
+            # Client Windows (windows-11-arm) has it built in.
+            -   name: Install Media Foundation
+                shell: powershell
+                run: |
+                    if (-not (Get-Command Get-WindowsFeature -ErrorAction SilentlyContinue)) {
+                        Write-Output 'No ServerManager module (client Windows): Media Foundation is part of the operating system.'
+                        exit 0
+                    }
+                    $feature = Get-WindowsFeature -Name Server-Media-Foundation
+                    if ($null -eq $feature) {
+                        throw 'This Windows Server has no Server-Media-Foundation feature.'
+                    }
+                    if ($feature.InstallState -ne 'Installed') {
+                        $result = Install-WindowsFeature -Name Server-Media-Foundation
+                        if (-not $result.Success) {
+                            throw "Install-WindowsFeature Server-Media-Foundation failed (exit code $($result.ExitCode))."
+                        }
+                        if ("$($result.RestartNeeded)" -ne 'No') {
+                            Write-Output "::warning::Server-Media-Foundation reports RestartNeeded=$($result.RestartNeeded); the runner cannot restart, so the playback tests show whether PlayReady works without it."
+                        }
+                    }
+                    Get-WindowsFeature -Name Server-Media-Foundation | Format-Table -AutoSize Name, InstallState
+
+            -   name: Pin the .NET SDK to the feature band of workload set v${{ env.CommunityToolkitLibrary_WorkloadSet_Version }}
+                id: sdk-band
+                uses: ./.github/actions/pin-dotnet-sdk-band
+                with:
+                    workload-set: ${{ env.CommunityToolkitLibrary_WorkloadSet_Version }}
+                    sdk-version: ${{ env.TOOLKIT_NET_VERSION }}
+
+            -   name: Install .NET SDK v${{ env.TOOLKIT_NET_VERSION }}
+                uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+                with:
+                    dotnet-version: ${{ env.TOOLKIT_NET_VERSION }}
+                    dotnet-quality: 'ga'
+
+            -   name: Install .NET MAUI Workload
+                run: dotnet workload install maui --version ${{ env.CommunityToolkitLibrary_WorkloadSet_Version }}
+
+            -   name: Run the PlayReady playback tests
+                run: pwsh ./src/CommunityToolkit.Maui.MediaElement.PlayReady.PlaybackTests/run.ps1
+
     # Tag builds only build, sign and publish the packages, so they skip the device tests.
     device_tests:
         name: Device Tests

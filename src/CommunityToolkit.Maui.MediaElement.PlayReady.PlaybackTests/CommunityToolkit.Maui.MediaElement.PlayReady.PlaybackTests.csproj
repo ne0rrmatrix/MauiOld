@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Plays Axinom's public PlayReady test vector with the native player of CommunityToolkit.Maui.MediaElement.PlayReady, with no UI,
+    and checks the license, seeks, Stop and the end of the media. Run it with run.ps1.
+    It is not in the solution: it builds only on Windows, and the solution is also built on macOS.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>$(NetVersion)-windows10.0.19041.0</TargetFramework>
+    <RuntimeIdentifier Condition="'$(PROCESSOR_ARCHITECTURE)' == 'ARM64'">win-arm64</RuntimeIdentifier>
+    <RuntimeIdentifier Condition="'$(PROCESSOR_ARCHITECTURE)' != 'ARM64'">win-x64</RuntimeIdentifier>
+    <RootNamespace>CommunityToolkit.Maui.PlayReady.PlaybackTests</RootNamespace>
+    <WindowsPackageType>None</WindowsPackageType>
+    <!-- CsWinRT generates unsafe interop code for the collections and disposables here (CsWinRT1028 and CsWinRT1030 are errors) -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- Windows Server has no Windows App Runtime: an app that does not bundle it waits on an install dialog before Main -->
+    <SelfContained>true</SelfContained>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\CommunityToolkit.Maui.MediaElement.PlayReady\CommunityToolkit.Maui.MediaElement.PlayReady.csproj" />
+  </ItemGroup>
+
+</Project>
