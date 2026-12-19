@@ -17,6 +17,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <WindowsPackageType>None</WindowsPackageType>
+    <!-- Windows Server runners have no Windows App Runtime: unbundled, its bootstrapper waits on an install dialog before Main -->
+    <SelfContained>true</SelfContained>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
     <NoWarn>$(NoWarn);CTMPROTECTEDMEDIA001;CA1416</NoWarn>
     <!-- The toolkit checkout to test: this one unless CtmRepo is given -->
     <CtmRepo Condition="'$(CtmRepo)' == ''">$(MSBuildThisFileDirectory)..\..</CtmRepo>

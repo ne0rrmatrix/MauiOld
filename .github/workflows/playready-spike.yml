@@ -53,6 +53,7 @@ jobs:
                     Get-CimInstance Win32_VideoController | Format-Table -AutoSize Name, DriverVersion
                     Get-ChildItem "$env:SystemRoot\System32" -Filter '*playready*' -ErrorAction SilentlyContinue | Format-Table -AutoSize Name, Length
                     Get-ChildItem "$env:SystemRoot\System32" -Filter 'mfmediaengine.dll' -ErrorAction SilentlyContinue | Format-Table -AutoSize Name, Length
+                    Get-AppxPackage -Name '*WindowsAppRuntime*' | Format-Table -AutoSize Name, Version, Architecture
 
             -   name: Pin the .NET SDK to the feature band of workload set v${{ env.CommunityToolkitSample_WorkloadSet_Version }}
                 id: sdk-band
@@ -77,29 +78,22 @@ jobs:
                 run: dotnet build spike/harness/PlayReadyHarness.csproj -c Release
 
             # play: a license, the first frame and 8 s of playback. Each scenario prints PASS or FAIL and the native component's log lines.
+            # Each run has its own deadline, so a hang still leaves its log.
             -   name: Play protected media
                 id: play
                 if: ${{ !cancelled() }}
-                timeout-minutes: 10
                 shell: pwsh
-                run: |
-                    $exe = Get-ChildItem spike/harness/bin/Release -Recurse -Filter CommunityToolkit.Maui.DeviceTests.exe | Select-Object -First 1
-                    & $exe.FullName play 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/harness-play.log"
-                    exit $LASTEXITCODE
+                run: pwsh ./spike/harness/run-scenarios.ps1 -Scenarios play -TimeoutSeconds 180 -Log "$env:RUNNER_TEMP/harness-play.log"
 
             -   name: Run every harness scenario
                 if: ${{ !cancelled() && steps.play.outcome == 'success' }}
-                timeout-minutes: 40
                 shell: pwsh
-                run: |
-                    $exe = Get-ChildItem spike/harness/bin/Release -Recurse -Filter CommunityToolkit.Maui.DeviceTests.exe | Select-Object -First 1
-                    & $exe.FullName all 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/harness-all.log"
-                    exit $LASTEXITCODE
+                run: pwsh ./spike/harness/run-scenarios.ps1 -Scenarios all -TimeoutSeconds 2400 -Log "$env:RUNNER_TEMP/harness-all.log"
 
             -   name: Upload the harness logs
                 if: always()
                 uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
                 with:
                     name: playready-spike-${{ matrix.os }}
-                    path: ${{ runner.temp }}/harness-*.log
+                    path: ${{ runner.temp }}/harness-*
                     if-no-files-found: warn
