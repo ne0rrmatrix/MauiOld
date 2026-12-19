@@ -1,0 +1,105 @@
+name: PlayReady CI spike
+
+# A one-off experiment on a branch with no pull request: does protected PlayReady media play on GitHub's Windows runners? It runs the
+# native parser tests and the PlayReady harness (spike/harness) against Axinom's public test vector. Every other workflow is removed
+# on this branch, so pushing it runs nothing else.
+on:
+    push:
+        branches:
+            - spike/playready-ci
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+jobs:
+    playready:
+        name: PlayReady (${{ matrix.os }})
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 75
+        strategy:
+            fail-fast: false
+            matrix:
+                # windows-2025: the image the Windows device tests run on (Server, no GPU). windows-11-arm: client Windows on ARM64,
+                # where PlayReady playback has never been tried.
+                os: [ windows-2025, windows-11-arm ]
+        steps:
+            -   name: Checkout code
+                uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+            -   name: Load shared environment variables
+                uses: ./.github/actions/load-shared-env
+
+            # As device-tests.yml: Windows Server images do not install Media Foundation, and the runner cannot restart.
+            -   name: Install Media Foundation
+                shell: powershell
+                run: |
+                    if (-not (Get-Command Get-WindowsFeature -ErrorAction SilentlyContinue)) {
+                        Write-Output 'No ServerManager module (client Windows): Media Foundation is part of the operating system.'
+                        exit 0
+                    }
+                    $feature = Get-WindowsFeature -Name Server-Media-Foundation
+                    if ($feature.InstallState -ne 'Installed') {
+                        $result = Install-WindowsFeature -Name Server-Media-Foundation
+                        if (-not $result.Success) { throw "Install-WindowsFeature Server-Media-Foundation failed (exit code $($result.ExitCode))." }
+                        if ("$($result.RestartNeeded)" -ne 'No') { Write-Output "::warning::Server-Media-Foundation reports RestartNeeded=$($result.RestartNeeded)." }
+                    }
+                    Get-WindowsFeature -Name Server-Media-Foundation | Format-Table -AutoSize Name, InstallState
+
+            -   name: Runner diagnostics
+                shell: powershell
+                run: |
+                    Get-ComputerInfo -Property OsName, OsVersion, OsArchitecture, CsNumberOfLogicalProcessors, CsTotalPhysicalMemory | Format-List
+                    Get-CimInstance Win32_VideoController | Format-Table -AutoSize Name, DriverVersion
+                    Get-ChildItem "$env:SystemRoot\System32" -Filter '*playready*' -ErrorAction SilentlyContinue | Format-Table -AutoSize Name, Length
+                    Get-ChildItem "$env:SystemRoot\System32" -Filter 'mfmediaengine.dll' -ErrorAction SilentlyContinue | Format-Table -AutoSize Name, Length
+
+            -   name: Pin the .NET SDK to the feature band of workload set v${{ env.CommunityToolkitSample_WorkloadSet_Version }}
+                id: sdk-band
+                uses: ./.github/actions/pin-dotnet-sdk-band
+                with:
+                    workload-set: ${{ env.CommunityToolkitSample_WorkloadSet_Version }}
+
+            -   name: Install the .NET SDK, v${{ steps.sdk-band.outputs.sdk-band }}
+                uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+                with:
+                    dotnet-version: ${{ steps.sdk-band.outputs.sdk-band }}
+                    dotnet-quality: ${{ steps.sdk-band.outputs.dotnet-quality }}
+
+            -   name: Install .NET MAUI Workload
+                run: dotnet workload install maui --version ${{ env.CommunityToolkitSample_WorkloadSet_Version }}
+
+            -   name: Run the PlayReady native parser tests
+                run: pwsh ./src/CommunityToolkit.Maui.MediaElement.PlayReady.NativeTests/run.ps1
+
+            -   name: Build the PlayReady harness
+                if: ${{ !cancelled() }}
+                run: dotnet build spike/harness/PlayReadyHarness.csproj -c Release
+
+            # play: a license, the first frame and 8 s of playback. Each scenario prints PASS or FAIL and the native component's log lines.
+            -   name: Play protected media
+                id: play
+                if: ${{ !cancelled() }}
+                timeout-minutes: 10
+                shell: pwsh
+                run: |
+                    $exe = Get-ChildItem spike/harness/bin/Release -Recurse -Filter CommunityToolkit.Maui.DeviceTests.exe | Select-Object -First 1
+                    & $exe.FullName play 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/harness-play.log"
+                    exit $LASTEXITCODE
+
+            -   name: Run every harness scenario
+                if: ${{ !cancelled() && steps.play.outcome == 'success' }}
+                timeout-minutes: 40
+                shell: pwsh
+                run: |
+                    $exe = Get-ChildItem spike/harness/bin/Release -Recurse -Filter CommunityToolkit.Maui.DeviceTests.exe | Select-Object -First 1
+                    & $exe.FullName all 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/harness-all.log"
+                    exit $LASTEXITCODE
+
+            -   name: Upload the harness logs
+                if: always()
+                uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+                with:
+                    name: playready-spike-${{ matrix.os }}
+                    path: ${{ runner.temp }}/harness-*.log
+                    if-no-files-found: warn
