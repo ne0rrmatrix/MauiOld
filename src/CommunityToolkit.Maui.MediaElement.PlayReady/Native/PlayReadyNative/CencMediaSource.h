@@ -98,6 +98,9 @@ struct InitInfo
     std::vector<uint8_t> pssh;         // concatenated pssh box(es) — the "cenc" init data for GenerateRequest
     uint8_t nalLenSize = 4;            // AVC NAL length prefix size (from avcC)
     int64_t editMediaTime = 0;         // media time that presentation time 0 shows (edts/elst), in media timescale ticks
+    uint32_t trackId = 0;              // tkhd track_ID, to pick this track's trex
+    // trex (moov/mvex): the sample defaults of every fragment whose tfhd and trun leave them out
+    uint32_t defaultSampleDuration = 0, defaultSampleSize = 0, defaultSampleFlags = 0;
 };
 
 // Build SPS/PPS Annex-B from an AVCDecoderConfigurationRecord.
@@ -290,6 +293,12 @@ static bool ParseInit(const std::vector<uint8_t>& data, InitInfo& info)
         if (trak.type != fourcc("trak")) return;
         Box mdia;
         if (!FindBox(trak.payload, trak.payloadLen, fourcc("mdia"), mdia)) return;
+        Box tkhd;
+        if (FindBox(trak.payload, trak.payloadLen, fourcc("tkhd"), tkhd) && tkhd.payloadLen >= 24)
+        {
+            // version/flags(4), then 64-bit (v1) or 32-bit (v0) creation and modification times, then the track_ID
+            info.trackId = rd32(tkhd.payload + (tkhd.payload[0] == 1 ? 20 : 12));
+        }
         Box mdhd;
         if (FindBox(mdia.payload, mdia.payloadLen, fourcc("mdhd"), mdhd) && mdhd.payloadLen >= 16)
         {
@@ -333,6 +342,25 @@ static bool ParseInit(const std::vector<uint8_t>& data, InitInfo& info)
                      : (info.sampleRate > 0 && !info.asc.empty());
         }
     });
+    // Packagers may write a fragment's constant sample duration only here and leave it out of tfhd and trun (GPAC does by
+    // default; ISO/IEC 14496-12 8.8.3, 8.8.7). Without it every sample of such a segment would get duration 0 and one time.
+    Box mvex;
+    if (FindBox(moov.payload, moov.payloadLen, fourcc("mvex"), mvex))
+    {
+        // This track's trex, else the first: a DASH init segment has one track
+        bool haveAnyTrex = false, haveTrackTrex = false;
+        ForEachBox(mvex.payload, mvex.payloadLen, [&](const Box& trex) {
+            // version/flags(4), track_ID(4), default_sample_description_index(4), duration(4), size(4), flags(4)
+            if (haveTrackTrex || trex.type != fourcc("trex") || trex.payloadLen < 24) return;
+            const uint32_t trexTrackId = rd32(trex.payload + 4);
+            if (haveAnyTrex && trexTrackId != info.trackId) return;
+            info.defaultSampleDuration = rd32(trex.payload + 12);
+            info.defaultSampleSize = rd32(trex.payload + 16);
+            info.defaultSampleFlags = rd32(trex.payload + 20);
+            haveAnyTrex = true;
+            haveTrackTrex = trexTrackId == info.trackId;
+        });
+    }
     if (ok && info.editMediaTime != 0)
         LogLine(std::string("[cenc] ") + (info.kind == TrackKind::Video ? "video" : "audio") + " edit list starts at media time " +
                 std::to_string(info.editMediaTime) + "/" + std::to_string(info.timescale));
@@ -407,7 +435,7 @@ static int ParseSegment(const std::vector<uint8_t>& seg, const InitInfo& info, s
     if (!FindBox(moof.payload, moof.payloadLen, fourcc("traf"), traf)) return 0;
 
     // tfhd — defaults + base offset flags.
-    uint32_t defSampleDur = 0, defSampleSize = 0, defSampleFlags = 0;
+    uint32_t defSampleDur = info.defaultSampleDuration, defSampleSize = info.defaultSampleSize, defSampleFlags = info.defaultSampleFlags;
     bool defaultBaseIsMoof = false; uint64_t baseDataOffset = 0; bool haveBaseDataOffset = false;
     Box tfhd;
     if (FindBox(traf.payload, traf.payloadLen, fourcc("tfhd"), tfhd) && tfhd.payloadLen >= 8)
