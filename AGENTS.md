@@ -7,6 +7,7 @@ This is the .NET MAUI Community Toolkit: five NuGet packages (`CommunityToolkit.
 * Solution: `src/CommunityToolkit.Maui.slnx`. Pinned SDK: `global.json`.
 * Build a library: `dotnet build src/CommunityToolkit.Maui/CommunityToolkit.Maui.csproj -c Release`
 * Unit tests: `dotnet test --project src/CommunityToolkit.Maui.UnitTests -c Release`. For code that touches strings, numbers or cultures also run `-- --culture tr-TR`.
+* PlayReady native parser tests (Windows, with Visual Studio's C++ tools): `pwsh src/CommunityToolkit.Maui.MediaElement.PlayReady.NativeTests/run.ps1`. Run them after every change under `src/CommunityToolkit.Maui.MediaElement.PlayReady/Native/`.
 * Format: `pwsh eng/format.ps1`
 * Device tests: see `eng/devices/README.md`.
 

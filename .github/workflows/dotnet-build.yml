@@ -238,6 +238,12 @@ jobs:
                     cd ${{ env.PathToCommunityToolkitUnitTestProjectDirectory }}
                     dotnet test -c Release --report-gh -report-xunit-trx --report-xunit-trx-filename "ut.trx" --results-directory "${{ runner.temp }}"
 
+            # The media parser of the native PlayReady component parses segments from the network; these tests need the C++ tools that
+            # built it, and no network, license or GPU.
+            -   name: Run the PlayReady native parser tests
+                if: ${{ runner.os == 'Windows' }}
+                run: pwsh ./src/CommunityToolkit.Maui.MediaElement.PlayReady.NativeTests/run.ps1
+
             # Servicing releases change behavior: dotnet/maui#38063 (11.0.10) broke three TouchBehavior unit tests that passed on 11.0.0,
             # and only the device tests caught it. Tag builds skip this run, as they skip the device tests: a new .NET MAUI release must not block one.
             -   name: Run the UnitTests against the latest .NET MAUI release
