@@ -18,12 +18,12 @@ public interface IProtectedMediaPlayerHost
 	Microsoft.UI.Xaml.Style? TransportControlsStyle { get; }
 
 	/// <summary>
-	/// Gets the name and tooltip of the full-screen button while it shows the view full screen, in the language of the other transport controls.
+	/// Gets the name and tooltip of the full-screen button while the view is in the page, in the language of the other transport controls.
 	/// </summary>
 	string EnterFullScreenText { get; }
 
 	/// <summary>
-	/// Gets the name and tooltip of the full-screen button while it leaves full screen, in the language of the other transport controls.
+	/// Gets the name and tooltip of the full-screen button while the view is shown full screen, in the language of the other transport controls.
 	/// </summary>
 	string ExitFullScreenText { get; }
 

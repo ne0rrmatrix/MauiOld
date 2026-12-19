@@ -18,7 +18,7 @@ How to run the tests on your machine (one command for every platform, your IDE, 
 
 | Project (`src/`) | What it is | ApplicationId |
 |---|---|---|
-| `CommunityToolkit.Maui.DeviceTests` | test app for `CommunityToolkit.Maui`, `.Core`, `.MediaElement` and `.Camera` | `com.communitytoolkit.maui.devicetests` |
+| `CommunityToolkit.Maui.DeviceTests` | test app for `CommunityToolkit.Maui`, `.Core`, `.MediaElement`, `.MediaElement.PlayReady` and `.Camera` | `com.communitytoolkit.maui.devicetests` |
 | `CommunityToolkit.Maui.DeviceTests.Shared` | base classes and helpers (`dotnet-maui/` = vendored and ported dotnet/maui code) | |
 | `CommunityToolkit.Maui.DeviceTests.Runners` (+ `.SourceGen`) | dotnet/maui's runner, vendored; see its [README](../CommunityToolkit.Maui.DeviceTests.Runners/README.md) | |
 

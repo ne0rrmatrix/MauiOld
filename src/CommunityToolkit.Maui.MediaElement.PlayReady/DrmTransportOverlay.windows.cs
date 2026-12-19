@@ -97,8 +97,8 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 	/// Initializes a new instance of the <see cref="DrmTransportOverlay"/> class. The player gives it the style of the
 	/// MediaElement's transport controls (IProtectedMediaPlayerHost.TransportControlsStyle).
 	/// </summary>
-	/// <param name="enterFullScreenText">The name and tooltip of the full-screen button while it shows the view full screen.</param>
-	/// <param name="exitFullScreenText">The name and tooltip of the full-screen button while it leaves full screen.</param>
+	/// <param name="enterFullScreenText">The name and tooltip of the full-screen button while the view is in the page.</param>
+	/// <param name="exitFullScreenText">The name and tooltip of the full-screen button while the view is shown full screen.</param>
 	public DrmTransportOverlay(string enterFullScreenText, string exitFullScreenText)
 	{
 		this.enterFullScreenText = enterFullScreenText;

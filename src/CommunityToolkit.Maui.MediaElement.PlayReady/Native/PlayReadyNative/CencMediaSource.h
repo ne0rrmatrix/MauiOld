@@ -444,7 +444,7 @@ static int ParseSegment(const std::vector<uint8_t>& seg, const InitInfo& info, s
     size_t recordSize = ((trFlags & 0x000100) ? 4 : 0) + ((trFlags & 0x000200) ? 4 : 0) +
                         ((trFlags & 0x000400) ? 4 : 0) + ((trFlags & 0x000800) ? 4 : 0);
     if (trun.payloadLen < trunHeader || (uint64_t)sampleCount * recordSize > trun.payloadLen - trunHeader) return 0;
-    // Without per-sample fields nothing above limits the count, and a sample has at least one byte
+    // Without per-sample fields nothing above limits the count; the sample loop stops at an empty sample, so each one has at least one byte
     if (sampleCount > seg.size()) return 0;
     const uint8_t* tp = trun.payload + 8;
     int32_t dataOffset = 0; bool haveDataOffset = false;
@@ -502,7 +502,8 @@ static int ParseSegment(const std::vector<uint8_t>& seg, const InitInfo& info, s
         if (trFlags & 0x000800) { cto = (int32_t)rd32(tp); tp += 4; }
         if (i == 0 && haveFirstFlags) flags = firstSampleFlags;
 
-        if (sz > seg.size() - cursor) break;
+        // An empty sample carries nothing to decode, and allowing it would let the count above outgrow the segment
+        if (sz == 0 || sz > seg.size() - cursor) break;
         Sample s;
         s.data.assign(seg.data() + cursor, seg.data() + cursor + sz);
         s.durTicks = dur;

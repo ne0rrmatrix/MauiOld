@@ -5,7 +5,7 @@ applyTo: 'src/CommunityToolkit.Maui.DeviceTests*/**'
 
 # Device Tests
 
-The full guide is `src/CommunityToolkit.Maui.DeviceTests/README.md`, and running the tests is described in `eng/devices/README.md` and, for a local machine, in `eng/devices/LOCAL.md`. The app uses dotnet/maui's device-test architecture: xUnit v2, a vendored runner, XHarness on CI. There is one app for every shipped package: `CommunityToolkit.Maui.DeviceTests` (`CommunityToolkit.Maui`, `.Core`, `.MediaElement` and `.Camera`).
+The full guide is `src/CommunityToolkit.Maui.DeviceTests/README.md`, and running the tests is described in `eng/devices/README.md` and, for a local machine, in `eng/devices/LOCAL.md`. The app uses dotnet/maui's device-test architecture: xUnit v2, a vendored runner, XHarness on CI. There is one app for every shipped package: `CommunityToolkit.Maui.DeviceTests` (`CommunityToolkit.Maui`, `.Core`, `.MediaElement`, `.MediaElement.PlayReady` and `.Camera`).
 
 ## Rules
 
