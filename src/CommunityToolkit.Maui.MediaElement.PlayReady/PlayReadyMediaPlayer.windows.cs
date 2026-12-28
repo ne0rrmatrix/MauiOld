@@ -24,6 +24,7 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 	readonly PlayReadyOpenRequest openRequest;
 	readonly IReadOnlyList<DashTrack> audioTracks;
 	readonly IReadOnlyList<DashTrack> captionTracks;
+	readonly AdaptiveVideoQuality videoQuality;
 	readonly IProtectedMediaPlayerHost host;
 	readonly HttpClient captionHttpClient = new();
 	readonly DrmTransportOverlay transportControls;
@@ -57,6 +58,7 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 	PlayReadyMediaPlayer(PlayReadyOpenRequest openRequest, IReadOnlyList<DashTrack> audioTracks, IReadOnlyList<DashTrack> captionTracks, IProtectedMediaPlayerHost host)
 	{
 		this.openRequest = openRequest;
+		videoQuality = new AdaptiveVideoQuality(openRequest.VideoTracks);
 		this.audioTracks = audioTracks;
 		this.captionTracks = captionTracks;
 		this.host = host;
@@ -104,7 +106,7 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 	{
 		var player = new PlayReadyMediaPlayer(request, audioTracks, captionTracks, host);
 
-		player.nativePlayer.Start(audioTracks.Count > 0 ? request.WithAudioTrack(audioTracks[0]) : request);
+		player.nativePlayer.Start(request with { AudioTrack = audioTracks.FirstOrDefault() });
 		player.snapshotTimer.Start();
 
 		return player;
@@ -223,7 +225,8 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 
 		nativePlayer.Dispose();
 		nativePlayer = new PlayReadyNativePlayer();
-		nativePlayer.Start(openRequest.WithAudioTrack(audioTracks[index]));
+		videoQuality.ForgetRequest();
+		nativePlayer.Start(openRequest with { AudioTrack = audioTracks[index], VideoTrackIndex = videoQuality.CurrentIndex });
 	}
 
 	/// <summary>
@@ -295,6 +298,7 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 			return;
 		}
 
+		videoQuality.Update(nativePlayer);
 		view.ShowSwapChain(snapshot.Handle);
 		view.SetVideoSize(snapshot.Width, snapshot.Height);
 

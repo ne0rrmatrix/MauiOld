@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace CommunityToolkit.Maui.PlayReady.PlaybackTests;
 
 /// <param name="Name">The name to run it by on the command line.</param>
@@ -8,6 +10,9 @@ sealed record PlaybackScenario(string Name, string Description, Func<PlaybackSes
 {
 	/// <summary>The stream it plays.</summary>
 	public TestVector Vector { get; init; } = new AxinomTestVector();
+
+	/// <summary>Whether it opens with the best quality of the video instead of the lowest.</summary>
+	public bool OpensBestQuality { get; init; }
 }
 
 static class PlaybackScenarios
@@ -36,6 +41,10 @@ static class PlaybackScenarios
 		new("shortreplay", "media of 4 segments: Play at the end plays from the start again", PlayAtTheEnd_PlaysFromTheStartAgain, shortMediaSegmentCount),
 		new("temporary", "a license that may not be stored plays 8 s", ProtectedMedia_GetsALicenseAndPlays) { Vector = new MicrosoftTestVector("persist:false,sl:150") },
 		new("persistent", "a license that may be stored plays 8 s", ProtectedMedia_GetsALicenseAndPlays) { Vector = new MicrosoftTestVector("persist:true,sl:150") },
+		new("qualityup", "on a fast connection the video becomes 1080p without standing still", FastConnection_PlaysTheBestQuality),
+		new("qualitydown", "when the connection becomes slow, 1080p video becomes small enough to play on without standing still", ConnectionThatBecomesSlow_PlaysALowerQuality) { OpensBestQuality = true },
+		new("qualityaudio", "another audio track keeps the 1080p video", AnotherAudioTrack_KeepsTheQuality),
+		new("together", "six processes that open protected media at the same time all play it", SeveralProcesses_AllPlay, shortMediaSegmentCount),
 		new("cbcs", "media encrypted with cbcs fails as an unsupported format, without a license request", MediaEncryptedWithCbcs_FailsAsAnUnsupportedFormat) { Vector = new MicrosoftCbcsTestVector() },
 	];
 
@@ -48,6 +57,21 @@ static class PlaybackScenarios
 		await session.WaitForPositionAsync(8_000, "playback never reached 8 s");
 	}
 
+	static async Task SeveralProcesses_AllPlay(PlaybackSession session)
+	{
+		// Arrange
+		var testPath = Environment.ProcessPath ?? throw new InvalidOperationException("The test process has no path.");
+
+		// Act
+		var processes = Enumerable.Range(0, 5).Select(_ => Process.Start(testPath, "shortreplay")).ToList();
+		await session.PlayFromStartAsync();
+		await Task.WhenAll(processes.Select(p => p.WaitForExitAsync()));
+
+		// Assert
+		var failedCount = processes.Count(p => p.ExitCode is not (int)ScenarioExitCode.Passed);
+		PlaybackSession.AssertTrue(failedCount is 0, $"{failedCount} of the other {processes.Count} processes failed");
+	}
+
 	static async Task MediaEncryptedWithCbcs_FailsAsAnUnsupportedFormat(PlaybackSession session)
 	{
 		// Act
@@ -57,6 +81,42 @@ static class PlaybackScenarios
 		const int unsupportedFormat = unchecked((int)0xC00D3E98);
 		PlaybackSession.AssertTrue(errorCode is unsupportedFormat, $"it failed with 0x{errorCode:X8}");
 		PlaybackSession.AssertTrue(session.Player.LastLicenseError is null, $"a license was requested: {session.Player.LastLicenseError}");
+	}
+
+	static async Task FastConnection_PlaysTheBestQuality(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+
+		// Act & Assert
+		await session.PlayUntilDecodedHeightAsync(height => height is 1080, TimeSpan.FromSeconds(40), "the video never became 1080p");
+	}
+
+	static async Task ConnectionThatBecomesSlow_PlaysALowerQuality(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+		await session.WaitUntilAsync(s => s.PositionMs > 1_000, TimeSpan.FromSeconds(20), "the 1080p video never played");
+
+		// Act
+		session.Proxy.BitsPerSecond = 1_500_000;
+
+		// Assert
+		await session.PlayUntilDecodedHeightAsync(height => height is > 0 and <= 480, TimeSpan.FromSeconds(60), "the video never became smaller");
+	}
+
+	static async Task AnotherAudioTrack_KeepsTheQuality(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+		await session.PlayUntilDecodedHeightAsync(height => height is 1080, TimeSpan.FromSeconds(40), "the video never became 1080p");
+
+		// Act
+		session.ReopenWithAudioTrack(1);
+		await session.PlayFromStartAsync();
+
+		// Assert
+		await session.PlayUntilDecodedHeightAsync(height => height is 1080, TimeSpan.FromSeconds(5), "the video is not 1080p with the other audio track");
 	}
 
 	static async Task AnotherAudioTrack_PlaysOnFromTheSamePosition(PlaybackSession session)

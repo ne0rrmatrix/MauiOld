@@ -20,33 +20,24 @@ enum PlayReadyNativeState
 /// segment addressing (see <see cref="DashManifest"/>) plus the license server the license challenge is POSTed to.</summary>
 sealed record PlayReadyOpenRequest
 {
-	public required string InitUrl { get; init; }
-	public required string SegmentBaseUrl { get; init; }
-	public required string SegmentPrefix { get; init; }
-	public required string SegmentSuffix { get; init; }
-	public required int StartNumber { get; init; }
+	/// <summary>The qualities of the video, in ascending order, with the same segments.</summary>
+	public required IReadOnlyList<DashTrack> VideoTracks { get; init; }
+
+	/// <summary>Which of <see cref="VideoTracks"/> opens.</summary>
+	public int VideoTrackIndex { get; init; }
+
+	/// <summary>The number of segments to play: all of them, unless a test plays less.</summary>
 	public required int SegmentCount { get; init; }
 
 	/// <summary>The presentation duration from the manifest, <see cref="TimeSpan.Zero"/> when it has none.</summary>
 	public TimeSpan Duration { get; init; }
 
-	public string? AudioInitUrl { get; init; }
-	public string? AudioSegmentBaseUrl { get; init; }
-	public string? AudioSegmentPrefix { get; init; }
-	public string? AudioSegmentSuffix { get; init; }
+	/// <summary>The sound, or <see langword="null"/> for video without sound.</summary>
+	public DashTrack? AudioTrack { get; init; }
 
 	public required Uri LicenseServerUrl { get; init; }
 	public IDictionary<string, string> LicenseRequestHeaders { get; init; } = new Dictionary<string, string>();
 	public IDictionary<string, string> SegmentRequestHeaders { get; init; } = new Dictionary<string, string>();
-
-	/// <summary>The same request with the sound of <paramref name="audioTrack"/>.</summary>
-	public PlayReadyOpenRequest WithAudioTrack(DashTrack audioTrack) => this with
-	{
-		AudioInitUrl = audioTrack.InitUrl.ToString(),
-		AudioSegmentBaseUrl = audioTrack.SegmentBaseUrl,
-		AudioSegmentPrefix = audioTrack.SegmentPrefix,
-		AudioSegmentSuffix = audioTrack.SegmentSuffix,
-	};
 }
 
 /// <summary>Blittable mirror of the native <c>CtmPlayReadySnapshot</c>. Field order and types must match exactly —
@@ -65,6 +56,21 @@ struct PlayReadyNativeSnapshot
 	public ulong SeekAppliedSeq;
 	public ulong VolumeAppliedSeq;
 	public ulong RateAppliedSeq;
+}
+
+/// <summary>Blittable mirror of the native <c>CtmPlayReadySnapshotV2</c>: the snapshot, and what <see cref="VideoQualitySelector"/> needs.</summary>
+[StructLayout(LayoutKind.Sequential)]
+struct PlayReadyNativeQualitySnapshot
+{
+	public uint StructSize;
+	public PlayReadyNativeSnapshot Snapshot;
+	public ulong DownloadedBytes;
+	public long BufferedMs;
+	public int VideoTrackIndex;
+	public ulong VideoTrackAppliedSeq;
+	public ulong DownloadMs;
+	public int DecodedWidth;
+	public int DecodedHeight;
 }
 
 /// <summary>
@@ -163,16 +169,18 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 	{
 		var openRequest = request ?? throw new InvalidOperationException($"{nameof(RunNative)} started without a request.");
 
-		var initUrl = Marshal.StringToHGlobalUni(openRequest.InitUrl);
-		var segBase = Marshal.StringToHGlobalUni(openRequest.SegmentBaseUrl);
-		var segPrefix = Marshal.StringToHGlobalUni(openRequest.SegmentPrefix);
-		var segSuffix = Marshal.StringToHGlobalUni(openRequest.SegmentSuffix);
+		var video = openRequest.VideoTracks[openRequest.VideoTrackIndex];
+		var bestVideo = openRequest.VideoTracks[^1];
+		var initUrl = Marshal.StringToHGlobalUni(video.InitUrl.ToString());
+		var segBase = Marshal.StringToHGlobalUni(video.SegmentBaseUrl);
+		var segPrefix = Marshal.StringToHGlobalUni(video.SegmentPrefix);
+		var segSuffix = Marshal.StringToHGlobalUni(video.SegmentSuffix);
 		var licUrl = Marshal.StringToHGlobalUni(openRequest.LicenseServerUrl.AbsoluteUri);
 		var headers = Marshal.StringToHGlobalUni(FormatHeaderLines(openRequest.SegmentRequestHeaders));
-		var audioInit = Marshal.StringToHGlobalUni(openRequest.AudioInitUrl);
-		var audioBase = Marshal.StringToHGlobalUni(openRequest.AudioSegmentBaseUrl);
-		var audioPrefix = Marshal.StringToHGlobalUni(openRequest.AudioSegmentPrefix);
-		var audioSuffix = Marshal.StringToHGlobalUni(openRequest.AudioSegmentSuffix);
+		var audioInit = Marshal.StringToHGlobalUni(openRequest.AudioTrack?.InitUrl.ToString());
+		var audioBase = Marshal.StringToHGlobalUni(openRequest.AudioTrack?.SegmentBaseUrl);
+		var audioPrefix = Marshal.StringToHGlobalUni(openRequest.AudioTrack?.SegmentPrefix);
+		var audioSuffix = Marshal.StringToHGlobalUni(openRequest.AudioTrack?.SegmentSuffix);
 
 		var self = GCHandle.Alloc(this);
 		try
@@ -185,7 +193,7 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 				SegmentBaseUrl = segBase,
 				SegmentPrefix = segPrefix,
 				SegmentSuffix = segSuffix,
-				StartNumber = openRequest.StartNumber,
+				StartNumber = video.StartNumber,
 				SegmentCount = openRequest.SegmentCount,
 				Pssh = 0,
 				PsshLen = 0,
@@ -198,6 +206,9 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 				AudioSegmentSuffix = audioSuffix,
 				DurationMs = (long)openRequest.Duration.TotalMilliseconds,
 				SessionId = sessionId,
+				VideoTrackIndex = openRequest.VideoTrackIndex,
+				SurfaceWidth = bestVideo.Width,
+				SurfaceHeight = bestVideo.Height,
 			};
 
 			var callback = (nint)(delegate* unmanaged[Stdcall]<nint, byte*, int, char*, delegate* unmanaged[Stdcall]<nint, byte*, int, void>, nint, int>)&LicenseThunk;
@@ -396,6 +407,35 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 		}
 	}
 
+	/// <summary>
+	/// Asks the native session to play another of the <see cref="PlayReadyOpenRequest.VideoTracks"/>. It plays what is buffered first when
+	/// <paramref name="keepsBuffer"/> is set, and otherwise replaces most of that. Returns the sequence number of the request, which
+	/// <see cref="PlayReadyNativeQualitySnapshot.VideoTrackAppliedSeq"/> reaches once the switch is made or refused.
+	/// </summary>
+	public ulong SelectVideoTrack(int index, bool keepsBuffer)
+	{
+		var openRequest = request ?? throw new InvalidOperationException("The player has not started.");
+		var track = openRequest.VideoTracks[index];
+		return Native.CtmPlayReadySelectVideoRepresentation(index, track.InitUrl.ToString(), track.SegmentBaseUrl, track.SegmentPrefix, track.SegmentSuffix, keepsBuffer ? 1 : 0);
+	}
+
+	/// <summary>Reads what <see cref="VideoQualitySelector"/> needs, under the same conditions as <see cref="TryGetSnapshot"/>.</summary>
+	public bool TryGetQualitySnapshot(out PlayReadyNativeQualitySnapshot snapshot)
+	{
+		snapshot = default;
+		try
+		{
+			return startupError is null
+				&& Native.CtmPlayReadyGetSessionId() == sessionId
+				&& Native.CtmPlayReadyGetSnapshotV2(out snapshot, (uint)sizeof(PlayReadyNativeQualitySnapshot)) >= 0
+				&& Native.CtmPlayReadyGetSessionId() == sessionId;
+		}
+		catch (DllNotFoundException)
+		{
+			return false;
+		}
+	}
+
 	static void TryInvoke(Action nativeCall)
 	{
 		try
@@ -469,6 +509,9 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 		public int PersistentLicense;
 		public long DurationMs;
 		public ulong SessionId;
+		public int VideoTrackIndex;
+		public int SurfaceWidth;
+		public int SurfaceHeight;
 	}
 
 	static partial class Native
@@ -478,6 +521,12 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 
 		[LibraryImport(nativeLibraryName)]
 		internal static partial int CtmPlayReadyGetSnapshot(out PlayReadyNativeSnapshot value);
+
+		[LibraryImport(nativeLibraryName)]
+		internal static partial int CtmPlayReadyGetSnapshotV2(out PlayReadyNativeQualitySnapshot value, uint size);
+
+		[LibraryImport(nativeLibraryName, StringMarshalling = StringMarshalling.Utf16)]
+		internal static partial ulong CtmPlayReadySelectVideoRepresentation(int index, string initUrl, string segmentBaseUrl, string segmentPrefix, string segmentSuffix, int keepsBuffer);
 
 		[LibraryImport(nativeLibraryName)]
 		internal static partial ulong CtmPlayReadyPlay();

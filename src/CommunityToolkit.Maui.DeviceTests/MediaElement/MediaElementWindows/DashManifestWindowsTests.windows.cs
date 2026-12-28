@@ -67,12 +67,12 @@ public class DashManifestWindowsTests
 		// Assert
 		Assert.Equal(TimeSpan.FromSeconds(90.5), parsed.Duration);
 
-		Assert.Equal(new Uri("https://cdn.example/movies/42/v-low/init.mp4"), parsed.Video.InitUrl);
-		Assert.Equal("https://cdn.example/movies/42/", parsed.Video.SegmentBaseUrl);
-		Assert.Equal("v-low/", parsed.Video.SegmentPrefix);
-		Assert.Equal(".m4s", parsed.Video.SegmentSuffix);
-		Assert.Equal(1, parsed.Video.StartNumber);
-		Assert.Equal(23, parsed.Video.SegmentCount);
+		Assert.Equal(new Uri("https://cdn.example/movies/42/v-low/init.mp4"), parsed.VideoTracks[0].InitUrl);
+		Assert.Equal("https://cdn.example/movies/42/", parsed.VideoTracks[0].SegmentBaseUrl);
+		Assert.Equal("v-low/", parsed.VideoTracks[0].SegmentPrefix);
+		Assert.Equal(".m4s", parsed.VideoTracks[0].SegmentSuffix);
+		Assert.Equal(1, parsed.VideoTracks[0].StartNumber);
+		Assert.Equal(23, parsed.VideoTracks[0].SegmentCount);
 
 		var audio = Assert.Single(parsed.AudioTracks);
 		Assert.Equal(new Uri("https://cdn.example/movies/42/audio/128000/init.mp4"), audio.InitUrl);
@@ -107,9 +107,9 @@ public class DashManifestWindowsTests
 		var parsed = await LoadAsync(manifest);
 
 		// Assert
-		Assert.Equal(5, parsed.Video.SegmentCount);
-		Assert.Equal(5, parsed.Video.StartNumber);
-		Assert.Equal("chunk_", parsed.Video.SegmentPrefix);
+		Assert.Equal(5, parsed.VideoTracks[0].SegmentCount);
+		Assert.Equal(5, parsed.VideoTracks[0].StartNumber);
+		Assert.Equal("chunk_", parsed.VideoTracks[0].SegmentPrefix);
 		Assert.Empty(parsed.AudioTracks);
 	}
 
@@ -136,9 +136,9 @@ public class DashManifestWindowsTests
 		var parsed = await LoadAsync(manifest);
 
 		// Assert
-		Assert.Equal(new Uri("https://segments.example/root/period1/video/init.mp4"), parsed.Video.InitUrl);
-		Assert.Equal("https://segments.example/root/period1/video/", parsed.Video.SegmentBaseUrl);
-		Assert.Equal(2, parsed.Video.SegmentCount);
+		Assert.Equal(new Uri("https://segments.example/root/period1/video/init.mp4"), parsed.VideoTracks[0].InitUrl);
+		Assert.Equal("https://segments.example/root/period1/video/", parsed.VideoTracks[0].SegmentBaseUrl);
+		Assert.Equal(2, parsed.VideoTracks[0].SegmentCount);
 	}
 
 	[Theory]
@@ -192,6 +192,36 @@ public class DashManifestWindowsTests
 	}
 
 	[Fact]
+	public async Task TheVideoTracksAreTheQualitiesWithTheSameSegmentsFromTheLowestToTheHighest()
+	{
+		// Arrange
+		const string manifest = """
+			<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S">
+			  <Period>
+			    <AdaptationSet contentType="video" codecs="avc1.640028">
+			      <SegmentTemplate duration="4" initialization="$RepresentationID$.mp4" media="$Number$.m4s" />
+			      <Representation id="1080" bandwidth="4000000" width="1920" height="1080" />
+			      <Representation id="288" bandwidth="400000" width="512" height="288" />
+			      <Representation id="720" bandwidth="2000000" width="1280" height="720" />
+			      <Representation id="other-segments" bandwidth="3000000"><SegmentTemplate duration="2" initialization="i.mp4" media="$Number$.m4s" /></Representation>
+			      <Representation id="time" bandwidth="3500000"><SegmentTemplate duration="4" initialization="i.mp4" media="$Time$.m4s" /></Representation>
+			    </AdaptationSet>
+			    <AdaptationSet contentType="video" codecs="avc1.640028">
+			      <SegmentTemplate duration="4" initialization="$RepresentationID$.mp4" media="$Number$.m4s" />
+			      <Representation id="other-camera" bandwidth="1000000" width="1920" height="1080" />
+			    </AdaptationSet>
+			  </Period>
+			</MPD>
+			""";
+
+		// Act
+		var parsed = await LoadAsync(manifest);
+
+		// Assert
+		Assert.Equal([(400000, 512, 288), (2000000, 1280, 720), (4000000, 1920, 1080)], parsed.VideoTracks.Select(t => (t.Bandwidth, t.Width, t.Height)));
+	}
+
+	[Fact]
 	public async Task TheVideoThatCanPlayIsChosenAmongTheOthers()
 	{
 		// Arrange
@@ -212,7 +242,7 @@ public class DashManifestWindowsTests
 		var parsed = await LoadAsync(manifest);
 
 		// Assert
-		Assert.Equal(new Uri("https://cdn.example/movies/42/low.mp4"), parsed.Video.InitUrl);
+		Assert.Equal(new Uri("https://cdn.example/movies/42/low.mp4"), parsed.VideoTracks[0].InitUrl);
 	}
 
 	[Fact]

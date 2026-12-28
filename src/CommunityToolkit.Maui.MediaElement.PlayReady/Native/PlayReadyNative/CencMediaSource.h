@@ -397,6 +397,7 @@ struct Sample
     uint64_t durTicks = 0;
     bool keyframe = false;
     bool encrypted = false;
+    std::shared_ptr<const struct InitInfo> newFormat;   // set on the first sample of another representation of the video
 };
 
 // Media Foundation's H.264 decoder consumes Annex-B access units (start-code-prefixed NALs), while ISO BMFF stores
@@ -735,6 +736,7 @@ struct CencMediaStream : winrt::implements<CencMediaStream, IMFMediaStream>
             if (!m_eos) { m_eos = true; m_queue->QueueEventParamVar(MEEndOfStream, GUID_NULL, S_OK, nullptr); NotifySourceEnded(); }
             return S_OK;
         }
+        if (m_samples[m_next].newFormat) AnnounceFormatLocked(*m_samples[m_next].newFormat);
         winrt::com_ptr<IMFSample> sample;
         HRESULT hr = MakeSample(m_samples[m_next], sample.put());
         if (FAILED(hr)) return hr;
@@ -870,8 +872,21 @@ struct CencMediaStream : winrt::implements<CencMediaStream, IMFMediaStream>
         ReleaseStarvedLocked();
     }
 
-    /// Splice the target representation's segment into the timeline at ITS OWN presentation time, then announce the new
-    /// H.264 geometry. The feeder calls this at a segment boundary at-or-after the playhead, so everything between the
+    /// The protected wrapper remains the same stream type: update its display and configuration attributes, and publish the
+    /// standard format-change event right before the first sample that has the format. That sample also carries the new
+    /// SPS/PPS, which is the decoder-authoritative configuration for H.264 dynamic resolution changes.
+    void AnnounceFormatLocked(const cenc::InitInfo& info)
+    {
+        winrt::com_ptr<IMFMediaTypeHandler> handler;
+        winrt::com_ptr<IMFMediaType> current;
+        if (!m_sd || FAILED(m_sd->GetMediaTypeHandler(handler.put())) || FAILED(handler->GetCurrentMediaType(current.put()))) return;
+        MFSetAttributeSize(current.get(), MF_MT_FRAME_SIZE, info.width, info.height);
+        if (!info.spspps.empty())
+            current->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER, info.spspps.data(), (UINT32)info.spspps.size());
+        m_queue->QueueEventParamUnk(MEStreamFormatChanged, GUID_NULL, S_OK, current.get());
+    }
+
+    /// Splice the target representation's segment into the timeline at ITS OWN presentation time. The feeder calls this at a segment boundary at-or-after the playhead, so everything between the
     /// playhead and the splice point stays in the OLD representation and the timeline remains contiguous. (Erasing from
     /// m_next unconditionally — what this used to do — deleted every buffered sample under the playhead and refilled
     /// from the feeder's stale cursor, which is what punched a multi-second hole in the video while audio kept running:
@@ -880,6 +895,7 @@ struct CencMediaStream : winrt::implements<CencMediaStream, IMFMediaStream>
     {
         std::lock_guard<std::mutex> g(m_mx);
         if (m_shutdown || nextInfo.kind != cenc::TrackKind::Video || replacement.empty()) return;
+        replacement.front().newFormat = std::make_shared<const cenc::InitInfo>(nextInfo);
         const size_t at = SpliceLocked(std::move(replacement));
         m_info = nextInfo;
         // Only the sample delivered NEXT may be flagged discontinuous. When the splice lands ahead of the playhead the
@@ -888,19 +904,6 @@ struct CencMediaStream : winrt::implements<CencMediaStream, IMFMediaStream>
         if (at <= m_next) m_discontinuity = true;
         m_complete = false;
 
-        // The protected wrapper remains the same stream type; update its display/config attributes and publish the
-        // standard format-change event. The first replacement access unit also carries the new SPS/PPS, which is the
-        // decoder-authoritative configuration for H.264 dynamic resolution changes.
-        winrt::com_ptr<IMFMediaTypeHandler> handler;
-        winrt::com_ptr<IMFMediaType> current;
-        if (m_sd && SUCCEEDED(m_sd->GetMediaTypeHandler(handler.put())) && handler &&
-            SUCCEEDED(handler->GetCurrentMediaType(current.put())) && current)
-        {
-            MFSetAttributeSize(current.get(), MF_MT_FRAME_SIZE, nextInfo.width, nextInfo.height);
-            if (!nextInfo.spspps.empty())
-                current->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER, nextInfo.spspps.data(), (UINT32)nextInfo.spspps.size());
-            m_queue->QueueEventParamUnk(MEStreamFormatChanged, GUID_NULL, S_OK, current.get());
-        }
         ReleaseStarvedLocked();
     }
 

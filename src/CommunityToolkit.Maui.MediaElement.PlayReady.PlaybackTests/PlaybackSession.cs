@@ -5,13 +5,15 @@ sealed partial class PlaybackSession : IDisposable
 {
 	readonly PlayReadyOpenRequest openRequest;
 	readonly IReadOnlyList<DashTrack> audioTracks;
+	readonly AdaptiveVideoQuality videoQuality;
 
 	PlaybackSession(SegmentProxy proxy, PlayReadyOpenRequest openRequest, IReadOnlyList<DashTrack> audioTracks, TimeSpan duration, int firstNumber, int lastNumber)
 	{
 		Proxy = proxy;
 		this.openRequest = openRequest;
 		this.audioTracks = audioTracks;
-		Player = Open(audioTracks.Count > 0 ? openRequest.WithAudioTrack(audioTracks[0]) : openRequest);
+		videoQuality = new AdaptiveVideoQuality(openRequest.VideoTracks);
+		Player = Open(openRequest with { AudioTrack = audioTracks.FirstOrDefault() });
 		Duration = duration;
 		FirstNumber = firstNumber;
 		LastNumber = lastNumber;
@@ -31,30 +33,27 @@ sealed partial class PlaybackSession : IDisposable
 
 	public TimeSpan Position => Player.TryGetSnapshot(out var snapshot) ? TimeSpan.FromMilliseconds(snapshot.PositionMs) : TimeSpan.Zero;
 
-	public static async Task<PlaybackSession> OpenAsync(SegmentProxy proxy, int? segmentLimit)
+	public static async Task<PlaybackSession> OpenAsync(SegmentProxy proxy, int? segmentLimit, bool opensBestQuality)
 	{
 		using var http = new HttpClient();
 		var manifest = await DashManifest.LoadAsync(new Uri(proxy.BaseUrl + "manifest.mpd"), http, CancellationToken.None);
-		var segmentCount = segmentLimit ?? manifest.Video.SegmentCount;
+		var segmentCount = segmentLimit ?? manifest.VideoTracks[0].SegmentCount;
 		var duration = segmentLimit is int limit
-			? TimeSpan.FromMilliseconds(manifest.Duration.TotalMilliseconds / manifest.Video.SegmentCount * limit)
+			? TimeSpan.FromMilliseconds(manifest.Duration.TotalMilliseconds / manifest.VideoTracks[0].SegmentCount * limit)
 			: manifest.Duration;
 
 		var openRequest = new PlayReadyOpenRequest
 		{
-			InitUrl = manifest.Video.InitUrl.ToString(),
-			SegmentBaseUrl = manifest.Video.SegmentBaseUrl,
-			SegmentPrefix = manifest.Video.SegmentPrefix,
-			SegmentSuffix = manifest.Video.SegmentSuffix,
-			StartNumber = manifest.Video.StartNumber,
+			VideoTracks = manifest.VideoTracks,
+			VideoTrackIndex = opensBestQuality ? manifest.VideoTracks.Count - 1 : 0,
 			SegmentCount = segmentCount,
 			Duration = duration,
 			LicenseServerUrl = proxy.Vector.LicenseServerUrl,
 			LicenseRequestHeaders = proxy.Vector.LicenseRequestHeaders.ToDictionary(),
 		};
 
-		Console.WriteLine($"  manifest: {duration.TotalSeconds:F2} s, {segmentCount} segments, video {manifest.Video.SegmentPrefix}*, audio {string.Join(", ", manifest.AudioTracks.Select(t => t.SegmentPrefix + "*"))}");
-		return new PlaybackSession(proxy, openRequest, manifest.AudioTracks, duration, manifest.Video.StartNumber, manifest.Video.StartNumber + segmentCount - 1);
+		Console.WriteLine($"  manifest: {duration.TotalSeconds:F2} s, {segmentCount} segments, video {manifest.VideoTracks[0].SegmentPrefix}*, audio {string.Join(", ", manifest.AudioTracks.Select(t => t.SegmentPrefix + "*"))}");
+		return new PlaybackSession(proxy, openRequest, manifest.AudioTracks, duration, manifest.VideoTracks[0].StartNumber, manifest.VideoTracks[0].StartNumber + segmentCount - 1);
 	}
 
 	static PlayReadyNativePlayer Open(PlayReadyOpenRequest openRequest)
@@ -68,7 +67,8 @@ sealed partial class PlaybackSession : IDisposable
 	public void ReopenWithAudioTrack(int index)
 	{
 		Player.Dispose();
-		Player = Open(openRequest.WithAudioTrack(audioTracks[index]));
+		videoQuality.ForgetRequest();
+		Player = Open(openRequest with { AudioTrack = audioTracks[index], VideoTrackIndex = videoQuality.CurrentIndex });
 	}
 
 	public static void AssertTrue(bool condition, string failureMessage)
@@ -121,6 +121,45 @@ sealed partial class PlaybackSession : IDisposable
 		}
 
 		throw new TimeoutException(failureMessage);
+	}
+
+	/// <summary>
+	/// Plays on with a quality that adapts to the connection, as PlayReadyMediaPlayer does, until the height of the decoded video satisfies
+	/// <paramref name="isReached"/>, and then for 5 s more. Throws if the video stands still meanwhile: when
+	/// its buffer runs dry, because the position can move on with the sound.
+	/// </summary>
+	public async Task PlayUntilDecodedHeightAsync(Func<int, bool> isReached, TimeSpan timeout, string failureMessage)
+	{
+		var lowestBufferedMs = long.MaxValue;
+		var decodedHeight = 0;
+		var deadline = Environment.TickCount64 + (long)timeout.TotalMilliseconds;
+		long? reachedTickCount = null;
+		while (reachedTickCount is null || Environment.TickCount64 < reachedTickCount + 5_000)
+		{
+			AssertTrue(reachedTickCount is not null || Environment.TickCount64 < deadline, $"{failureMessage} (it is {decodedHeight} pixels high)");
+			videoQuality.Update(Player);
+			if (Player.TryGetQualitySnapshot(out var snapshot))
+			{
+				AssertTrue(snapshot.Snapshot.State is not (int)PlayReadyNativeState.Error, $"the session failed: 0x{snapshot.Snapshot.ErrorHr:X8} {Player.LastLicenseError}");
+				if (snapshot.DecodedHeight != decodedHeight)
+				{
+					decodedHeight = snapshot.DecodedHeight;
+					Console.WriteLine($"  {snapshot.DecodedWidth}x{decodedHeight} at {snapshot.Snapshot.PositionMs} ms, {snapshot.BufferedMs} ms buffered, surface {snapshot.Snapshot.Width}x{snapshot.Snapshot.Height}");
+				}
+
+				lowestBufferedMs = Math.Min(lowestBufferedMs, snapshot.BufferedMs);
+				AssertTrue(lowestBufferedMs > 0, $"the video stood still at {snapshot.Snapshot.PositionMs} ms: nothing was buffered");
+				if (reachedTickCount is null && isReached(decodedHeight))
+				{
+					reachedTickCount = Environment.TickCount64;
+				}
+			}
+
+			await Task.Delay(100);
+		}
+
+		Console.WriteLine($"  the buffer never held less than {lowestBufferedMs} ms");
+		AssertTrue(isReached(decodedHeight), $"the quality did not stay: the video is {decodedHeight} pixels high");
 	}
 
 	/// <summary>Waits until the session fails, and returns its error code.</summary>

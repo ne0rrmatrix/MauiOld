@@ -48,6 +48,9 @@ sealed partial class SegmentProxy : IAsyncDisposable
 
 	public int AudioDelayFromNumber { get; set; } = 5;
 
+	/// <summary>The speed of the connection that the player sees, or <see langword="null"/> for as fast as it goes.</summary>
+	public int? BitsPerSecond { get; set; }
+
 	public long NowMs => clock.ElapsedMilliseconds;
 
 	public IReadOnlyList<SegmentEvent> GetSegmentEvents() => [.. events];
@@ -129,7 +132,7 @@ sealed partial class SegmentProxy : IAsyncDisposable
 			{
 				context.Response.ContentType = name.EndsWith(".mpd", StringComparison.Ordinal) ? "application/dash+xml" : "video/mp4";
 				context.Response.ContentLength64 = body.Length;
-				await context.Response.OutputStream.WriteAsync(body, stopping.Token);
+				await WriteBodyAsync(context.Response.OutputStream, body);
 			}
 
 			context.Response.Close();
@@ -153,6 +156,26 @@ sealed partial class SegmentProxy : IAsyncDisposable
 			catch (Exception)
 			{
 				// Already gone
+			}
+		}
+	}
+
+	async Task WriteBodyAsync(Stream output, byte[] body)
+	{
+		const int chunkSize = 8 * 1024;
+		var dueMs = (double)NowMs;
+		for (var offset = 0; offset < body.Length; offset += chunkSize)
+		{
+			var chunk = body.AsMemory(offset, Math.Min(chunkSize, body.Length - offset));
+			await output.WriteAsync(chunk, stopping.Token);
+			if (BitsPerSecond is int bitsPerSecond)
+			{
+				await output.FlushAsync(stopping.Token);
+				dueMs = Math.Max(dueMs, NowMs - 100) + chunk.Length * 8000d / bitsPerSecond;
+				if (dueMs > NowMs)
+				{
+					await Task.Delay(TimeSpan.FromMilliseconds(dueMs - NowMs), stopping.Token);
+				}
 			}
 		}
 	}

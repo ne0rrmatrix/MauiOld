@@ -107,6 +107,7 @@ static std::atomic<uint64_t> g_desktopBytesDownloaded{0};
 static std::atomic<uint64_t> g_desktopDownloadElapsedMs{0};
 static std::atomic<int64_t>  g_desktopForwardBufferedMs{0};
 static std::atomic<int32_t>  g_desktopActiveVideoRepresentation{-1};
+static std::atomic<int32_t>  g_desktopDecodedWidth{0}, g_desktopDecodedHeight{0};
 
 // Adaptive-bitrate telemetry. V2 is a separate export: extending the original snapshot in place would make a newer
 // DLL overwrite an older caller's smaller buffer. Every field is copied only when the caller-provided size contains it.
@@ -119,6 +120,8 @@ struct CtmPlayReadySnapshotV2
     int32_t activeVideoRepresentation;
     uint64_t representationAppliedSeq;
     uint64_t downloadElapsedMs;
+    int32_t decodedWidth;    // the size of the video that is shown now: `legacy` has the size of the surface
+    int32_t decodedHeight;
 };
 
 #define CTM_SNAPSHOT_HAS(value, size, field) \
@@ -129,10 +132,12 @@ struct CtmVideoSwitchRequest
 {
     int32_t index = -1;
     std::wstring initUrl, segmentBaseUrl, segmentPrefix, segmentSuffix;
+    bool keepsBuffer = false;
 };
 static std::mutex            g_videoSwitchMx;
 static CtmVideoSwitchRequest  g_videoSwitch;
 static std::atomic<uint64_t> g_videoSwitchRequestSeq{0}, g_videoSwitchAppliedSeq{0};
+static std::atomic<bool>     g_videoSwitchKeepsBuffer{false};   // of the newest request
 
 // ── Open ABI ───────────────────────────────────────────────────────────────────────────────────────────────────────
 // The managed side hands native a SOURCE DESCRIPTOR (a DASH init + numbered-segment URL template for video and,
@@ -176,6 +181,11 @@ struct CtmPlayReadyOpenDesc
     // segments), and the caller's session id (CtmPlayReadyStopSession, CtmPlayReadyGetSessionId; 0 => none).
     int64_t        durationMs;
     uint64_t       sessionId;
+    // ABI-appended: which of the caller's video representations opens, and the size of the surface: the size of the best
+    // representation, because the surface keeps its size when the video switches (0 => the size of the one that opens).
+    int32_t        videoRepresentation;
+    int32_t        surfaceWidth;
+    int32_t        surfaceHeight;
 };
 
 // An ABI-appended field is present iff the caller's struct is large enough to CONTAIN it. A `structSize >= sizeof(whole
@@ -191,6 +201,7 @@ static int                g_openStartNumber = 1, g_openSegCount = 6, g_openSegSt
 static std::vector<uint8_t> g_openPssh;
 static bool                g_openPersistentLicense = false;
 static int64_t             g_openDurationMs = 0;
+static int                 g_openSurfaceWidth = 0, g_openSurfaceHeight = 0;
 static CtmLicenseCallback  g_licenseCallback = nullptr;
 static void*              g_licenseCtx = nullptr;
 static std::wstring       g_kidHex;   // hex of the content KID (parsed from init), passed to the license callback
@@ -672,7 +683,7 @@ static IMFContentDecryptionModule* CreateAndPrepareCdm(const wchar_t* keySystem,
         { PROPERTYKEY k = MF_CONTENTDECRYPTIONMODULE_STOREPATH; PROPVARIANT sp; InitPropVariantFromString(storePath.c_str(), &sp); cdmProps->SetValue(k, sp); PropVariantClear(&sp); }
         hr = cdmAccess->CreateContentDecryptionModule(cdmProps, &cdm);
         cdmProps->Release();
-        if (FAILED(hr) || !cdm) { LogLine("[cdm] CreateContentDecryptionModule failed hr=" + HrText(hr)); cdm = nullptr; break; }
+        if (FAILED(hr) || !cdm) { LogLine("[cdm] CreateContentDecryptionModule failed hr=" + HrText(hr)); SurfaceSessionError(FAILED(hr) ? hr : E_FAIL); cdm = nullptr; break; }
 
         // SetPMPHostApp is required before GenerateRequest / protected decode.
         IMFGetService* svc = nullptr;
@@ -820,7 +831,8 @@ static WWH::HttpClient& SessionHttpClient()
 static constexpr uint64_t kMaxDownloadBytes = 256ULL * 1024 * 1024;
 
 // Synchronous HTTP GET -> bytes. `mediaSegment` counts the transfer in the adaptive-bitrate telemetry (body bytes and
-// body transfer time only: connect, TLS and time-to-first-byte are round-trip time, not throughput). `cancel`, when
+// body transfer time only: connect, TLS and time-to-first-byte are round-trip time, not throughput), while it runs, so that
+// a connection that becomes slow shows before a large segment has arrived. `cancel`, when
 // supplied, is polled while the request is in flight so a seek or a shutdown does not wait out a whole segment.
 static std::vector<uint8_t> HttpGetBytes(const std::wstring& url, int& status, const std::wstring& extraHeaders = L"",
                                          bool mediaSegment = false, const std::function<bool()>& cancel = nullptr)
@@ -862,8 +874,20 @@ static std::vector<uint8_t> HttpGetBytes(const std::wstring& url, int& status, c
         auto receivedBytes = std::make_shared<std::atomic<uint64_t>>(0);
         auto readOp = resp.Content().ReadAsBufferAsync();
         readOp.Progress([receivedBytes](auto&&, uint64_t bytes) { receivedBytes->store(bytes, std::memory_order_relaxed); });
+        uint64_t countedBytes = 0, countedMs = 0;
+        auto countTransfer = [&](uint64_t bytes, uint64_t elapsedMs)
+        {
+            if (!mediaSegment || status != 200 || bytes <= countedBytes) return;
+            g_desktopBytesDownloaded.fetch_add(bytes - countedBytes, std::memory_order_relaxed);
+            g_desktopDownloadElapsedMs.fetch_add(elapsedMs - countedMs, std::memory_order_relaxed);
+            countedBytes = bytes;
+            countedMs = elapsedMs;
+        };
+        constexpr uint64_t kCountIntervalMs = 250;
         while (readOp.Status() == winrt::Windows::Foundation::AsyncStatus::Started)
         {
+            const uint64_t elapsedMs = GetTickCount64() - bodyStartMs;
+            if (elapsedMs >= countedMs + kCountIntervalMs) countTransfer(receivedBytes->load(std::memory_order_relaxed), elapsedMs);
             if (cancel && cancel()) { readOp.Cancel(); status = -1; return {}; }
             if (receivedBytes->load(std::memory_order_relaxed) > kMaxDownloadBytes)
             {
@@ -879,11 +903,7 @@ static std::vector<uint8_t> HttpGetBytes(const std::wstring& url, int& status, c
 
         std::vector<uint8_t> out(buf.Length());
         if (buf.Length()) winrt::Windows::Storage::Streams::DataReader::FromBuffer(buf).ReadBytes(winrt::array_view<uint8_t>(out.data(), out.data() + out.size()));
-        if (mediaSegment && status == 200 && !out.empty())
-        {
-            g_desktopBytesDownloaded.fetch_add((uint64_t)out.size(), std::memory_order_relaxed);
-            g_desktopDownloadElapsedMs.fetch_add(std::max<uint64_t>(1, transferMs), std::memory_order_relaxed);
-        }
+        countTransfer((uint64_t)out.size(), std::max<uint64_t>(countedMs + 1, transferMs));
         return out;
     }
     catch (winrt::hresult_error const& e) { status = -(int)(uint32_t)e.code().value; return {}; }
@@ -941,23 +961,60 @@ struct CustomSourceEngineExtension : public IMFMediaEngineExtension
 
 // Requests a license in a session of `sessionType` and waits until its key is usable, the license is rejected or the
 // session stops. The session is kept in g_cdmSession, so that the key stays usable during decode.
+// PlayReady keeps its data in one store per folder. Processes that open it at the same moment fail in turn: the CDM is not
+// created, the license is not requested, or it is not stored. So they take turns from there until the key is usable, which
+// takes about a second. A process that does not get its turn goes on without it: most likely it works.
+struct DataStoreTurn
+{
+    HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Local\\CommunityToolkit.Maui.MediaElement.PlayReady.DataStore");
+    bool isOwned = false;
+    DataStoreTurn()
+    {
+        constexpr DWORD kPollMs = 50;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (mutex && !isOwned && !StopRequested() && std::chrono::steady_clock::now() < deadline)
+        {
+            // Abandoned: the process that had its turn has ended, and its turn with it
+            const DWORD result = WaitForSingleObject(mutex, kPollMs);
+            isOwned = result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
+            if (result == WAIT_FAILED) break;
+        }
+    }
+    void End()
+    {
+        if (isOwned) ReleaseMutex(mutex);
+        isOwned = false;
+        if (mutex) CloseHandle(mutex);
+        mutex = nullptr;
+    }
+    ~DataStoreTurn() { End(); }
+    DataStoreTurn(const DataStoreTurn&) = delete;
+    DataStoreTurn& operator=(const DataStoreTurn&) = delete;
+};
+
 static void RequestLicense(MF_MEDIAKEYSESSION_TYPE sessionType, const std::vector<uint8_t>& initData)
 {
-    CdmSessionCallbacks* cb = new CdmSessionCallbacks();
+    winrt::com_ptr<IMFContentDecryptionModuleSessionCallbacks> callbacks;
+    callbacks.attach(new CdmSessionCallbacks());
     IMFContentDecryptionModuleSession* session = nullptr;
-    HRESULT hr = g_emeCdm->CreateSession(sessionType, cb, &session);
-    if (FAILED(hr)) LogLine("[cdm] CreateSession failed hr=" + HrText(hr));
+    HRESULT hr = g_emeCdm->CreateSession(sessionType, callbacks.get(), &session);
     if (SUCCEEDED(hr) && session)
     {
         SetCdmSession(session);   // kept alive (not released here) so the key persists through decode
-        HRESULT hrg = session->GenerateRequest(L"cenc", initData.data(), (DWORD)initData.size());
-        if (FAILED(hrg)) LogLine("[cdm] GenerateRequest failed hr=" + HrText(hrg));
-        auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-        while (!g_cdmUsable && !StopRequested() && !g_sessionFailed.load(std::memory_order_acquire) &&
-               !g_isLicenseTypeRejected.load() && std::chrono::steady_clock::now() < dl)
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        hr = session->GenerateRequest(L"cenc", initData.data(), (DWORD)initData.size());
     }
-    cb->Release();
+    if (FAILED(hr))
+    {
+        // No license will arrive: the media fails now instead of waiting for one
+        LogLine("[cdm] the license could not be requested, hr=" + HrText(hr));
+        SurfaceSessionError(hr);
+        return;
+    }
+
+    auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (!g_cdmUsable && !StopRequested() && !g_sessionFailed.load(std::memory_order_acquire) &&
+           !g_isLicenseTypeRejected.load() && std::chrono::steady_clock::now() < dl)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
 }
 
 // Acquires the license into the CDM before playback (the custom source does not surface a PSSH for the engine's NeedKey,
@@ -1127,6 +1184,8 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
     if (FAILED(hr = dxgiMgr->ResetDevice((::IUnknown*)d3d, resetToken))) { LogLine("[cenc] IMFDXGIDeviceManager::ResetDevice failed hr=" + HrText(hr)); dxgiMgr->Release(); d3d->Release(); return false; }
 
     // ── 3. CDM + license (to USABLE) + protection manager. ─────────────────────────────────────────────────────────
+    DataStoreTurn dataStoreTurn;
+    if (StopRequested()) { dxgiMgr->Release(); d3d->Release(); return false; }
     g_emeCdm = CreateAndPrepareCdm(L"com.microsoft.playready.recommendation", storePath);
     if (!g_emeCdm) { LogLine("[cdm] PlayReady CDM could not be created"); dxgiMgr->Release(); d3d->Release(); return false; }
 
@@ -1137,6 +1196,7 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
     // late), but a rejected license, or a stop, ends the session here: publishing a surface would report the media as
     // playing over the error, and show nothing.
     DriveCdmLicenseProactive(initData);
+    dataStoreTurn.End();
     if (StopRequested() || g_sessionFailed.load(std::memory_order_acquire))
     {
         ReleaseCdmSession(); g_emeCdm->Release(); g_emeCdm = nullptr; dxgiMgr->Release(); d3d->Release(); return false;
@@ -1212,6 +1272,13 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
             auto cancelFetch = [&]() -> bool
             {
                 return aborting() || g_desktopSeekRequestSeq.load(std::memory_order_acquire) > servingSeek;
+            };
+            // The connection became too slow for the current representation. Finishing its segment could take longer than the
+            // buffer lasts, so the smaller one replaces it.
+            auto isDownSwitchPending = [&]() -> bool
+            {
+                return g_videoSwitchRequestSeq.load(std::memory_order_acquire) > seenSwitch &&
+                       g_videoSwitchKeepsBuffer.load(std::memory_order_acquire);
             };
             // A seek is "already buffered" only when BOTH tracks can serve it (video from a keyframe at or before the
             // target, audio from any sample) with contiguous coverage past it.
@@ -1338,15 +1405,15 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
                         nextInfo.kind == cenc::TrackKind::Video && nextInfo.timescale == info.timescale &&
                         memcmp(nextInfo.kid, info.kid, sizeof(info.kid)) == 0)
                     {
-                        // THE SWITCH BOUNDARY is at or before the segment the PLAYHEAD is in, never forward of it:
-                        // splicing ahead of the playhead would leave a hole in the video while audio and the clock run
-                        // on. CEIL, not floor: the splice lands at a boundary at or after the next undelivered sample, so
-                        // everything between the playhead and the splice stays continuous in the old representation.
-                        // And never past the feeder's own cursor, which is where the buffer ends.
+                        // THE SWITCH BOUNDARY. A switch that keeps the buffer continues at the feeder's own cursor, where
+                        // the buffer ends. Any other one replaces what is buffered, so that the better video shows soon, but
+                        // only from a segment some seconds after the next undelivered sample: the video in between plays
+                        // while the replacement downloads. CEIL, not floor, so that at least that much stays.
+                        constexpr uint64_t kKeptMs = 8000;
                         const int64_t nextTimeMs = videoStream->NextSampleTimeMs();
-                        int boundary = videoStream->Ahead() == 0
-                            ? i   // the buffer is drained: the feeder cursor IS the playhead
-                            : (int)(((uint64_t)std::max<int64_t>(nextTimeMs, 0) + segmentDurationMs - 1) / segmentDurationMs);
+                        int boundary = requestedRepresentation.keepsBuffer || videoStream->Ahead() == 0
+                            ? i
+                            : (int)(((uint64_t)std::max<int64_t>(nextTimeMs, 0) + kKeptMs + segmentDurationMs - 1) / segmentDurationMs);
                         i = std::clamp(boundary, 0, i);
                         requestedInfo = std::move(nextInfo);
                         switching = true;
@@ -1385,19 +1452,25 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
                     ? requestedRepresentation.segmentBaseUrl + requestedRepresentation.segmentPrefix +
                         std::to_wstring(num) + requestedRepresentation.segmentSuffix
                     : segBase + segPrefix + std::to_wstring(num) + segSuffix;
-                auto seg = HttpGetBytes(videoUrl, status, segHeaders, true, cancelFetch);
+                const std::function<bool()> cancelVideoFetch = [&]() -> bool
+                {
+                    return cancelFetch() || (!switching && !seeking && isDownSwitchPending());
+                };
+                auto seg = HttpGetBytes(videoUrl, status, segHeaders, true, cancelVideoFetch);
                 // A network blip or a busy CDN fails one request: retry it, after a growing pause, before giving up
                 for (int attempt = 1; !switching && (status != 200 || seg.empty()) && attempt <= kSegmentRetries &&
-                                      !cancelFetch(); attempt++)
+                                      !cancelVideoFetch(); attempt++)
                 {
-                    for (int waited = 0; waited < attempt * 1000 && !cancelFetch(); waited += 50)
+                    for (int waited = 0; waited < attempt * 1000 && !cancelVideoFetch(); waited += 50)
                         std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                    if (cancelFetch()) break;
-                    seg = HttpGetBytes(videoUrl, status, segHeaders, true, cancelFetch);
+                    if (cancelVideoFetch()) break;
+                    seg = HttpGetBytes(videoUrl, status, segHeaders, true, cancelVideoFetch);
                 }
                 if (aborting()) break;
                 // Cancelled mid-flight because a NEWER seek landed: drop this segment and let the loop top retarget.
                 if (g_desktopSeekRequestSeq.load(std::memory_order_acquire) > servingSeek) continue;
+                // Cancelled for a smaller representation, which the loop top now fetches instead
+                if (!switching && !seeking && (status != 200 || seg.empty()) && isDownSwitchPending()) continue;
                 if (switching && (status != 200 || seg.empty()))
                 {
                     LogLine("[cenc-feed] representation switch rejected: segment " + std::to_string(num) +
@@ -1612,6 +1685,8 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
     if ((notify->metadata || notify->canplay) && engineEx && !StopRequested() && !g_sessionFailed.load(std::memory_order_acquire))
     {
         engineEx->GetNativeVideoSize(&nvw, &nvh); if (!nvw) { nvw = info.width ? info.width : 1280; nvh = info.height ? info.height : 720; }
+        // Media Foundation scales the video to this size, also after a switch to another representation
+        if (g_openSurfaceWidth > 0 && g_openSurfaceHeight > 0) { nvw = (DWORD)g_openSurfaceWidth; nvh = (DWORD)g_openSurfaceHeight; }
         // MF only creates the windowless swap chain once UpdateVideoStream has given it a NON-ZERO destination
         // rectangle. An invalid handle with a SUCCEEDED (typically S_FALSE) hr means "not ready yet", never "done".
         RECT dst = { 0, 0, (LONG)nvw, (LONG)nvh }; MFARGB border = { 0, 0, 0, 255 };
@@ -1658,6 +1733,12 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
             }
             LONGLONG pts; engine->OnVideoStreamTick(&pts);
             engineEx->UpdateVideoStream(nullptr, nullptr, nullptr);
+            DWORD decodedWidth = 0, decodedHeight = 0;
+            if (SUCCEEDED(engineEx->GetNativeVideoSize(&decodedWidth, &decodedHeight)))
+            {
+                g_desktopDecodedWidth.store((int32_t)decodedWidth, std::memory_order_release);
+                g_desktopDecodedHeight.store((int32_t)decodedHeight, std::memory_order_release);
+            }
             // The seek gate, re-evaluated against the CURRENT buffer every tick. If the target already lies in both
             // tracks' buffers the gate opens here with no download, so SetCurrentTime fires on this tick instead of
             // waiting for the feeder. The feeder opens the same gate for a target it had to fetch. Media that the startup
@@ -1742,7 +1823,10 @@ extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyRunEx(const wchar_t* 
     g_desktopWidth.store(0); g_desktopHeight.store(0);
     g_desktopPositionMs.store(0); g_desktopDurationMs.store(0);
     g_desktopBytesDownloaded.store(0); g_desktopDownloadElapsedMs.store(0); g_desktopForwardBufferedMs.store(0);
-    g_desktopActiveVideoRepresentation.store(-1);
+    g_desktopActiveVideoRepresentation.store(desc && CTM_DESC_HAS(desc, videoRepresentation) ? desc->videoRepresentation : -1);
+    g_desktopDecodedWidth.store(0); g_desktopDecodedHeight.store(0);
+    // A switch that the previous session did not get to is not for this one
+    g_videoSwitchAppliedSeq.store(g_videoSwitchRequestSeq.load(std::memory_order_acquire), std::memory_order_release);
     g_desktopState.store(1, std::memory_order_release);
     // Published after the reset above: a snapshot with this id never shows the previous session's values
     g_activeSessionId.store(sessionId, std::memory_order_release);
@@ -1761,6 +1845,12 @@ extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyRunEx(const wchar_t* 
     g_openStartNumber = 1; g_openSegCount = 6; g_openSegStride = 1;
     g_openPersistentLicense = false;
     g_openDurationMs = 0;
+    g_openSurfaceWidth = g_openSurfaceHeight = 0;
+    if (CTM_DESC_HAS(desc, surfaceHeight))
+    {
+        g_openSurfaceWidth = desc->surfaceWidth;
+        g_openSurfaceHeight = desc->surfaceHeight;
+    }
     if (CTM_DESC_HAS(desc, durationMs) && desc->durationMs > 0) g_openDurationMs = desc->durationMs;
     if (desc->initUrl)          g_openInitUrl     = desc->initUrl;
     if (desc->segmentBaseUrl)   g_openSegBase     = desc->segmentBaseUrl;
@@ -1884,21 +1974,20 @@ extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyGetSnapshotV2(CtmPlay
         value->representationAppliedSeq = g_videoSwitchAppliedSeq.load(std::memory_order_acquire);
     if (CTM_SNAPSHOT_HAS(value, size, downloadElapsedMs))
         value->downloadElapsedMs = g_desktopDownloadElapsedMs.load(std::memory_order_acquire);
+    if (CTM_SNAPSHOT_HAS(value, size, decodedHeight))
+    {
+        value->decodedWidth = g_desktopDecodedWidth.load(std::memory_order_acquire);
+        value->decodedHeight = g_desktopDecodedHeight.load(std::memory_order_acquire);
+    }
     return S_OK;
 }
 
-extern "C" __declspec(dllexport) void __stdcall CtmPlayReadyResetAdaptive()
-{
-    std::lock_guard<std::mutex> lock(g_videoSwitchMx);
-    g_videoSwitch = {};
-    g_videoSwitchRequestSeq.store(0, std::memory_order_release);
-    g_videoSwitchAppliedSeq.store(0, std::memory_order_release);
-    g_desktopActiveVideoRepresentation.store(-1, std::memory_order_release);
-}
-
+// Asks for another representation of the video, with the same segments and key. `keepsBuffer` plays what is buffered first
+// (the connection became too slow); otherwise the new representation replaces it from a few seconds ahead. The returned
+// sequence appears in representationAppliedSeq when the switch was made or refused: activeVideoRepresentation tells which.
 extern "C" __declspec(dllexport) uint64_t __stdcall CtmPlayReadySelectVideoRepresentation(
     int32_t index, const wchar_t* initUrl, const wchar_t* segmentBaseUrl,
-    const wchar_t* segmentPrefix, const wchar_t* segmentSuffix)
+    const wchar_t* segmentPrefix, const wchar_t* segmentSuffix, int32_t keepsBuffer)
 {
     if (index < 0 || !initUrl || !*initUrl || !segmentBaseUrl || !segmentPrefix || !segmentSuffix) return 0;
     {
@@ -1908,6 +1997,8 @@ extern "C" __declspec(dllexport) uint64_t __stdcall CtmPlayReadySelectVideoRepre
         g_videoSwitch.segmentBaseUrl = segmentBaseUrl;
         g_videoSwitch.segmentPrefix = segmentPrefix;
         g_videoSwitch.segmentSuffix = segmentSuffix;
+        g_videoSwitch.keepsBuffer = keepsBuffer != 0;
+        g_videoSwitchKeepsBuffer.store(keepsBuffer != 0, std::memory_order_release);
     }
     return NextTransportSeq(g_videoSwitchRequestSeq);
 }

@@ -20,6 +20,14 @@ sealed class DashTrack
 	/// <summary>When each segment starts, in ascending order.</summary>
 	public required List<TimeSpan> SegmentStarts { get; init; }
 
+	/// <summary>The bits per second that the manifest states, or 0.</summary>
+	public int Bandwidth { get; init; }
+
+	/// <summary>The size of a video track that the manifest states, or 0.</summary>
+	public int Width { get; init; }
+
+	public int Height { get; init; }
+
 	/// <summary>The name of the track in the transport controls' menu.</summary>
 	public required string Label { get; init; }
 
@@ -44,7 +52,8 @@ sealed partial class DashManifest
 	const string numberToken = "$Number$";
 	const string trickModeSchemeUri = "http://dashif.org/guidelines/trickmode";
 
-	public required DashTrack Video { get; init; }
+	/// <summary>The qualities of the video, from the lowest bandwidth to the highest. The first one opens.</summary>
+	public required IReadOnlyList<DashTrack> VideoTracks { get; init; }
 
 	/// <summary>The audio tracks, of which the first plays unless the user selects another one. Empty for a manifest without audio (the video then plays without sound).</summary>
 	public IReadOnlyList<DashTrack> AudioTracks { get; init; } = [];
@@ -82,13 +91,11 @@ sealed partial class DashManifest
 
 		var adaptationSets = period.Elements(ns + "AdaptationSet").ToList();
 
-		var (videoSet, videoRep) = GetVideoRepresentations(adaptationSets, ns).MinBy(v => (int?)v.Representation.Attribute("bandwidth") ?? int.MaxValue);
-
 		var periodBase = ResolveBaseUrl(ResolveBaseUrl(mpdUri, root, ns), period, ns);
 
 		return new DashManifest
 		{
-			Video = BuildTrack("video", videoSet, videoRep, ns, periodBase, periodDuration),
+			VideoTracks = BuildVideoTracks(GetVideoRepresentations(adaptationSets, ns), ns, periodBase, periodDuration),
 			AudioTracks = [.. GetAudioSets(adaptationSets, ns)
 				.Select((a, index) => BuildTrack("audio", a.Set, a.Representation, ns, periodBase, periodDuration, index))],
 			CaptionTracks = [.. GetFirstRepresentations(adaptationSets, ns)
@@ -138,6 +145,20 @@ sealed partial class DashManifest
 		return cencRepresentations.Count > 0
 			? cencRepresentations
 			: throw new NotSupportedException("The video is encrypted with cbcs. Only cenc encryption is supported.");
+	}
+
+	// The player switches between the representations of one AdaptationSet, which show the same content, when their segments start at the same times
+	static List<DashTrack> BuildVideoTracks(List<(XElement Set, XElement Representation)> representations, XNamespace ns, Uri periodBase, TimeSpan periodDuration)
+	{
+		var ascending = representations.OrderBy(v => (int?)v.Representation.Attribute("bandwidth") ?? int.MaxValue).ToList();
+		var (firstSet, firstRepresentation) = ascending[0];
+		var first = BuildTrack("video", firstSet, firstRepresentation, ns, periodBase, periodDuration);
+
+		var others = ascending.Skip(1)
+			.Where(v => v.Set == firstSet && HasNumberedSegments(v.Set, v.Representation, ns))
+			.Select(v => BuildTrack("video", v.Set, v.Representation, ns, periodBase, periodDuration))
+			.Where(t => t.Bandwidth > first.Bandwidth && t.StartNumber == first.StartNumber && t.SegmentStarts.SequenceEqual(first.SegmentStarts));
+		return [first, .. others];
 	}
 
 	static bool IsEncryptedWithCbcs(XElement adaptationSet, XElement representation, XNamespace ns) =>
@@ -302,8 +323,13 @@ sealed partial class DashManifest
 			SegmentSuffix = mediaSuffix,
 			StartNumber = startNumber,
 			SegmentStarts = segmentStarts,
+			Bandwidth = (int?)representation.Attribute("bandwidth") ?? 0,
+			Width = GetSize("width"),
+			Height = GetSize("height"),
 			Label = GetLabel(adaptationSet, ns, trackIndex),
 		};
+
+		int GetSize(string attribute) => (int?)representation.Attribute(attribute) ?? (int?)adaptationSet.Attribute(attribute) ?? 0;
 	}
 
 	static string SubstituteRepresentationTokens(string template, XElement representation) => template
