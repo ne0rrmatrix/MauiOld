@@ -1,0 +1,141 @@
+using System.Buffers.Binary;
+using System.Net;
+using System.Text;
+using CommunityToolkit.Maui.PlayReady;
+
+namespace CommunityToolkit.Maui.DeviceTests;
+
+// The captions of the CommunityToolkit.Maui.MediaElement.PlayReady package: WebVTT in fragmented MP4, built here box by box and served by a
+// fake HttpMessageHandler, so no network is needed.
+[Category(TestCategory.ProtectedMediaWindows)]
+public class CaptionTrackReaderWindowsTests : WinMediaTestBase
+{
+	const uint timescale = 1000;
+
+	static byte[] Box(string type, params byte[][] contents)
+	{
+		var payload = contents.SelectMany(c => c).ToArray();
+		return [.. UInt32((uint)payload.Length + 8), .. Encoding.ASCII.GetBytes(type), .. payload];
+	}
+
+	static byte[] UInt32(params uint[] values)
+	{
+		var bytes = new byte[values.Length * 4];
+		for (var i = 0; i < values.Length; i++)
+		{
+			BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(i * 4), values[i]);
+		}
+
+		return bytes;
+	}
+
+	static byte[] NewInitializationSegment() =>
+		Box("moov", Box("trak", Box("mdia", Box("mdhd", UInt32(0, 0, 0, timescale, 0, 0)))));
+
+	static byte[] NewCue(string text) => Box("vttc", Box("sttg", Encoding.UTF8.GetBytes("line:80%")), Box("payl", Encoding.UTF8.GetBytes(text)));
+
+	// Each sample is a duration and its boxes: one vttc for each caption, or vtte for none
+	static byte[] NewMediaSegment(uint startTime, params (uint Duration, byte[] Boxes)[] samples)
+	{
+		byte[] NewMovieFragment(uint dataOffset) => Box("moof", Box("mfhd", UInt32(0, 1)), Box("traf",
+			Box("tfhd", UInt32(0x020022, 1, 1, 0)),
+			Box("tfdt", UInt32(0, startTime)),
+			Box("trun", UInt32([0x000301, (uint)samples.Length, dataOffset, .. samples.SelectMany(s => new[] { s.Duration, (uint)s.Boxes.Length })]))));
+
+		var dataOffset = (uint)NewMovieFragment(0).Length + 8;
+		return [.. Box("styp", UInt32(0)), .. NewMovieFragment(dataOffset), .. Box("mdat", [.. samples.Select(s => s.Boxes)])];
+	}
+
+	static DashTrack NewTrack() => new()
+	{
+		InitUrl = new Uri("https://cdn.example/init.mp4"),
+		SegmentBaseUrl = "https://cdn.example/",
+		SegmentPrefix = "sub_",
+		SegmentSuffix = ".m4s",
+		StartNumber = 1,
+		SegmentStarts = [TimeSpan.Zero, TimeSpan.FromSeconds(4), TimeSpan.FromSeconds(8)],
+		Label = "English",
+	};
+
+	sealed class SegmentHandler(Func<string, byte[]?> getSegment) : HttpMessageHandler
+	{
+		public List<string> RequestedNames { get; } = [];
+
+		protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+		{
+			var name = Path.GetFileName(request.RequestUri?.AbsolutePath) ?? string.Empty;
+			RequestedNames.Add(name);
+			return Task.FromResult(getSegment(name) is byte[] segment
+				? new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(segment) }
+				: new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+		}
+	}
+
+	[Fact]
+	public void ASegmentGivesTheTimeAndTheTextOfEveryCaption()
+	{
+		// Arrange
+		var timing = WebVttSegmentReader.ReadTiming(NewInitializationSegment());
+		var segment = NewMediaSegment(44_000,
+			(1000, Box("vtte")),
+			(1500, NewCue("<v Thom>Whatever &amp; <i>done</i>")),
+			(500, [.. NewCue("- One"), .. NewCue("- Two\nlines")]));
+
+		// Act
+		var cues = WebVttSegmentReader.ReadCues(segment, timing);
+
+		// Assert
+		Assert.Equal(
+			[
+				new CaptionCue(TimeSpan.FromSeconds(45), TimeSpan.FromSeconds(46.5), "Whatever & done"),
+				new CaptionCue(TimeSpan.FromSeconds(46.5), TimeSpan.FromSeconds(47), "- One\n- Two\nlines"),
+			],
+			cues);
+	}
+
+	[Fact]
+	public async Task TheCaptionAtThePositionIsShownAndTheNextSegmentIsLoadedAhead()
+	{
+		// Arrange
+		using var handler = new SegmentHandler(name => name switch
+		{
+			"init.mp4" => NewInitializationSegment(),
+			"sub_1.m4s" => NewMediaSegment(0, (1000, Box("vtte")), (1000, NewCue("First")), (2000, Box("vtte"))),
+			_ => NewMediaSegment(4000, (4000, NewCue("Second"))),
+		});
+		using var httpClient = new HttpClient(handler);
+		using var reader = new CaptionTrackReader(NewTrack(), httpClient);
+
+		// Act
+		await WaitUntilOnUiAsync(() => reader.GetText(TimeSpan.FromSeconds(1.5)).Length > 0 && handler.RequestedNames.Contains("sub_2.m4s"), "The captions never loaded.");
+
+		// Assert
+		await InvokeOnMainThreadAsync(() =>
+		{
+			Assert.Equal(string.Empty, reader.GetText(TimeSpan.FromSeconds(0.5)));
+			Assert.Equal("First", reader.GetText(TimeSpan.FromSeconds(1.5)));
+			Assert.Equal(string.Empty, reader.GetText(TimeSpan.FromSeconds(2)));
+			Assert.Equal("Second", reader.GetText(TimeSpan.FromSeconds(4)));
+		});
+		Assert.Equal(["init.mp4", "sub_1.m4s", "sub_2.m4s"], handler.RequestedNames.Take(3));
+	}
+
+	[Fact]
+	public async Task ASegmentThatFailsToLoadIsLoadedAgain()
+	{
+		// Arrange
+		var isServerAvailable = false;
+		using var handler = new SegmentHandler(name => name is "init.mp4"
+			? NewInitializationSegment()
+			: isServerAvailable ? NewMediaSegment(0, (4000, NewCue("First"))) : null);
+		using var httpClient = new HttpClient(handler);
+		using var reader = new CaptionTrackReader(NewTrack(), httpClient);
+		await WaitUntilOnUiAsync(() => reader.GetText(TimeSpan.Zero).Length is 0 && handler.RequestedNames.Contains("sub_1.m4s"), "The first segment was never requested.");
+
+		// Act
+		isServerAvailable = true;
+
+		// Assert
+		await WaitUntilOnUiAsync(() => reader.GetText(TimeSpan.Zero) is "First", "The segment was never loaded again.");
+	}
+}

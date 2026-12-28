@@ -49,6 +49,9 @@ sealed partial class SegmentProxy : IAsyncDisposable
 
 	public IReadOnlyList<SegmentEvent> GetSegmentEvents() => [.. events];
 
+	/// <summary>The file name of the last requested audio segment, without its number: <c>audio-en</c>.</summary>
+	public string? LastRequestedAudioTrack { get; private set; }
+
 	/// <summary>The number of an audio segment that is in flight while the video segment of the same number is done, or -1.</summary>
 	public int FindAudioInFlightAfterItsVideo()
 	{
@@ -92,6 +95,11 @@ sealed partial class SegmentProxy : IAsyncDisposable
 	{
 		var name = context.Request.Url?.AbsolutePath.TrimStart('/') ?? string.Empty;
 		var match = SegmentNameRegex().Match(name);
+		if (match.Success && match.Groups["track"].Value.StartsWith("audio", StringComparison.Ordinal))
+		{
+			LastRequestedAudioTrack = match.Groups["track"].Value;
+		}
+
 		var track = match.Success ? (match.Groups["track"].Value.StartsWith("audio", StringComparison.Ordinal) ? "audio" : "video") : null;
 		var number = match.Success ? int.Parse(match.Groups["number"].Value, System.Globalization.CultureInfo.InvariantCulture) : -1;
 		var requestId = Interlocked.Increment(ref lastRequestId);

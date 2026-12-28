@@ -72,7 +72,7 @@ public class DashManifestWindowsTests
 		Assert.Equal(1, parsed.Video.StartNumber);
 		Assert.Equal(23, parsed.Video.SegmentCount);
 
-		var audio = Assert.IsType<DashTrack>(parsed.Audio);
+		var audio = Assert.Single(parsed.AudioTracks);
 		Assert.Equal(new Uri("https://cdn.example/movies/42/audio/128000/init.mp4"), audio.InitUrl);
 		Assert.Equal("audio/128000/seg-", audio.SegmentPrefix);
 		Assert.Equal(".m4s", audio.SegmentSuffix);
@@ -108,7 +108,7 @@ public class DashManifestWindowsTests
 		Assert.Equal(5, parsed.Video.SegmentCount);
 		Assert.Equal(5, parsed.Video.StartNumber);
 		Assert.Equal("chunk_", parsed.Video.SegmentPrefix);
-		Assert.Null(parsed.Audio);
+		Assert.Empty(parsed.AudioTracks);
 	}
 
 	[Fact]
@@ -152,5 +152,71 @@ public class DashManifestWindowsTests
 
 		// Assert
 		Assert.Contains(expectedMessagePart, exception.Message, StringComparison.Ordinal);
+	}
+
+	[Fact]
+	public async Task OnlyTracksThatCanPlayAreOfferedWithTheirNames()
+	{
+		// Arrange
+		const string template = """<SegmentTemplate timescale="1000" duration="4000" initialization="init.mp4" media="$Number$.m4s" />""";
+		const string manifest = $"""
+			<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S">
+			  <Period>
+			    <AdaptationSet contentType="video"><Representation id="v" bandwidth="1">{template}</Representation></AdaptationSet>
+			    <AdaptationSet contentType="audio" lang="en" label="Surround"><Representation id="a1" codecs="ec-3">{template}</Representation></AdaptationSet>
+			    <AdaptationSet contentType="audio" lang="en" label="Stereo"><Representation id="a2" codecs="mp4a.40.2">{template}</Representation></AdaptationSet>
+			    <AdaptationSet contentType="audio" lang="en" codecs="mp4a.40.2"><Label>Commentary</Label><Representation id="a3">{template}</Representation></AdaptationSet>
+			    <AdaptationSet contentType="audio"><Representation id="a4" codecs="mp4a.40.2">{template}</Representation></AdaptationSet>
+			    <AdaptationSet contentType="text" lang="fr"><Representation id="t1" codecs="wvtt" mimeType="application/mp4">{template}</Representation></AdaptationSet>
+			    <AdaptationSet contentType="text" lang="de" label="TTML"><Representation id="t2" codecs="stpp" mimeType="application/mp4">{template}</Representation></AdaptationSet>
+			    <AdaptationSet contentType="text" lang="de" label="One file"><Representation id="t3" mimeType="text/vtt"><BaseURL>de.vtt</BaseURL></Representation></AdaptationSet>
+			    <AdaptationSet contentType="text" lang="de" label="Encrypted"><ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" /><Representation id="t4" codecs="wvtt">{template}</Representation></AdaptationSet>
+			  </Period>
+			</MPD>
+			""";
+
+		// Act
+		var parsed = await LoadAsync(manifest);
+
+		// Assert
+		Assert.Equal(["Stereo", "Commentary", "3"], parsed.AudioTracks.Select(t => t.Label));
+		Assert.Equal([System.Globalization.CultureInfo.GetCultureInfo("fr").DisplayName], parsed.CaptionTracks.Select(t => t.Label));
+	}
+
+	[Theory]
+	[InlineData(0, "sub_5.m4s")]
+	[InlineData(3.9, "sub_5.m4s")]
+	[InlineData(4, "sub_6.m4s")]
+	[InlineData(9, "sub_7.m4s")]
+	[InlineData(11, "sub_8.m4s")]
+	[InlineData(60, "sub_8.m4s")]
+	public async Task ACaptionPositionIsInTheSegmentThatTheTimelineGives(double positionSeconds, string expectedSegment)
+	{
+		// Arrange
+		const string manifest = """
+			<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT12S">
+			  <Period>
+			    <AdaptationSet contentType="video"><Representation id="v" bandwidth="1"><SegmentTemplate duration="4" initialization="init.mp4" media="$Number$.m4s" /></Representation></AdaptationSet>
+			    <AdaptationSet contentType="text">
+			      <Representation id="t" codecs="wvtt">
+			        <SegmentTemplate timescale="1000" startNumber="5" initialization="sub_init.mp4" media="sub_$Number$.m4s">
+			          <SegmentTimeline>
+			            <S t="0" d="4000" r="1" />
+			            <S d="2000" />
+			            <S t="10000" d="2000" />
+			          </SegmentTimeline>
+			        </SegmentTemplate>
+			      </Representation>
+			    </AdaptationSet>
+			  </Period>
+			</MPD>
+			""";
+		var captionTrack = Assert.Single((await LoadAsync(manifest)).CaptionTracks);
+
+		// Act
+		var segmentIndex = captionTrack.GetSegmentIndex(TimeSpan.FromSeconds(positionSeconds));
+
+		// Assert
+		Assert.Equal("https://cdn.example/movies/42/" + expectedSegment, captionTrack.GetSegmentUrl(segmentIndex));
 	}
 }

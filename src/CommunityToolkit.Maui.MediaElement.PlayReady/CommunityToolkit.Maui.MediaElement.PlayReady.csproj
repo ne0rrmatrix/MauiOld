@@ -57,6 +57,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\CommunityToolkit.Maui.MediaElement\Services\SafeFireAndForgetExtensions.shared.cs" Link="Services\SafeFireAndForgetExtensions.shared.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- The playback tests drive the native player directly, without MediaElement and its UI -->
     <InternalsVisibleTo Include="CommunityToolkit.Maui.MediaElement.PlayReady.PlaybackTests" />
   </ItemGroup>

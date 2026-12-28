@@ -15,11 +15,21 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 	// MF_E_NET_READ: the native component reports a media segment that it could not download, even after retrying
 	const int mediaSegmentDownloadFailed = unchecked((int)0xC00D426A);
 
-	readonly PlayReadyNativePlayer nativePlayer;
+	readonly PlayReadyOpenRequest openRequest;
+	readonly IReadOnlyList<DashTrack> audioTracks;
+	readonly IReadOnlyList<DashTrack> captionTracks;
 	readonly IProtectedMediaPlayerHost host;
+	readonly HttpClient captionHttpClient = new();
 	readonly DrmTransportOverlay transportControls;
 	readonly PlayReadyVideoView view;
 	readonly DispatcherTimer snapshotTimer;
+
+	PlayReadyNativePlayer nativePlayer = new();
+	CaptionTrackReader? captionTrackReader;
+
+	// Where playback continues with the audio track that the user selected, until the new native session can seek there
+	TimeSpan? positionAfterAudioTrackSwitch;
+	bool isSwitchingAudioTrack;
 
 	PlayReadyNativeState lastState = PlayReadyNativeState.Idle;
 	TimeSpan lastPosition;
@@ -28,6 +38,7 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 	// The newest seek asked of the native player and the newest one it applied: until it applies a seek, its snapshot
 	// still shows the position the seek leaves
 	ulong requestedSeekSequence;
+	TimeSpan requestedSeekPosition;
 	ulong appliedSeekSequence;
 	double volume = 1;
 	bool isMuted;
@@ -37,10 +48,17 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 	// The native player has no stopped state: Stop pauses it at the start, and its pause is reported as Stopped until Play
 	bool isStopped;
 
-	PlayReadyMediaPlayer(PlayReadyNativePlayer nativePlayer, IProtectedMediaPlayerHost host)
+	PlayReadyMediaPlayer(PlayReadyOpenRequest openRequest, IReadOnlyList<DashTrack> audioTracks, IReadOnlyList<DashTrack> captionTracks, IProtectedMediaPlayerHost host)
 	{
-		this.nativePlayer = nativePlayer;
+		this.openRequest = openRequest;
+		this.audioTracks = audioTracks;
+		this.captionTracks = captionTracks;
 		this.host = host;
+
+		foreach (var (name, value) in openRequest.SegmentRequestHeaders)
+		{
+			captionHttpClient.DefaultRequestHeaders.TryAddWithoutValidation(name, value);
+		}
 
 		transportControls = new DrmTransportOverlay(host.EnterFullScreenText, host.ExitFullScreenText);
 		if (host.TransportControlsStyle is Style style)
@@ -59,6 +77,9 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		transportControls.VolumeChanged += (_, volume) => host.ReportVolumeChanged(volume);
 		transportControls.MuteChanged += (_, isMuted) => host.ReportMuteChanged(isMuted);
 		transportControls.FullScreenRequested += (_, _) => host.ToggleFullScreen();
+		transportControls.SetTracks([.. captionTracks.Select(t => t.Label)], [.. audioTracks.Select(t => t.Label)]);
+		transportControls.CaptionTrackSelected += (_, index) => ShowCaptionTrack(index);
+		transportControls.AudioTrackSelected += (_, index) => SwitchAudioTrack(index);
 
 		view = new PlayReadyVideoView(transportControls);
 		transportControls.ZoomRequested += (_, _) => view.ToggleZoom();
@@ -70,14 +91,14 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 	public FrameworkElement View => view;
 
 	/// <summary>
-	/// Opens <paramref name="request"/>; the MediaElement then calls <see cref="Play"/> or <see cref="Pause"/>. Call it on the UI thread.
+	/// Opens <paramref name="request"/> with the first of <paramref name="audioTracks"/>; the MediaElement then calls <see cref="Play"/> or
+	/// <see cref="Pause"/>. Call it on the UI thread.
 	/// </summary>
-	public static PlayReadyMediaPlayer Start(PlayReadyOpenRequest request, IProtectedMediaPlayerHost host)
+	public static PlayReadyMediaPlayer Start(PlayReadyOpenRequest request, IReadOnlyList<DashTrack> audioTracks, IReadOnlyList<DashTrack> captionTracks, IProtectedMediaPlayerHost host)
 	{
-		var nativePlayer = new PlayReadyNativePlayer();
-		var player = new PlayReadyMediaPlayer(nativePlayer, host);
+		var player = new PlayReadyMediaPlayer(request, audioTracks, captionTracks, host);
 
-		nativePlayer.Start(request);
+		player.nativePlayer.Start(audioTracks.Count > 0 ? request.WithAudioTrack(audioTracks[0]) : request);
 		player.snapshotTimer.Start();
 
 		return player;
@@ -109,7 +130,17 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		Seek(TimeSpan.Zero);
 	}
 
-	public void Seek(TimeSpan position) => requestedSeekSequence = nativePlayer.Seek(ClampToTheMedia(position, lastDuration));
+	public void Seek(TimeSpan position)
+	{
+		requestedSeekPosition = ClampToTheMedia(position, lastDuration);
+		if (positionAfterAudioTrackSwitch is not null)
+		{
+			positionAfterAudioTrackSwitch = requestedSeekPosition;
+			return;
+		}
+
+		requestedSeekSequence = nativePlayer.Seek(requestedSeekPosition);
+	}
 
 	public void SetSpeed(double speed) => nativePlayer.SetRate(speed);
 
@@ -117,14 +148,14 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 	{
 		this.volume = volume;
 		transportControls.UpdateVolume(volume);
-		nativePlayer.SetVolume(isMuted ? 0 : volume);
+		ApplyVolume();
 	}
 
 	public void SetIsMuted(bool isMuted)
 	{
 		this.isMuted = isMuted;
 		transportControls.UpdateIsMuted(isMuted);
-		nativePlayer.SetVolume(isMuted ? 0 : volume);
+		ApplyVolume();
 	}
 
 	public void SetAspect(Aspect aspect) => view.SetAspect(aspect);
@@ -142,7 +173,78 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		snapshotTimer.Stop();
 		// A running DispatcherTimer is rooted: the overlay's would keep the overlay, this player and the MediaElement alive
 		transportControls.StopAutoHide();
+		captionTrackReader?.Dispose();
+		captionHttpClient.Dispose();
 		nativePlayer.Dispose();
+	}
+
+	// A new native session plays the start of the media until it can seek: that must not be heard during an audio track switch
+	void ApplyVolume() => nativePlayer.SetVolume(isMuted || isSwitchingAudioTrack ? 0 : volume);
+
+	void ShowCaptionTrack(int? index)
+	{
+		if (isDisposed)
+		{
+			return;
+		}
+
+		captionTrackReader?.Dispose();
+		captionTrackReader = index is int selectedIndex ? new CaptionTrackReader(captionTracks[selectedIndex], captionHttpClient) : null;
+		view.ShowCaption(captionTrackReader?.GetText(lastPosition) ?? string.Empty);
+	}
+
+	/// <summary>
+	/// Opens the media again with another audio track, at the position where it is: a native session keeps the audio track it was opened with.
+	/// The native component keeps the speed and whether the media plays.
+	/// </summary>
+	void SwitchAudioTrack(int index)
+	{
+		if (isDisposed || lastState is PlayReadyNativeState.Error)
+		{
+			return;
+		}
+
+		positionAfterAudioTrackSwitch ??= appliedSeekSequence < requestedSeekSequence ? requestedSeekPosition : lastPosition;
+		isSwitchingAudioTrack = true;
+		ApplyVolume();
+
+		if (lastState is PlayReadyNativeState.Playing)
+		{
+			// Playing is reported again once the media plays on
+			lastState = PlayReadyNativeState.Loading;
+			host.ReportStateChanged(MediaElementState.Buffering);
+		}
+
+		nativePlayer.Dispose();
+		nativePlayer = new PlayReadyNativePlayer();
+		nativePlayer.Start(openRequest.WithAudioTrack(audioTracks[index]));
+	}
+
+	/// <summary>
+	/// Moves an audio track switch on; returns whether it has completed, so that the snapshot shows the media where it was before.
+	/// </summary>
+	bool TryCompleteAudioTrackSwitch(PlayReadyNativeSnapshot snapshot)
+	{
+		if (positionAfterAudioTrackSwitch is TimeSpan position)
+		{
+			// A session forgets the seeks from before it started, and publishes its surface when it starts to apply them
+			if (snapshot.Handle is not 0)
+			{
+				positionAfterAudioTrackSwitch = null;
+				Seek(position);
+			}
+
+			return false;
+		}
+
+		if (snapshot.SeekAppliedSeq < requestedSeekSequence)
+		{
+			return false;
+		}
+
+		isSwitchingAudioTrack = false;
+		ApplyVolume();
+		return true;
 	}
 
 	// The native player reads as ended when it reaches the end while playing, and as paused when a seek puts it there while paused.
@@ -174,6 +276,11 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 			return;
 		}
 
+		if (isSwitchingAudioTrack && (PlayReadyNativeState)snapshot.State is not PlayReadyNativeState.Error && !TryCompleteAudioTrackSwitch(snapshot))
+		{
+			return;
+		}
+
 		view.ShowSwapChain(snapshot.Handle);
 		view.SetVideoSize(snapshot.Width, snapshot.Height);
 
@@ -192,6 +299,7 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		host.ReportPosition(position, duration);
 		transportControls.UpdatePosition(position);
 		transportControls.UpdateDuration(duration);
+		view.ShowCaption(captionTrackReader?.GetText(position) ?? string.Empty);
 
 		var state = (PlayReadyNativeState)snapshot.State;
 		if (isStopped && state is PlayReadyNativeState.Paused)

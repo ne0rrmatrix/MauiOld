@@ -1,7 +1,11 @@
 using CommunityToolkit.Maui.PlayReady;
 using CommunityToolkit.Maui.Primitives;
 using AppBarButton = Microsoft.UI.Xaml.Controls.AppBarButton;
+using Border = Microsoft.UI.Xaml.Controls.Border;
 using DependencyObject = Microsoft.UI.Xaml.DependencyObject;
+using TextBlock = Microsoft.UI.Xaml.Controls.TextBlock;
+using ToggleMenuFlyoutItem = Microsoft.UI.Xaml.Controls.ToggleMenuFlyoutItem;
+using Visibility = Microsoft.UI.Xaml.Visibility;
 using VisualTreeHelper = Microsoft.UI.Xaml.Media.VisualTreeHelper;
 
 namespace CommunityToolkit.Maui.DeviceTests;
@@ -11,23 +15,79 @@ namespace CommunityToolkit.Maui.DeviceTests;
 [Collection(TestCollections.DisableParallelization)]
 public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 {
-	static AppBarButton? FindFullScreenButton(DependencyObject parent)
+	static IEnumerable<DependencyObject> GetDescendants(DependencyObject parent)
 	{
 		for (var i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
 		{
 			var child = VisualTreeHelper.GetChild(parent, i);
-			if (child is AppBarButton { Name: "FullWindowButton" } button)
-			{
-				return button;
-			}
+			yield return child;
 
-			if (FindFullScreenButton(child) is AppBarButton descendant)
+			foreach (var descendant in GetDescendants(child))
 			{
-				return descendant;
+				yield return descendant;
 			}
 		}
+	}
 
-		return null;
+	static AppBarButton? FindButton(DependencyObject parent, string name) =>
+		GetDescendants(parent).OfType<AppBarButton>().FirstOrDefault(b => b.Name == name);
+
+	static AppBarButton? FindFullScreenButton(DependencyObject parent) => FindButton(parent, "FullWindowButton");
+
+	static bool IsButtonShown(DependencyObject parent, string name) => FindButton(parent, name) is AppBarButton { Visibility: Visibility.Visible };
+
+	async Task RunWithControlsAsync(double width, IReadOnlyList<string> captionTracks, IReadOnlyList<string> audioTracks, Func<DrmTransportOverlay, Task> body)
+	{
+		SetupWindowsBuilder();
+		await RequireMediaPlayerAsync();
+		var handler = await ConnectAsync(NewMediaElement());
+		var controls = await InvokeOnMainThreadAsync(() =>
+		{
+			var controls = new DrmTransportOverlay("Full screen", "Exit full screen")
+			{
+				Style = handler.MauiView.TransportControlsStyle,
+				Width = width,
+				Height = 270,
+			};
+			controls.SetTracks(captionTracks, audioTracks);
+			return controls;
+		});
+
+		await HostAsync(controls, async _ =>
+		{
+			await AssertionExtensions.AssertEventually(() => FindButton(controls, "PlayPauseButton") is { ActualWidth: > 0 }, 5000, 50, "The template of the controls never loaded.");
+			await body(controls);
+		});
+	}
+
+	static async Task<List<ToggleMenuFlyoutItem>> OpenTrackMenuAsync(DrmTransportOverlay controls, string buttonName)
+	{
+		List<ToggleMenuFlyoutItem> GetOpenMenuItems() =>
+			[.. VisualTreeHelper.GetOpenPopupsForXamlRoot(controls.XamlRoot).SelectMany(p => GetDescendants(p.Child)).OfType<ToggleMenuFlyoutItem>()];
+
+		await AssertionExtensions.AssertEventually(() => GetOpenMenuItems().Count is 0, 5000, 50, "The previous menu never closed.");
+		WinMediaAutomation.Invoke(Assert.IsType<AppBarButton>(FindButton(controls, buttonName)));
+		await AssertionExtensions.AssertEventually(() => GetOpenMenuItems().Count > 0, 5000, 50, "The menu never opened.");
+		return GetOpenMenuItems();
+	}
+
+	static async Task SelectTrackAsync(DrmTransportOverlay controls, string buttonName, string label)
+	{
+		var item = (await OpenTrackMenuAsync(controls, buttonName)).Single(i => i.Text == label);
+		var peer = Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(item);
+		((Microsoft.UI.Xaml.Automation.Provider.IToggleProvider)peer.GetPattern(Microsoft.UI.Xaml.Automation.Peers.PatternInterface.Toggle)).Toggle();
+	}
+
+	static async Task<string[]> GetCheckedTracksAsync(DrmTransportOverlay controls, string buttonName)
+	{
+		var items = await OpenTrackMenuAsync(controls, buttonName);
+		string[] checkedTracks = [.. items.Where(i => i.IsChecked).Select(i => i.Text)];
+		foreach (var popup in VisualTreeHelper.GetOpenPopupsForXamlRoot(controls.XamlRoot))
+		{
+			popup.IsOpen = false;
+		}
+
+		return checkedTracks;
 	}
 
 	// The controls share the template of the MediaElement's controls, in which WinUI names every button except this one: without the name, Narrator
@@ -90,5 +150,110 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 
 		// Assert
 		Assert.Equal(TimeSpan.FromSeconds(expectedSeconds), position);
+	}
+
+	[Theory]
+	[InlineData(0, 0, false, false)]
+	[InlineData(0, 1, false, false)]
+	[InlineData(1, 1, true, false)]
+	[InlineData(0, 2, false, true)]
+	public async Task TheTrackButtonsAreShownWhenThereIsSomethingToSelect(int captionTrackCount, int audioTrackCount, bool isCaptionButtonExpected, bool isAudioButtonExpected)
+	{
+		// Arrange
+		string[] captionTracks = [.. Enumerable.Range(1, captionTrackCount).Select(i => $"Caption {i}")];
+		string[] audioTracks = [.. Enumerable.Range(1, audioTrackCount).Select(i => $"Audio {i}")];
+
+		// Act
+		await RunWithControlsAsync(480, captionTracks, audioTracks, async controls =>
+		{
+			// Assert
+			await AssertionExtensions.AssertEventually(
+				() => IsButtonShown(controls, "CCSelectionButton") == isCaptionButtonExpected && IsButtonShown(controls, "AudioTracksSelectionButton") == isAudioButtonExpected,
+				5000, 50, "The track buttons do not match the tracks.");
+		});
+	}
+
+	[Fact]
+	public Task SelectingTheCaptionsThatAreOnTurnsThemOff() => RunWithControlsAsync(480, ["English", "French"], ["English"], async controls =>
+	{
+		// Arrange
+		List<int?> selectedTracks = [];
+		controls.CaptionTrackSelected += (_, index) => selectedTracks.Add(index);
+
+		// Act
+		await SelectTrackAsync(controls, "CCSelectionButton", "French");
+
+		// Assert
+		Assert.Equal(["French"], await GetCheckedTracksAsync(controls, "CCSelectionButton"));
+
+		// Act
+		await SelectTrackAsync(controls, "CCSelectionButton", "French");
+
+		// Assert
+		Assert.Empty(await GetCheckedTracksAsync(controls, "CCSelectionButton"));
+		Assert.Equal(2, selectedTracks.Count);
+		Assert.True(selectedTracks[0] is 1);
+		Assert.True(selectedTracks[1] is null);
+	});
+
+	[Fact]
+	public Task SelectingTheAudioTrackThatPlaysChangesNothing() => RunWithControlsAsync(480, [], ["English", "Commentary"], async controls =>
+	{
+		// Arrange
+		List<int> selectedTracks = [];
+		controls.AudioTrackSelected += (_, index) => selectedTracks.Add(index);
+
+		// Act
+		await SelectTrackAsync(controls, "AudioTracksSelectionButton", "English");
+		await SelectTrackAsync(controls, "AudioTracksSelectionButton", "Commentary");
+
+		// Assert
+		Assert.Equal(["Commentary"], await GetCheckedTracksAsync(controls, "AudioTracksSelectionButton"));
+		Assert.Equal([1], selectedTracks);
+	});
+
+	// WinUI fits the buttons only of the controls of a MediaPlayerElement
+	[Fact]
+	public Task ControlsThatGetNarrowerKeepTheMostImportantButtonsInside() => RunWithControlsAsync(700, ["English"], ["English", "Commentary"], async controls =>
+	{
+		foreach (var (width, areSkipButtonsExpected) in new[] { (320d, false), (700d, true) })
+		{
+			// Act
+			controls.Width = width;
+
+			// Assert
+			await AssertionExtensions.AssertEventually(() => IsButtonShown(controls, "SkipForwardButton") == areSkipButtonsExpected, 5000, 50, $"The buttons were not laid out for {width}.");
+			await AssertionExtensions.AssertEventually(
+				() => new[] { "PlayPauseButton", "CCSelectionButton", "AudioTracksSelectionButton", "FullWindowButton" }.All(name =>
+					FindButton(controls, name) is AppBarButton { Visibility: Visibility.Visible } button
+					&& button.TransformToVisual(controls).TransformPoint(new(button.ActualWidth, 0)).X <= width),
+				5000, 50, $"A button is cut off at {width}.");
+		}
+	});
+
+	[Fact]
+	public async Task ACaptionIsShownOverTheVideoUntilItsTextIsEmpty()
+	{
+		// Arrange
+		SetupWindowsBuilder();
+		var view = await InvokeOnMainThreadAsync(() => new PlayReadyVideoView(new DrmTransportOverlay("Full screen", "Exit full screen")) { Width = 480, Height = 270 });
+
+		await HostAsync(view, async _ =>
+		{
+			Border? FindCaption() => GetDescendants(view).OfType<Border>().FirstOrDefault(b => b.Child is TextBlock { Text: "Whatever, Thom." } && b.ActualHeight > 0);
+
+			// Act
+			view.ShowCaption("Whatever, Thom.");
+
+			// Assert
+			await AssertionExtensions.AssertEventually(() => FindCaption() is not null, 5000, 50, "The caption was never shown.");
+
+			// Act
+			view.ShowCaption(string.Empty);
+
+			// Assert
+			Assert.DoesNotContain(GetDescendants(view).OfType<Border>(), b => b is { Child: TextBlock { Text: "Whatever, Thom." }, Visibility: Visibility.Visible });
+			Assert.Null(FindCaption());
+		});
 	}
 }

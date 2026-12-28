@@ -18,7 +18,7 @@ enum PlayReadyNativeState
 
 /// <summary>Everything <see cref="PlayReadyNativePlayer"/> needs to open a DASH/CENC source: the manifest's resolved
 /// segment addressing (see <see cref="DashManifest"/>) plus the license server the license challenge is POSTed to.</summary>
-sealed class PlayReadyOpenRequest
+sealed record PlayReadyOpenRequest
 {
 	public required string InitUrl { get; init; }
 	public required string SegmentBaseUrl { get; init; }
@@ -45,6 +45,15 @@ sealed class PlayReadyOpenRequest
 	/// as a <see cref="CommunityToolkit.Maui.Core.DrmConfiguration"/> option because there is only one tested license issuer shape today;
 	/// widen this if a temporary-license server needs supporting.</summary>
 	public bool RequiresPersistentLicense { get; init; } = true;
+
+	/// <summary>The same request with the sound of <paramref name="audioTrack"/>.</summary>
+	public PlayReadyOpenRequest WithAudioTrack(DashTrack audioTrack) => this with
+	{
+		AudioInitUrl = audioTrack.InitUrl.ToString(),
+		AudioSegmentBaseUrl = audioTrack.SegmentBaseUrl,
+		AudioSegmentPrefix = audioTrack.SegmentPrefix,
+		AudioSegmentSuffix = audioTrack.SegmentSuffix,
+	};
 }
 
 /// <summary>Blittable mirror of the native <c>CtmPlayReadySnapshot</c>. Field order and types must match exactly —

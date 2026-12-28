@@ -65,6 +65,8 @@ mediaElement.Source = source;
 
 Play, Pause, Stop, SeekTo, Speed, Volume, ShouldMute and Aspect work as they do for other media, and MediaElement reports the state, position, duration and size of the video, MediaOpened, MediaEnded and MediaFailed.
 
+As for other media, the transport controls have a captions button when the media has captions, and an audio button when it has more than one audio track. Captions are off until the user selects them, and selecting the same captions again turns them off. They are shown in the user's caption style (Windows Settings, Accessibility, Captions). Another audio track opens the media again at the same position, so playback pauses for a few seconds and the state is Buffering meanwhile.
+
 ## Requirements
 
 - Windows 10 version 2004 (10.0.19041) or later, x64 or ARM64: on an older version a protected source fails with MediaFailed, and `UseMauiCommunityToolkitMediaElementPlayReady` is marked `[SupportedOSPlatform("windows10.0.19041.0")]`. The PlayReady CDM is part of Windows; the N editions need the Media Feature Pack.
@@ -74,8 +76,9 @@ Play, Pause, Stop, SeekTo, Speed, Volume, ShouldMute and Aspect work as they do 
 
 - Video must be H.264 and audio AAC, encrypted with `cenc`. Other codecs, such as HEVC or Dolby Digital Plus, are not supported.
 - One protected video plays at a time in a process: the native PlayReady session is process-wide, and protected media that opens stops the protected media that was playing.
-- Only DASH manifests whose SegmentTemplate uses `$Number$` (with a SegmentTimeline or a duration) are supported, and only their first Period. `$RepresentationID$`, `$Bandwidth$` and BaseURL elements are resolved; `$Time$` and number formats such as `$Number%05d$` are not. The video Representation with the lowest bandwidth plays, with the first audio Representation if there is one; there is no adaptive bitrate switching. HLS and Smooth Streaming are not supported.
-- ShouldShowPlaybackControls and ShouldLoopPlayback have no effect on protected media: its transport controls are always shown, and it does not loop.
+- Only DASH manifests whose SegmentTemplate uses `$Number$` (with a SegmentTimeline or a duration) are supported, and only their first Period. `$RepresentationID$`, `$Bandwidth$` and BaseURL elements are resolved; `$Time$` and number formats such as `$Number%05d$` are not. The video Representation with the lowest bandwidth plays, with the first Representation of the selected audio AdaptationSet; there is no adaptive bitrate switching. HLS and Smooth Streaming are not supported.
+- Captions must be WebVTT in fragmented MP4 segments (`wvtt`), not encrypted. TTML (`stpp`) and captions in a single `.vtt` file are not offered in the menu. Their text is shown without the position and the styles of the WebVTT cue.
+- ShouldShowPlaybackControls and ShouldLoopPlayback have no effect on protected media: its transport controls are always shown, and it does not loop. They have no Cast button.
 - Licenses are requested as persistent licenses, and kept in %LOCALAPPDATA%\CommunityToolkit.Maui\PlayReady.
 - It has been tested on x64 with the PlayReady test vectors of Axinom. On ARM64 the native player is tested with the same vectors (the license, playback, seeks and the end of the media), but not yet inside MediaElement.
 

@@ -3,10 +3,15 @@ namespace CommunityToolkit.Maui.PlayReady.PlaybackTests;
 /// <summary>One native player playing the test vector through a <see cref="SegmentProxy"/>, with the waits and checks the scenarios use.</summary>
 sealed partial class PlaybackSession : IDisposable
 {
-	PlaybackSession(SegmentProxy proxy, PlayReadyNativePlayer player, TimeSpan duration, int firstNumber, int lastNumber)
+	readonly PlayReadyOpenRequest openRequest;
+	readonly IReadOnlyList<DashTrack> audioTracks;
+
+	PlaybackSession(SegmentProxy proxy, PlayReadyOpenRequest openRequest, IReadOnlyList<DashTrack> audioTracks, TimeSpan duration, int firstNumber, int lastNumber)
 	{
 		Proxy = proxy;
-		Player = player;
+		this.openRequest = openRequest;
+		this.audioTracks = audioTracks;
+		Player = Open(openRequest, audioTracks[0]);
 		Duration = duration;
 		FirstNumber = firstNumber;
 		LastNumber = lastNumber;
@@ -14,7 +19,7 @@ sealed partial class PlaybackSession : IDisposable
 
 	public SegmentProxy Proxy { get; }
 
-	public PlayReadyNativePlayer Player { get; }
+	public PlayReadyNativePlayer Player { get; private set; }
 
 	public TimeSpan Duration { get; }
 
@@ -30,14 +35,12 @@ sealed partial class PlaybackSession : IDisposable
 	{
 		using var http = new HttpClient();
 		var manifest = await DashManifest.LoadAsync(new Uri(proxy.BaseUrl + "manifest.mpd"), http, CancellationToken.None);
-		var audio = manifest.Audio ?? throw new InvalidOperationException("the test vector has no audio track");
 		var segmentCount = segmentLimit ?? manifest.Video.SegmentCount;
 		var duration = segmentLimit is int limit
 			? TimeSpan.FromMilliseconds(manifest.Duration.TotalMilliseconds / manifest.Video.SegmentCount * limit)
 			: manifest.Duration;
 
-		var player = new PlayReadyNativePlayer();
-		player.Start(new PlayReadyOpenRequest
+		var openRequest = new PlayReadyOpenRequest
 		{
 			InitUrl = manifest.Video.InitUrl.ToString(),
 			SegmentBaseUrl = manifest.Video.SegmentBaseUrl,
@@ -46,16 +49,26 @@ sealed partial class PlaybackSession : IDisposable
 			StartNumber = manifest.Video.StartNumber,
 			SegmentCount = segmentCount,
 			Duration = duration,
-			AudioInitUrl = audio.InitUrl.ToString(),
-			AudioSegmentBaseUrl = audio.SegmentBaseUrl,
-			AudioSegmentPrefix = audio.SegmentPrefix,
-			AudioSegmentSuffix = audio.SegmentSuffix,
 			LicenseServerUrl = AxinomTestVector.LicenseServerUrl,
 			LicenseRequestHeaders = new Dictionary<string, string> { ["X-AxDRM-Message"] = AxinomTestVector.LicenseToken },
-		});
+		};
 
-		Console.WriteLine($"  manifest: {duration.TotalSeconds:F2} s, {segmentCount} segments, video {manifest.Video.SegmentPrefix}*, audio {audio.SegmentPrefix}*");
-		return new PlaybackSession(proxy, player, duration, manifest.Video.StartNumber, manifest.Video.StartNumber + segmentCount - 1);
+		Console.WriteLine($"  manifest: {duration.TotalSeconds:F2} s, {segmentCount} segments, video {manifest.Video.SegmentPrefix}*, audio {string.Join(", ", manifest.AudioTracks.Select(t => t.SegmentPrefix + "*"))}");
+		return new PlaybackSession(proxy, openRequest, manifest.AudioTracks, duration, manifest.Video.StartNumber, manifest.Video.StartNumber + segmentCount - 1);
+	}
+
+	static PlayReadyNativePlayer Open(PlayReadyOpenRequest openRequest, DashTrack audioTrack)
+	{
+		var player = new PlayReadyNativePlayer();
+		player.Start(openRequest.WithAudioTrack(audioTrack));
+		return player;
+	}
+
+	/// <summary>Opens the media again with another audio track, as PlayReadyMediaPlayer does when the user selects one.</summary>
+	public void ReopenWithAudioTrack(int index)
+	{
+		Player.Dispose();
+		Player = Open(openRequest, audioTracks[index]);
 	}
 
 	public static void AssertTrue(bool condition, string failureMessage)

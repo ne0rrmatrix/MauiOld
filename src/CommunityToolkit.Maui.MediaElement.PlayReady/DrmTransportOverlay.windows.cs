@@ -1,11 +1,11 @@
-using System.Text.Json.Nodes;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using WinMenuFlyout = Microsoft.UI.Xaml.Controls.MenuFlyout;
-using WinMenuFlyoutItem = Microsoft.UI.Xaml.Controls.MenuFlyoutItem;
 using WinSlider = Microsoft.UI.Xaml.Controls.Slider;
+using Thickness = Microsoft.UI.Xaml.Thickness;
+using Visibility = Microsoft.UI.Xaml.Visibility;
 using WinVisualStateManager = Microsoft.UI.Xaml.VisualStateManager;
 
 namespace CommunityToolkit.Maui.PlayReady;
@@ -44,6 +44,9 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 	AppBarButton? skipForwardButton;
 	AppBarButton? ccSelectionButton;
 	AppBarButton? audioTracksSelectionButton;
+	CommandBar? commandBar;
+	AppBarSeparator? leftSeparator;
+	AppBarSeparator? rightSeparator;
 
 	bool isSeeking;
 	bool isPlaying;
@@ -52,10 +55,10 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 	double currentVolume = 1.0;
 	TimeSpan duration;
 
-	JsonArray? captionTrackList;
-	JsonArray? audioTrackList;
-	int selectedCaptionIndex = -1;
-	int selectedAudioIndex = -1;
+	IReadOnlyList<string> captionTrackLabels = [];
+	IReadOnlyList<string> audioTrackLabels = [];
+	int? selectedCaptionIndex;
+	int selectedAudioIndex;
 
 	/// <summary>Raised when the user requests playback to start.</summary>
 	public event EventHandler? PlayRequested;
@@ -87,8 +90,8 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 	/// <summary>Raised when the user requests skipping forward. The value is the number of seconds to skip.</summary>
 	public event EventHandler<double>? SkipForwardRequested;
 
-	/// <summary>Raised when the user selects a closed-caption (text) track. The value is the track index, or -1 to disable captions.</summary>
-	public event EventHandler<int>? CaptionTrackSelected;
+	/// <summary>Raised when the user selects a caption track. The value is the track index, or <see langword="null"/> to turn captions off.</summary>
+	public event EventHandler<int?>? CaptionTrackSelected;
 
 	/// <summary>Raised when the user selects an audio track. The value is the track index.</summary>
 	public event EventHandler<int>? AudioTrackSelected;
@@ -139,6 +142,8 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 			SetControlPanelVisible(true);
 			ResetAutoHide();
 		};
+
+		SizeChanged += (_, _) => LayOutButtons();
 	}
 
 	/// <summary>Fades the button and slider bar in or out.</summary>
@@ -171,6 +176,9 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 		skipForwardButton = GetTemplateChild("SkipForwardButton") as AppBarButton;
 		ccSelectionButton = GetTemplateChild("CCSelectionButton") as AppBarButton;
 		audioTracksSelectionButton = GetTemplateChild("AudioTracksSelectionButton") as AppBarButton;
+		commandBar = GetTemplateChild("MediaControlsCommandBar") as CommandBar;
+		leftSeparator = GetTemplateChild("LeftSeparator") as AppBarSeparator;
+		rightSeparator = GetTemplateChild("RightSeparator") as AppBarSeparator;
 
 		playPauseButton?.Click += OnPlayPauseClick;
 
@@ -192,11 +200,14 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 		skipForwardButton?.Click += OnSkipForwardClick;
 		ccSelectionButton?.Click += OnCcSelectionClick;
 		audioTracksSelectionButton?.Click += OnAudioTracksSelectionClick;
+		commandBar?.Loaded += OnCommandBarLoaded;
 
 		stopButton?.IsEnabled = true;
 		zoomButton?.IsEnabled = true;
 		skipBackwardButton?.IsEnabled = true;
 		skipForwardButton?.IsEnabled = true;
+		ccSelectionButton?.IsEnabled = true;
+		audioTracksSelectionButton?.IsEnabled = true;
 		fullWindowButton?.IsEnabled = true;
 		playPauseButton?.IsEnabled = true;
 		volumeMuteButton?.IsEnabled = true;
@@ -270,18 +281,76 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 	}
 
 	/// <summary>
-	/// Updates the available closed-caption and audio tracks surfaced by the
-	/// DRM backend. Each track is a JSON object with <c>index</c> and
-	/// <c>label</c> properties. When tracks are present the corresponding
-	/// selection button is shown via the template's availability visual states.
+	/// Offers the caption tracks, and the audio tracks when there is more than one, as the transport controls of other media do.
+	/// The first audio track plays and captions are off until the user selects a track.
 	/// </summary>
-	public void UpdateTracks(JsonArray? captionTracks, JsonArray? audioTracks)
+	public void SetTracks(IReadOnlyList<string> captionTrackLabels, IReadOnlyList<string> audioTrackLabels)
 	{
-		captionTrackList = captionTracks;
-		audioTrackList = audioTracks;
+		this.captionTrackLabels = captionTrackLabels;
+		this.audioTrackLabels = audioTrackLabels;
+		LayOutButtons();
+	}
 
-		WinVisualStateManager.GoToState(this, captionTrackList is { Count: > 0 } ? "CCSelectionAvailable" : "CCSelectionUnavailable", true);
-		WinVisualStateManager.GoToState(this, audioTrackList is { Count: > 0 } ? "AudioSelectionAvailable" : "AudioSelectionUnavailable", true);
+	// WinUI lays the buttons out once when the command bar loads: this replaces that layout
+	void OnCommandBarLoaded(object sender, RoutedEventArgs e) => LayOutButtons();
+
+	// WinUI fits the buttons to the width only for the controls of a MediaPlayerElement. Here they would keep their first layout, and controls
+	// that get narrower would cut off the buttons at their end. As in WinUI, the buttons with the lowest DropoutOrder make room for the others.
+	void LayOutButtons()
+	{
+		if (commandBar is null || ActualWidth is 0)
+		{
+			return;
+		}
+
+		var buttons = commandBar.PrimaryCommands.OfType<AppBarButton>().ToList();
+		var shownButtons = buttons.Where(IsOffered).ToList();
+		while (shownButtons.Sum(b => b.Width) > ActualWidth && shownButtons.Count > 1)
+		{
+			shownButtons.Remove(shownButtons.MinBy(b => MediaTransportControlsHelper.GetDropoutOrder(b) ?? 0) ?? shownButtons[0]);
+		}
+
+		foreach (var button in buttons)
+		{
+			button.Visibility = shownButtons.Contains(button) ? Visibility.Visible : Visibility.Collapsed;
+		}
+
+		CenterMiddleButtons(shownButtons);
+	}
+
+	// The Cast button is left out: it casts the media of a MediaPlayerElement, and does nothing here
+	bool IsOffered(AppBarButton button) =>
+		button == volumeMuteButton
+		|| (button == ccSelectionButton && captionTrackLabels.Count > 0)
+		|| (button == audioTracksSelectionButton && audioTrackLabels.Count > 1)
+		|| button == skipBackwardButton
+		|| button == playPauseButton
+		|| button == skipForwardButton
+		|| button == zoomButton
+		|| button == fullWindowButton;
+
+	void CenterMiddleButtons(List<AppBarButton> shownButtons)
+	{
+		if (commandBar is null || leftSeparator is null || rightSeparator is null)
+		{
+			return;
+		}
+
+		var leftSeparatorIndex = commandBar.PrimaryCommands.IndexOf(leftSeparator);
+		var rightSeparatorIndex = commandBar.PrimaryCommands.IndexOf(rightSeparator);
+		var leftWidth = shownButtons.Where(b => commandBar.PrimaryCommands.IndexOf(b) < leftSeparatorIndex).Sum(b => b.Width);
+		var rightWidth = shownButtons.Where(b => commandBar.PrimaryCommands.IndexOf(b) > rightSeparatorIndex).Sum(b => b.Width);
+		var middleWidth = shownButtons.Sum(b => b.Width) - leftWidth - rightWidth;
+
+		var leftGap = (ActualWidth - middleWidth) / 2 - leftWidth;
+		var rightGap = (ActualWidth - middleWidth) / 2 - rightWidth;
+		if (leftGap < 0 || rightGap < 0)
+		{
+			leftGap = rightGap = Math.Max(0, ActualWidth - leftWidth - middleWidth - rightWidth) / 2;
+		}
+
+		leftSeparator.Margin = new Thickness(leftGap, 0, 0, 0);
+		rightSeparator.Margin = new Thickness(rightGap, 0, 0, 0);
 	}
 
 	void OnPlayPauseClick(object sender, RoutedEventArgs e)
@@ -375,30 +444,27 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 
 	void OnCcSelectionClick(object sender, RoutedEventArgs e)
 	{
-		ShowTrackFlyout(ccSelectionButton, captionTrackList, selectedCaptionIndex, OnCaptionTrackMenuItemClick, includeOffOption: true);
+		ShowTrackFlyout(ccSelectionButton, captionTrackLabels, selectedCaptionIndex, SelectCaptionTrack);
 		ResetAutoHide();
 	}
 
 	void OnAudioTracksSelectionClick(object sender, RoutedEventArgs e)
 	{
-		ShowTrackFlyout(audioTracksSelectionButton, audioTrackList, selectedAudioIndex, OnAudioTrackMenuItemClick, includeOffOption: false);
+		ShowTrackFlyout(audioTracksSelectionButton, audioTrackLabels, selectedAudioIndex, SelectAudioTrack);
 		ResetAutoHide();
 	}
 
-	void OnCaptionTrackMenuItemClick(object sender, RoutedEventArgs e)
+	// As in the menu of other media, selecting the captions that are on turns them off
+	void SelectCaptionTrack(int index)
 	{
-		if (sender is WinMenuFlyoutItem { Tag: int index })
-		{
-			selectedCaptionIndex = index;
-			CaptionTrackSelected?.Invoke(this, index);
-		}
-
+		selectedCaptionIndex = index == selectedCaptionIndex ? null : index;
+		CaptionTrackSelected?.Invoke(this, selectedCaptionIndex);
 		ResetAutoHide();
 	}
 
-	void OnAudioTrackMenuItemClick(object sender, RoutedEventArgs e)
+	void SelectAudioTrack(int index)
 	{
-		if (sender is WinMenuFlyoutItem { Tag: int index })
+		if (index != selectedAudioIndex)
 		{
 			selectedAudioIndex = index;
 			AudioTrackSelected?.Invoke(this, index);
@@ -450,6 +516,8 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 		ccSelectionButton?.Click -= OnCcSelectionClick;
 
 		audioTracksSelectionButton?.Click -= OnAudioTracksSelectionClick;
+
+		commandBar?.Loaded -= OnCommandBarLoaded;
 	}
 
 	/// <summary>Shows the full-screen button's icon, name and tooltip for where the view is: the button leaves full screen while the view is shown full screen.</summary>
@@ -489,48 +557,23 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 		}
 	}
 
-	void ShowTrackFlyout(AppBarButton? button, JsonArray? tracks, int selectedIndex, RoutedEventHandler itemClick, bool includeOffOption)
+	static void ShowTrackFlyout(AppBarButton? button, IReadOnlyList<string> trackLabels, int? selectedIndex, Action<int> selectTrack)
 	{
-		if (button is null || tracks is null || tracks.Count == 0)
+		if (button is null)
 		{
 			return;
 		}
 
 		var flyout = new WinMenuFlyout();
-
-		if (includeOffOption)
+		for (var i = 0; i < trackLabels.Count; i++)
 		{
-			var offItem = new WinMenuFlyoutItem
+			var index = i;
+			var item = new ToggleMenuFlyoutItem
 			{
-				Text = "Off",
-				Tag = -1,
+				Text = trackLabels[index],
+				IsChecked = index == selectedIndex,
 			};
-			offItem.Click += itemClick;
-			flyout.Items.Add(offItem);
-		}
-
-		foreach (var node in tracks)
-		{
-			if (node is not JsonObject track)
-			{
-				continue;
-			}
-
-			var index = track["index"]?.GetValue<int>() ?? -1;
-			var label = track["label"]?.GetValue<string>() ?? $"Track {index}";
-
-			var item = new WinMenuFlyoutItem
-			{
-				Text = label,
-				Tag = index,
-			};
-			item.Click += itemClick;
-
-			if (index == selectedIndex)
-			{
-				item.Icon = new SymbolIcon(Symbol.Accept);
-			}
-
+			item.Click += (_, _) => selectTrack(index);
 			flyout.Items.Add(item);
 		}
 

@@ -28,6 +28,7 @@ static class PlaybackScenarios
 		new("shortduration", "media of 4 segments: a seek to the reported duration is applied and the media ends", session => SeekAndPlayOn_IsAppliedAndTheMediaEnds(session, session.Duration), shortMediaSegmentCount),
 		new("shortpast", "media of 4 segments: skipping 30 s forward from 4 s is applied and the media ends", session => SeekAndPlayOn_IsAppliedAndTheMediaEnds(session, TimeSpan.FromSeconds(34)), shortMediaSegmentCount),
 		new("longpast", "the whole media: a seek 15 s past its end is applied and the media ends", session => SeekAndPlayOn_IsAppliedAndTheMediaEnds(session, session.Duration + TimeSpan.FromSeconds(15))),
+		new("audiotrack", "another audio track, selected at 6 s, plays on from there", AnotherAudioTrack_PlaysOnFromTheSamePosition),
 		new("shortreplay", "media of 4 segments: Play at the end plays from the start again", PlayAtTheEnd_PlaysFromTheStartAgain, shortMediaSegmentCount),
 	];
 
@@ -38,6 +39,25 @@ static class PlaybackScenarios
 
 		// Assert
 		await session.WaitForPositionAsync(8_000, "playback never reached 8 s");
+	}
+
+	static async Task AnotherAudioTrack_PlaysOnFromTheSamePosition(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+		await session.WaitForPositionAsync(6_000, "playback never reached 6 s");
+		var firstAudioTrack = session.Proxy.LastRequestedAudioTrack;
+		var position = session.Position;
+
+		// Act
+		session.ReopenWithAudioTrack(1);
+		await session.WaitUntilAsync(s => s.Handle is not 0, TimeSpan.FromSeconds(60), "the media never opened with the other audio track");
+		await session.SeekAndWaitAsync(position);
+
+		// Assert
+		await session.WaitUntilAsync(s => s.State is (int)PlayReadyNativeState.Playing && s.PositionMs > position.TotalMilliseconds + 3_000, TimeSpan.FromSeconds(20), "it did not play on with the other audio track");
+		PlaybackSession.AssertTrue(session.Position < position + TimeSpan.FromSeconds(6), $"it did not play on from {position.TotalSeconds:F1} s, but is at {session.Position.TotalSeconds:F1} s");
+		PlaybackSession.AssertTrue(session.Proxy.LastRequestedAudioTrack != firstAudioTrack, $"the audio is still {firstAudioTrack}");
 	}
 
 	static async Task StopThenPlay_PlaysFromTheStart(PlaybackSession session)
