@@ -242,27 +242,49 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 			return default;
 		}
 
-		long[] segmentBoundaries = [.. track.SegmentStarts.Select(start => start.Ticks), track.SegmentsEnd.Ticks];
-		var nativeBoundaries = Marshal.AllocHGlobal(segmentBoundaries.Length * sizeof(long));
-		Marshal.Copy(segmentBoundaries, 0, nativeBoundaries, segmentBoundaries.Length);
+		var periods = new NativePeriod[track.Periods.Count];
+		var firstSegment = 0;
+		for (var i = 0; i < periods.Length; i++)
+		{
+			var period = track.Periods[i];
+			periods[i] = new()
+			{
+				InitUrl = Marshal.StringToHGlobalUni(period.InitUrl.AbsoluteUri),
+				Start = period.Start.Ticks,
+				TimeOffset = period.TimeOffset.Ticks,
+				FirstSegment = firstSegment,
+			};
+			firstSegment += period.SegmentStarts.Count;
+		}
+
 		return new NativeTrack
 		{
-			InitUrl = Marshal.StringToHGlobalUni(track.InitUrl.AbsoluteUri),
-			SegmentUrls = Marshal.StringToHGlobalUni(FormatSegmentUrlLines(track)),
-			SegmentBoundaries = nativeBoundaries,
+			Periods = CopyToNativeMemory<NativePeriod>(periods),
+			SegmentUrls = Marshal.StringToHGlobalUni(string.Join('\n', track.Periods.SelectMany(p => Enumerable.Range(0, p.SegmentStarts.Count).Select(index => p.GetSegmentUrl(index).AbsoluteUri)))),
+			SegmentBoundaries = CopyToNativeMemory<long>([.. track.SegmentStarts.Select(start => start.Ticks), track.SegmentsEnd.Ticks]),
+			PeriodCount = periods.Length,
 			SegmentCount = track.SegmentCount,
 		};
 	}
 
+	static nint CopyToNativeMemory<T>(ReadOnlySpan<T> values) where T : unmanaged
+	{
+		var memory = Marshal.AllocHGlobal(values.Length * sizeof(T));
+		values.CopyTo(new Span<T>((void*)memory, values.Length));
+		return memory;
+	}
+
 	static void FreeNativeTrack(NativeTrack track)
 	{
-		Marshal.FreeHGlobal(track.InitUrl);
+		foreach (var period in new ReadOnlySpan<NativePeriod>((void*)track.Periods, track.PeriodCount))
+		{
+			Marshal.FreeHGlobal(period.InitUrl);
+		}
+
+		Marshal.FreeHGlobal(track.Periods);
 		Marshal.FreeHGlobal(track.SegmentUrls);
 		Marshal.FreeHGlobal(track.SegmentBoundaries);
 	}
-
-	static string FormatSegmentUrlLines(DashTrack track) =>
-		string.Join('\n', Enumerable.Range(0, track.SegmentCount).Select(index => track.GetSegmentUrl(index).AbsoluteUri));
 
 	/// <summary>Native→managed license bridge. Invoked by the CDM on an MF worker thread with the challenge; POSTs it
 	/// to the license server and hands the response back through <paramref name="deliver"/>. Returns 0 on success, a
@@ -424,8 +446,15 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 	public ulong SelectVideoTrack(int index, bool keepsBuffer)
 	{
 		var openRequest = request ?? throw new InvalidOperationException("The player has not started.");
-		var track = openRequest.VideoTracks[index];
-		return Native.CtmPlayReadySelectVideoRepresentation(index, track.InitUrl.AbsoluteUri, FormatSegmentUrlLines(track), keepsBuffer ? 1 : 0);
+		var track = AllocateNativeTrack(openRequest.VideoTracks[index]);
+		try
+		{
+			return Native.CtmPlayReadySelectVideoRepresentation(index, in track, keepsBuffer ? 1 : 0);
+		}
+		finally
+		{
+			FreeNativeTrack(track);
+		}
 	}
 
 	/// <summary>Reads what <see cref="VideoQualitySelector"/> needs, under the same conditions as <see cref="TryGetSnapshot"/>.</summary>
@@ -491,14 +520,25 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 		}
 	}
 
+	/// <summary>Blittable mirror of the native <c>CtmPlayReadyPeriod</c>, with times in units of 100 ns.</summary>
+	[StructLayout(LayoutKind.Sequential)]
+	struct NativePeriod
+	{
+		public nint InitUrl;
+		public long Start;
+		public long TimeOffset;
+		public int FirstSegment;
+	}
+
 	/// <summary>Blittable mirror of the native <c>CtmPlayReadyTrack</c>: the URLs in one string, one on each line, and the start of each segment
 	/// followed by the end of the last one, in units of 100 ns.</summary>
 	[StructLayout(LayoutKind.Sequential)]
 	struct NativeTrack
 	{
-		public nint InitUrl;
+		public nint Periods;
 		public nint SegmentUrls;
 		public nint SegmentBoundaries;
+		public int PeriodCount;
 		public int SegmentCount;
 	}
 
@@ -536,8 +576,8 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 		[LibraryImport(nativeLibraryName)]
 		internal static partial int CtmPlayReadyGetSnapshotV2(out PlayReadyNativeQualitySnapshot value, uint size);
 
-		[LibraryImport(nativeLibraryName, StringMarshalling = StringMarshalling.Utf16)]
-		internal static partial ulong CtmPlayReadySelectVideoRepresentation(int index, string initUrl, string segmentUrls, int keepsBuffer);
+		[LibraryImport(nativeLibraryName)]
+		internal static partial ulong CtmPlayReadySelectVideoRepresentation(int index, in NativeTrack track, int keepsBuffer);
 
 		[LibraryImport(nativeLibraryName)]
 		internal static partial ulong CtmPlayReadyPlay();

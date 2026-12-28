@@ -1,0 +1,99 @@
+namespace CommunityToolkit.Maui.PlayReady;
+
+/// <summary>
+/// The part of a <see cref="DashTrack"/> in one Period of the manifest: one Representation, with the URL and the time of each of its segments.
+/// </summary>
+sealed record DashTrackPeriod
+{
+	public required Uri InitUrl { get; init; }
+
+	public required DashUrlTemplate SegmentUrlTemplate { get; init; }
+
+	/// <summary>The <c>$Number$</c> of the first segment.</summary>
+	public required int StartNumber { get; init; }
+
+	/// <summary>The <c>$Time$</c> of each segment, in the units of the manifest's timescale.</summary>
+	public required List<long> SegmentTimes { get; init; }
+
+	/// <summary>When each segment starts in the presentation, in ascending order.</summary>
+	public required List<TimeSpan> SegmentStarts { get; init; }
+
+	/// <summary>When the last segment ends in the presentation.</summary>
+	public required TimeSpan SegmentsEnd { get; init; }
+
+	/// <summary>When the Period starts in the presentation.</summary>
+	public TimeSpan Start { get; init; }
+
+	/// <summary>What to add to a time in the segments to get the time in the presentation.</summary>
+	public TimeSpan TimeOffset { get; init; }
+
+	/// <summary>The bits per second that the manifest states, or 0.</summary>
+	public int Bandwidth { get; init; }
+
+	/// <summary>The size of a video that the manifest states, or 0.</summary>
+	public int Width { get; init; }
+
+	public int Height { get; init; }
+
+	/// <summary>The language that the manifest states.</summary>
+	public string? Language { get; init; }
+
+	/// <summary>The ID of the content key that the manifest states, or <see langword="null"/> when it states none or the media is not encrypted.</summary>
+	public string? KeyId { get; init; }
+
+	/// <summary>The name in the transport controls' menu.</summary>
+	public required string Label { get; init; }
+
+	public Uri GetSegmentUrl(int index) => SegmentUrlTemplate.GetUrl((long)StartNumber + index, SegmentTimes[index]);
+}
+
+/// <summary>
+/// A video quality, an audio track or a caption track, from the start of the media to its end. Each track has its own segments: those of the
+/// audio often start at other times than those of the video.
+/// </summary>
+/// <param name="mainPeriod">The one of <paramref name="periods"/> that the track is named after.</param>
+/// <param name="periods">The parts of the track, in the order in which they play.</param>
+sealed class DashTrack(DashTrackPeriod mainPeriod, IReadOnlyList<DashTrackPeriod> periods)
+{
+	public IReadOnlyList<DashTrackPeriod> Periods { get; } = periods;
+
+	/// <summary>When each segment starts, in ascending order.</summary>
+	public List<TimeSpan> SegmentStarts { get; } = [.. periods.SelectMany(p => p.SegmentStarts)];
+
+	/// <summary>When the last segment ends.</summary>
+	public TimeSpan SegmentsEnd => Periods[^1].SegmentsEnd;
+
+	public int Bandwidth => mainPeriod.Bandwidth;
+
+	public int Width => mainPeriod.Width;
+
+	public int Height => mainPeriod.Height;
+
+	/// <summary>The name of the track in the transport controls' menu.</summary>
+	public string Label => mainPeriod.Label;
+
+	public int SegmentCount => SegmentStarts.Count;
+
+	/// <summary>The Period that has segment <paramref name="index"/> of the track, and the index of the segment in that Period.</summary>
+	public (DashTrackPeriod Period, int IndexInPeriod) FindSegment(int index)
+	{
+		foreach (var period in Periods)
+		{
+			if (index < period.SegmentStarts.Count)
+			{
+				return (period, index);
+			}
+
+			index -= period.SegmentStarts.Count;
+		}
+
+		throw new ArgumentOutOfRangeException(nameof(index));
+	}
+
+	/// <summary>The index of the segment that contains <paramref name="position"/>.</summary>
+	public int GetSegmentIndex(TimeSpan position)
+	{
+		var index = SegmentStarts.BinarySearch(position);
+		return Math.Max(0, index >= 0 ? index : ~index - 1);
+	}
+}

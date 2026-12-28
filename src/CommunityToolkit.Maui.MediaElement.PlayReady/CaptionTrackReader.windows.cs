@@ -12,8 +12,8 @@ sealed partial class CaptionTrackReader(DashTrack track, HttpClient httpClient) 
 
 	readonly CancellationTokenSource disposalSource = new();
 	readonly Dictionary<int, List<CaptionCue>> cuesBySegment = [];
+	readonly Dictionary<Uri, CaptionTrackTiming> timingsByInitUrl = [];
 
-	CaptionTrackTiming? timing;
 	bool isLoading;
 	long earliestLoadTime;
 
@@ -60,8 +60,15 @@ sealed partial class CaptionTrackReader(DashTrack track, HttpClient httpClient) 
 		isLoading = true;
 		try
 		{
-			var trackTiming = timing ??= WebVttSegmentReader.ReadTiming(await httpClient.GetByteArrayAsync(track.InitUrl, token));
-			cuesBySegment[index] = WebVttSegmentReader.ReadCues(await httpClient.GetByteArrayAsync(track.GetSegmentUrl(index), token), trackTiming);
+			var (period, indexInPeriod) = track.FindSegment(index);
+			if (!timingsByInitUrl.TryGetValue(period.InitUrl, out var timing))
+			{
+				timing = WebVttSegmentReader.ReadTiming(await httpClient.GetByteArrayAsync(period.InitUrl, token));
+				timingsByInitUrl[period.InitUrl] = timing;
+			}
+
+			var cues = WebVttSegmentReader.ReadCues(await httpClient.GetByteArrayAsync(period.GetSegmentUrl(indexInPeriod), token), timing);
+			cuesBySegment[index] = cues.ConvertAll(c => c with { Start = c.Start + period.TimeOffset, End = GetEndInPeriod(c, period) });
 		}
 		catch (OperationCanceledException) when (token.IsCancellationRequested)
 		{
@@ -77,5 +84,12 @@ sealed partial class CaptionTrackReader(DashTrack track, HttpClient httpClient) 
 		{
 			isLoading = false;
 		}
+	}
+
+	// The segment that a Period ends in can have a caption that goes on, which must not show over an advertisement that follows
+	static TimeSpan GetEndInPeriod(CaptionCue cue, DashTrackPeriod period)
+	{
+		var end = cue.End + period.TimeOffset;
+		return end < period.SegmentsEnd ? end : period.SegmentsEnd;
 	}
 }

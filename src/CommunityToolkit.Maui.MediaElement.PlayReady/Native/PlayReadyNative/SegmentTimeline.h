@@ -7,11 +7,43 @@
 #include <string>
 #include <vector>
 
+// ── Open ABI: one track. The managed side reads the manifest and expands its URL templates, so native needs no knowledge of either. ──
+
+// The part of a track in one Period of the manifest. Times are in units of 100 ns.
+struct CtmPlayReadyPeriod
+{
+    const wchar_t* initUrl;             // init-segment URL
+    int64_t        start;               // when the Period starts in the presentation
+    int64_t        timeOffset;          // what to add to a time in its segments to get the time in the presentation
+    int32_t        firstSegment;        // the index in the track of its first segment
+};
+
+struct CtmPlayReadyTrack
+{
+    const CtmPlayReadyPeriod* periods;  // in the order in which they play
+    const wchar_t* segmentUrls;         // the URL of every media segment, one on each line
+    const int64_t* segmentBoundaries;   // the start of every segment, and the end of the last one, in units of 100 ns
+    int32_t        periodCount;
+    int32_t        segmentCount;
+};
+
+// The part of a track in one Period of the manifest, which has its own init segment and its own time in the segments
+struct TrackPeriod
+{
+    std::wstring initUrl;
+    // In units of 100 ns: when the Period starts in the presentation, and what to add to a time in its segments to get the
+    // time in the presentation
+    int64_t start = 0;
+    int64_t timeOffset = 0;
+    int firstSegment = 0;
+};
+
 struct SegmentTimeline
 {
     std::vector<std::wstring> urls;
     // In units of 100 ns: the start of every segment, and the end of the last one
     std::vector<int64_t> boundaries;
+    std::vector<TrackPeriod> periods;
 
     int Count() const { return (int)urls.size(); }
 
@@ -32,20 +64,27 @@ struct SegmentTimeline
         return (std::min)((int)(next - boundaries.begin()), Count());
     }
 
-    // The segment that starts nearest to `time`, or Count() when the end of the media is nearer
-    int NearestTo(int64_t time) const
+    int PeriodOf(int segment) const
     {
-        const int next = FirstFrom(time);
-        return next > 0 && time - StartOf(next - 1) < StartOf(next) - time ? next - 1 : next;
+        int period = 0;
+        while (period + 1 < (int)periods.size() && periods[(size_t)period + 1].firstSegment <= segment) period++;
+        return period;
     }
 
-    // `segmentUrls` has one URL on each line, and `segmentBoundaries` one time more than there are segments
-    static bool TryCreate(const wchar_t* segmentUrls, const int64_t* segmentBoundaries, int32_t segmentCount, SegmentTimeline& timeline)
+    static bool TryCreate(const CtmPlayReadyTrack& track, SegmentTimeline& timeline)
     {
-        if (!segmentUrls || !segmentBoundaries || segmentCount <= 0) return false;
-        timeline.urls = SplitUrls(segmentUrls);
-        timeline.boundaries.assign(segmentBoundaries, segmentBoundaries + segmentCount + 1);
-        return timeline.Count() == segmentCount && std::is_sorted(timeline.boundaries.begin(), timeline.boundaries.end());
+        timeline = {};
+        if (!track.periods || !track.segmentUrls || !track.segmentBoundaries || track.periodCount <= 0 || track.segmentCount <= 0) return false;
+        timeline.urls = SplitUrls(track.segmentUrls);
+        timeline.boundaries.assign(track.segmentBoundaries, track.segmentBoundaries + track.segmentCount + 1);
+        for (int32_t i = 0; i < track.periodCount; i++)
+        {
+            const CtmPlayReadyPeriod& period = track.periods[i];
+            const bool isInOrder = i == 0 ? period.firstSegment == 0 : period.firstSegment > timeline.periods.back().firstSegment;
+            if (!period.initUrl || !*period.initUrl || !isInOrder || period.firstSegment >= track.segmentCount) return false;
+            timeline.periods.push_back({ period.initUrl, period.start, period.timeOffset, period.firstSegment });
+        }
+        return timeline.Count() == track.segmentCount && std::is_sorted(timeline.boundaries.begin(), timeline.boundaries.end());
     }
 
     static std::vector<std::wstring> SplitUrls(const std::wstring& segmentUrls)

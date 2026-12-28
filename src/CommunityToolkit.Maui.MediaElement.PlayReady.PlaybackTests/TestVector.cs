@@ -11,6 +11,9 @@ abstract class TestVector
 
 	public abstract Uri ManifestUrl { get; }
 
+	/// <summary>The manifests of the streams that it is made of, which tell whether their servers are up.</summary>
+	public virtual IEnumerable<Uri> UpstreamManifestUrls => [ManifestUrl];
+
 	public abstract Uri LicenseServerUrl { get; }
 
 	public virtual IReadOnlyDictionary<string, string> LicenseRequestHeaders { get; } = new Dictionary<string, string>();
@@ -19,7 +22,7 @@ abstract class TestVector
 	public virtual byte[]? ManifestOverride => null;
 
 	/// <summary>Where the file is that the player requests as <paramref name="name"/>.</summary>
-	public Uri GetUpstreamUrl(string name) => new(ManifestUrl, name);
+	public virtual Uri GetUpstreamUrl(string name) => new(ManifestUrl, name);
 
 	/// <summary>The track and the number of the media segment that the player requests as <paramref name="name"/>, counted from the
 	/// track's start number, or <see langword="null"/> for any other file.</summary>

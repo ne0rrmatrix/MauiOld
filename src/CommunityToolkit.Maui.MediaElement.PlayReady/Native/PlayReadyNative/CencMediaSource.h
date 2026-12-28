@@ -392,12 +392,17 @@ struct Sample
     std::vector<uint8_t> data;                 // Annex-B H.264; converted byte-for-byte from MP4/AVCC before delivery
     std::vector<uint8_t> iv;                   // CENC IV, preserved at the tenc-declared size (normally 8 bytes)
     std::vector<Subsample> subsamples;         // clear/encrypted byte runs (empty => whole-sample encrypted)
-    uint64_t timeTicks = 0;                    // presentation time in media timescale ticks
-    uint64_t decodeTicks = 0;                  // decode time in media timescale ticks (DTS; differs for B frames)
+    // In ticks of the media timescale, as ParseSegment reads them, until PlaceOnTimeline turns them into units of 100 ns
+    // of the presentation: the streams hold samples of several Periods, which can differ in timescale.
+    uint64_t timeTicks = 0;                    // presentation time
+    uint64_t decodeTicks = 0;                  // decode time (DTS; differs for B frames)
     uint64_t durTicks = 0;
     bool keyframe = false;
     bool encrypted = false;
-    std::shared_ptr<const struct InitInfo> newFormat;   // set on the first sample of another representation of the video
+    // From PlaceOnTimeline
+    int segment = 0;                           // the index in the track of the segment that has the sample
+    bool startsSegment = false;
+    std::shared_ptr<const InitInfo> format;    // of the Period and the representation that the sample is from
 };
 
 // Media Foundation's H.264 decoder consumes Annex-B access units (start-code-prefixed NALs), while ISO BMFF stores
@@ -654,7 +659,104 @@ static int ParseSegment(const std::vector<uint8_t>& seg, const InitInfo& info, s
     return produced;
 }
 
+// `ticks` of the media timescale in units of 100 ns, at most kMaxMediaTicks: the time comes from the network, and it must not wrap
+static int64_t To100ns(uint64_t ticks, uint64_t timescale)
+{
+    const uint64_t seconds = ticks / timescale;
+    if (seconds >= kMaxMediaTicks / 10'000'000) return (int64_t)kMaxMediaTicks;
+    return (int64_t)(seconds * 10'000'000 + ticks % timescale * 10'000'000 / timescale);
+}
+
+// Moves the samples of one segment, as ParseSegment gives them, onto the timeline of the presentation. A segment can start
+// before its Period does: audio from before it is dropped, and video, which later frames are decoded from, is shown at the start.
+static void PlaceOnTimeline(std::vector<Sample>& samples, const std::shared_ptr<const InitInfo>& format, int segment,
+                            int64_t periodStart, int64_t timeOffset)
+{
+    std::vector<Sample> placed;
+    placed.reserve(samples.size());
+    for (Sample& s : samples)
+    {
+        const int64_t start = To100ns(s.timeTicks, format->timescale) + timeOffset;
+        const int64_t end = To100ns(s.timeTicks + s.durTicks, format->timescale) + timeOffset;
+        if (format->kind == TrackKind::Audio && end <= periodStart) continue;
+        s.durTicks = (uint64_t)(end - start);
+        s.timeTicks = (uint64_t)(std::max)(start, periodStart);
+        s.decodeTicks = (uint64_t)(std::max)(To100ns(s.decodeTicks, format->timescale) + timeOffset, 0LL);
+        s.segment = segment;
+        s.startsSegment = placed.empty();
+        s.format = format;
+        placed.push_back(std::move(s));
+    }
+    samples = std::move(placed);
+}
+
 } // namespace cenc
+
+static winrt::com_ptr<IMFMediaType> BuildH264MediaType(const cenc::InitInfo& info)
+{
+    winrt::com_ptr<IMFMediaType> mt;
+    winrt::check_hresult(MFCreateMediaType(mt.put()));
+    mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    mt->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+    MFSetAttributeSize(mt.get(), MF_MT_FRAME_SIZE, info.width, info.height);
+    mt->SetUINT32(MF_MT_INTERLACE_MODE, 2 /*MFVideoInterlace_Progressive*/);
+    if (!info.spspps.empty()) mt->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER, info.spspps.data(), (UINT32)info.spspps.size());
+    mt->SetUINT32(MF_MT_ORIGINAL_4CC, info.codec4cc ? info.codec4cc : cenc::fourcc("avc1"));
+    return mt;
+}
+
+/// Build the AAC media type for the protected pipeline. Two things here are easy to get silently wrong:
+///  • MF wants the AAC configuration as MF_MT_USER_DATA in the HEAACWAVEINFO layout — the 12 bytes that FOLLOW the
+///    WAVEFORMATEX part (payload type, profile-level, struct type, two reserved fields) and THEN the raw
+///    AudioSpecificConfig. Handing it the bare ASC produces a type MF accepts and then fails to decode.
+///  • payload type 0 means "raw AAC access units" (what fMP4 stores). Anything else describes ADTS/ADIF framing that
+///    our samples do not have.
+static winrt::com_ptr<IMFMediaType> BuildAacMediaType(const cenc::InitInfo& a)
+{
+    winrt::com_ptr<IMFMediaType> mt;
+    winrt::check_hresult(MFCreateMediaType(mt.put()));
+    mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+    mt->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
+    mt->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, a.sampleRate ? a.sampleRate : 44100);
+    mt->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, a.channels ? a.channels : 2);
+    mt->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+    mt->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 1);
+    mt->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE);
+    if (a.avgBitrate) mt->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, a.avgBitrate / 8);
+    // AAC-LC unless the AudioSpecificConfig says otherwise; 0x29 is the AAC-LC profile-level indication MF expects.
+    const uint16_t profileLevel = 0x29;
+    mt->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0);
+    mt->SetUINT32(MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, profileLevel);
+
+    std::vector<uint8_t> userData(12, 0);
+    userData[0] = 0; userData[1] = 0;                                   // wPayloadType = 0 (raw AAC)
+    userData[2] = (uint8_t)(profileLevel & 0xFF); userData[3] = (uint8_t)(profileLevel >> 8);
+    userData[4] = 0; userData[5] = 0;                                   // wStructType = 0 (AudioSpecificConfig follows)
+    userData.insert(userData.end(), a.asc.begin(), a.asc.end());
+    mt->SetBlob(MF_MT_USER_DATA, userData.data(), (UINT32)userData.size());
+    return mt;
+}
+
+/// The type that a stream descriptor announces: of the samples themselves, or a protected envelope around it.
+static winrt::com_ptr<IMFMediaType> BuildStreamType(const cenc::InitInfo& info, bool isProtected)
+{
+    const bool isAudio = info.kind == cenc::TrackKind::Audio;
+    const auto type = isAudio ? BuildAacMediaType(info) : BuildH264MediaType(info);
+    if (!isProtected) return type;
+    // Protected-stream advertisement, the Firefox desktop-MFCDM way (gecko MFMediaEngineVideoStream::CreateMediaType +
+    // MFMediaEngineStream::GenerateStreamDescriptor): WRAP the fully-populated clear H.264 type into a
+    // MFMediaType_Protected envelope with MFWrapMediaType and set MF_SD_PROTECTED=1 on the stream descriptor. That is
+    // what tells the media engine's modern EME pipeline "insert the CDM's decryptor before the decoder for this
+    // stream"; without it the engine wires our encrypted samples STRAIGHT into the H.264 decoder, which rejects the
+    // first ciphertext-bearing sample as MF_E_INVALIDREQUEST (decode error 3). (Stamping the raw MF_MT_PROTECTED
+    // attribute on an UNWRAPPED clear type instead selects the legacy ITA/OTA topology, whose trust verification fails
+    // with 0xC00D715B.) The pipeline unwraps the type (MFUnwrapMediaType) after the decryptor, so the decoder still
+    // sees the real H.264 type.
+    winrt::com_ptr<IMFMediaType> wrapped;
+    HRESULT hr = MFWrapMediaType(type.get(), MFMediaType_Protected, isAudio ? MFAudioFormat_AAC : MFVideoFormat_H264, wrapped.put());
+    if (FAILED(hr)) LogLine("[cenc-src] MFWrapMediaType(Protected) failed hr=" + HrText(hr));
+    return SUCCEEDED(hr) ? wrapped : type;
+}
 
 // ════════════════════════════════════════════════════════════════════════════════════════════════════════════════
 //  Custom IMFMediaStream — serves the demuxed encrypted samples with CENC per-sample attributes.
@@ -667,7 +769,8 @@ struct CencMediaStream : winrt::implements<CencMediaStream, IMFMediaStream>
     winrt::com_ptr<IMFStreamDescriptor> m_sd;
     IMFMediaSource* m_source = nullptr;   // weak (the source owns this stream)
     std::vector<cenc::Sample> m_samples;
-    cenc::InitInfo m_info;
+    bool m_isProtected = false;           // whether the stream descriptor announces encrypted samples
+    std::shared_ptr<const cenc::InitInfo> m_deliveredFormat;   // what Media Foundation was last told the samples are
     size_t m_next = 0;
     DWORD m_streamId = 1;                 // 1 = video, 2 = audio (matches the stream descriptors in BuildCencSource)
     bool m_started = false, m_paused = false, m_eos = false, m_discontinuity = true, m_shutdown = false;
@@ -675,7 +778,6 @@ struct CencMediaStream : winrt::implements<CencMediaStream, IMFMediaStream>
     // whole track to download. Until m_complete is set, running out of samples is STARVATION (park the request and
     // satisfy it when more arrive), not end-of-stream — reporting EOS there would truncate the track to its prefix.
     bool m_complete = false;
-    uint64_t m_mediaStartDecodeTicks = 0;   // decode time of the media's first sample: the startup burst starts at its first segment
     std::vector<winrt::com_ptr<::IUnknown>> m_pausedRequests;
     std::vector<winrt::com_ptr<::IUnknown>> m_starvedRequests;
     std::mutex m_mx;
@@ -736,7 +838,7 @@ struct CencMediaStream : winrt::implements<CencMediaStream, IMFMediaStream>
             if (!m_eos) { m_eos = true; m_queue->QueueEventParamVar(MEEndOfStream, GUID_NULL, S_OK, nullptr); NotifySourceEnded(); }
             return S_OK;
         }
-        if (m_samples[m_next].newFormat) AnnounceFormatLocked(*m_samples[m_next].newFormat);
+        AnnounceFormatLocked(m_samples[m_next].format);
         winrt::com_ptr<IMFSample> sample;
         HRESULT hr = MakeSample(m_samples[m_next], sample.put());
         if (FAILED(hr)) return hr;
@@ -761,14 +863,7 @@ struct CencMediaStream : winrt::implements<CencMediaStream, IMFMediaStream>
             LONGLONG requested100ns = startPos && startPos->vt == VT_I8
                 ? std::max<LONGLONG>(0, startPos->hVal.QuadPart)
                 : 0;
-            uint64_t targetTicks = 0;
-            if (m_info.timescale > 0)
-            {
-                uint64_t wholeSeconds = (uint64_t)requested100ns / 10000000ULL;
-                uint64_t remainder100ns = (uint64_t)requested100ns % 10000000ULL;
-                targetTicks = wholeSeconds * m_info.timescale +
-                              (remainder100ns * m_info.timescale) / 10000000ULL;
-            }
+            const uint64_t targetTicks = (uint64_t)requested100ns;
 
             size_t best = 0;
             uint64_t bestTime = 0;
@@ -872,18 +967,32 @@ struct CencMediaStream : winrt::implements<CencMediaStream, IMFMediaStream>
         ReleaseStarvedLocked();
     }
 
-    /// The protected wrapper remains the same stream type: update its display and configuration attributes, and publish the
-    /// standard format-change event right before the first sample that has the format. That sample also carries the new
-    /// SPS/PPS, which is the decoder-authoritative configuration for H.264 dynamic resolution changes.
-    void AnnounceFormatLocked(const cenc::InitInfo& info)
+    /// Publishes the standard format-change event right before the first sample that has another format than the one before: of
+    /// another representation of the video, or of a Period that was encoded differently.
+    void AnnounceFormatLocked(const std::shared_ptr<const cenc::InitInfo>& format)
     {
+        const auto previous = std::exchange(m_deliveredFormat, format);
+        if (format == previous || !previous) return;
         winrt::com_ptr<IMFMediaTypeHandler> handler;
-        winrt::com_ptr<IMFMediaType> current;
-        if (!m_sd || FAILED(m_sd->GetMediaTypeHandler(handler.put())) || FAILED(handler->GetCurrentMediaType(current.put()))) return;
-        MFSetAttributeSize(current.get(), MF_MT_FRAME_SIZE, info.width, info.height);
-        if (!info.spspps.empty())
-            current->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER, info.spspps.data(), (UINT32)info.spspps.size());
-        m_queue->QueueEventParamUnk(MEStreamFormatChanged, GUID_NULL, S_OK, current.get());
+        winrt::com_ptr<IMFMediaType> type;
+        if (!m_sd || FAILED(m_sd->GetMediaTypeHandler(handler.put()))) return;
+        if (format->kind == cenc::TrackKind::Audio)
+        {
+            if (format->asc == previous->asc && format->sampleRate == previous->sampleRate && format->channels == previous->channels) return;
+            type = BuildStreamType(*format, m_isProtected);
+            handler->SetCurrentMediaType(type.get());
+        }
+        else
+        {
+            if (format->width == previous->width && format->height == previous->height && format->spspps == previous->spspps) return;
+            // The protected wrapper remains the same stream type: only its display and configuration attributes change. The sample
+            // also carries the new SPS/PPS, which is the decoder-authoritative configuration for H.264 dynamic resolution changes.
+            if (FAILED(handler->GetCurrentMediaType(type.put()))) return;
+            MFSetAttributeSize(type.get(), MF_MT_FRAME_SIZE, format->width, format->height);
+            if (!format->spspps.empty())
+                type->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER, format->spspps.data(), (UINT32)format->spspps.size());
+        }
+        m_queue->QueueEventParamUnk(MEStreamFormatChanged, GUID_NULL, S_OK, type.get());
     }
 
     /// Splice the target representation's segment into the timeline at ITS OWN presentation time. The feeder calls this at a segment boundary at-or-after the playhead, so everything between the
@@ -891,13 +1000,11 @@ struct CencMediaStream : winrt::implements<CencMediaStream, IMFMediaStream>
     /// m_next unconditionally — what this used to do — deleted every buffered sample under the playhead and refilled
     /// from the feeder's stale cursor, which is what punched a multi-second hole in the video while audio kept running:
     /// the frozen frame.) Already delivered samples remain owned by Media Foundation.
-    void SwitchVideoRepresentation(const cenc::InitInfo& nextInfo, std::vector<cenc::Sample>&& replacement)
+    void SwitchVideoRepresentation(std::vector<cenc::Sample>&& replacement)
     {
         std::lock_guard<std::mutex> g(m_mx);
-        if (m_shutdown || nextInfo.kind != cenc::TrackKind::Video || replacement.empty()) return;
-        replacement.front().newFormat = std::make_shared<const cenc::InitInfo>(nextInfo);
+        if (m_shutdown || replacement.empty()) return;
         const size_t at = SpliceLocked(std::move(replacement));
-        m_info = nextInfo;
         // Only the sample delivered NEXT may be flagged discontinuous. When the splice lands ahead of the playhead the
         // next sample is still old-representation continuous video; flagging it would make the decoder drop frames all
         // the way to the new keyframe.
@@ -935,49 +1042,29 @@ struct CencMediaStream : winrt::implements<CencMediaStream, IMFMediaStream>
     int64_t AheadDurationMs()
     {
         std::lock_guard<std::mutex> g(m_mx);
-        if (m_info.timescale == 0 || m_next >= m_samples.size()) return 0;
+        if (m_next >= m_samples.size()) return 0;
         uint64_t start = m_samples[m_next].timeTicks;
         auto const& last = m_samples.back();
         uint64_t end = last.timeTicks + last.durTicks;
-        return end > start ? (int64_t)(((end - start) * 1000ULL) / m_info.timescale) : 0;
+        return end > start ? (int64_t)((end - start) / 10'000) : 0;
     }
     int64_t NextSampleTimeMs()
     {
         std::lock_guard<std::mutex> g(m_mx);
-        return m_info.timescale > 0 && m_next < m_samples.size()
-            ? (int64_t)((m_samples[m_next].timeTicks * 1000ULL) / m_info.timescale)
-            : 0;
+        return m_next < m_samples.size() ? (int64_t)(m_samples[m_next].timeTicks / 10'000) : 0;
     }
 
-    /// Can a seek to `targetMs` be served from what is ALREADY buffered? This is what turns a backward scrub into an
-    /// instant reposition instead of three serial TLS-handshaking GETs. Video needs a KEYFRAME at or before the target
-    /// (that is what Start() repositions to); audio only needs coverage. Both need CONTIGUOUS coverage past the target
-    /// — a buffer with a hole in it (left by an earlier forward seek) must not report the far side as seekable.
-    bool CanSeekTo(int64_t targetMs, bool requireKeyframe)
+    /// The segment to fetch after a seek to `targetMs` that what is ALREADY buffered can serve, or -1 when it cannot. Serving it
+    /// turns a backward scrub into an instant reposition instead of three serial TLS-handshaking GETs. Video needs a KEYFRAME at
+    /// or before the target (that is what Start() repositions to); audio only needs coverage.
+    ///
+    /// The segment is the one after the CONTIGUOUS run that the seek plays from: the buffer can hold another run further on (fed
+    /// for an earlier forward seek), which would otherwise play right after this one.
+    int SegmentAfterRun(int64_t targetMs, bool requireKeyframe)
     {
         std::lock_guard<std::mutex> g(m_mx);
-        uint64_t target = 0, reach = 0, decodeReach = 0;
-        return TryGetRunEndLocked(targetMs, requireKeyframe, target, reach, decodeReach) && reach > target;
-    }
-
-    /// The end, in ms of decode time, of the contiguous buffered run that a seek to `targetMs` plays from, or -1 when the buffer
-    /// cannot serve it. Decode time, because segments are cut there: it is where the segment after the run starts, and where
-    /// the feeder's own count of what it fed ends. After such a seek the feeder must continue from there: the buffer can hold
-    /// another run further on (fed for an earlier forward seek), which would otherwise play right after this one.
-    int64_t RunEndMs(int64_t targetMs, bool requireKeyframe)
-    {
-        std::lock_guard<std::mutex> g(m_mx);
-        uint64_t target = 0, reach = 0, decodeReach = 0;
-        if (!TryGetRunEndLocked(targetMs, requireKeyframe, target, reach, decodeReach) || reach <= target) return -1;
-        return (int64_t)((decodeReach * 1000ULL) / m_info.timescale);
-    }
-
-    /// `reach` is the presentation time the run covers up to; `decodeReach` is where it ends in decode time.
-    bool TryGetRunEndLocked(int64_t targetMs, bool requireKeyframe, uint64_t& target, uint64_t& reach, uint64_t& decodeReach)
-    {
-        if (m_shutdown || m_info.timescale == 0 || m_samples.empty()) return false;
-        if (targetMs < 0) targetMs = 0;
-        target = ((uint64_t)targetMs * m_info.timescale) / 1000ULL;
+        if (m_shutdown || m_samples.empty()) return -1;
+        const uint64_t target = (uint64_t)(std::max)(targetMs, 0LL) * 10'000;
         size_t anchor = m_samples.size();
         for (size_t i = 0; i < m_samples.size(); i++)
         {
@@ -987,24 +1074,21 @@ struct CencMediaStream : winrt::implements<CencMediaStream, IMFMediaStream>
         // A target before the first frame: with B-frames and no edit list the first keyframe is presented after 0 (its
         // composition offset), so a seek to 0 (Stop, a replay) finds no keyframe at or before it. While the buffer still holds
         // the media's first sample, the media plays from there, which is where Start() repositions to.
-        if (anchor == m_samples.size() && m_samples.front().decodeTicks == m_mediaStartDecodeTicks &&
-            (!requireKeyframe || m_samples.front().keyframe))
+        const cenc::Sample& first = m_samples.front();
+        if (anchor == m_samples.size() && first.segment == 0 && first.startsSegment && (!requireKeyframe || first.keyframe))
             anchor = 0;
-        if (anchor == m_samples.size()) return false;
-        // Samples are stored in decode order, so the buffer is contiguous where DECODE times are. Presentation times are not
-        // in order with B-frames: they jump ahead right after every keyframe, so checking them would end every run one frame
-        // after its keyframe, and almost no seek would be served from the buffer.
-        reach = m_samples[anchor].timeTicks;
-        decodeReach = m_samples[anchor].decodeTicks;
+        if (anchor == m_samples.size()) return -1;
+        // Every segment is appended whole, so the buffer is contiguous where segment numbers are. Times cannot tell: with
+        // B-frames they jump ahead right after every keyframe, and a Period can end before or after its last segment does.
+        uint64_t reach = 0;
+        int segment = m_samples[anchor].segment;
         for (size_t i = anchor; i < m_samples.size(); i++)
         {
-            if (m_samples[i].decodeTicks > decodeReach) break;   // gap in the buffer — coverage ends here
-            const uint64_t decodeEnd = m_samples[i].decodeTicks + m_samples[i].durTicks;
-            if (decodeEnd > decodeReach) decodeReach = decodeEnd;
-            const uint64_t end = m_samples[i].timeTicks + m_samples[i].durTicks;
-            if (end > reach) reach = end;
+            if (m_samples[i].segment > segment + 1 || m_samples[i].segment < segment) break;
+            segment = m_samples[i].segment;
+            reach = (std::max)(reach, m_samples[i].timeTicks + m_samples[i].durTicks);
         }
-        return true;
+        return reach > target ? segment + 1 : -1;
     }
 
     bool IsShutdown() { std::lock_guard<std::mutex> g(m_mx); return m_shutdown; }
@@ -1037,25 +1121,25 @@ struct CencMediaStream : winrt::implements<CencMediaStream, IMFMediaStream>
         buf->SetCurrentLength((DWORD)s.data.size());
         sample->AddBuffer(buf.get());
 
-        auto toMf = [&](uint64_t ticks) -> LONGLONG { return (LONGLONG)((ticks * 10000000ULL) / m_info.timescale); };
-        sample->SetSampleTime(toMf(s.timeTicks));
-        sample->SetSampleDuration(toMf(s.durTicks));
-        sample->SetUINT64(MFSampleExtension_DecodeTimestamp, (UINT64)toMf(s.decodeTicks));
+        sample->SetSampleTime((LONGLONG)s.timeTicks);
+        sample->SetSampleDuration((LONGLONG)s.durTicks);
+        sample->SetUINT64(MFSampleExtension_DecodeTimestamp, s.decodeTicks);
         if (s.keyframe) sample->SetUINT32(MFSampleExtension_CleanPoint, 1);
 
         if (s.encrypted)
         {
+            const cenc::InitInfo& format = *s.format;
             sample->SetUINT32(MFSampleExtension_Encryption_ProtectionScheme,
-                              m_info.scheme == 1 ? MF_SAMPLE_ENCRYPTION_PROTECTION_SCHEME_AES_CBC
+                              format.scheme == 1 ? MF_SAMPLE_ENCRYPTION_PROTECTION_SCHEME_AES_CBC
                                                  : MF_SAMPLE_ENCRYPTION_PROTECTION_SCHEME_AES_CTR);
             // ISO BMFF tenc stores default_KID as a 16-byte big-endian UUID. MFSampleExtension_Content_KeyID is a
             // Windows GUID, whose Data1/Data2/Data3 fields have little-endian in-memory representation. A raw memcpy
             // asks the CDM for a different key even though the proactively licensed key reports USABLE.
             GUID kid{};
-            kid.Data1 = cenc::rd32(m_info.kid);
-            kid.Data2 = cenc::rd16(m_info.kid + 4);
-            kid.Data3 = cenc::rd16(m_info.kid + 6);
-            memcpy(kid.Data4, m_info.kid + 8, 8);
+            kid.Data1 = cenc::rd32(format.kid);
+            kid.Data2 = cenc::rd16(format.kid + 4);
+            kid.Data3 = cenc::rd16(format.kid + 6);
+            memcpy(kid.Data4, format.kid + 8, 8);
             sample->SetGUID(MFSampleExtension_Content_KeyID, kid);
             sample->SetBlob(MFSampleExtension_Encryption_SampleID, s.iv.data(), (UINT32)s.iv.size());
             if (!s.subsamples.empty())
@@ -1068,10 +1152,10 @@ struct CencMediaStream : winrt::implements<CencMediaStream, IMFMediaStream>
                 sample->SetBlob(MFSampleExtension_Encryption_SubSample_Mapping,
                                 (const UINT8*)map.data(), (UINT32)(map.size() * sizeof(uint32_t)));
             }
-            if (m_info.scheme == 1)
+            if (format.scheme == 1)
             {
-                sample->SetUINT32(MFSampleExtension_Encryption_CryptByteBlock, m_info.cryptByteBlock);
-                sample->SetUINT32(MFSampleExtension_Encryption_SkipByteBlock, m_info.skipByteBlock);
+                sample->SetUINT32(MFSampleExtension_Encryption_CryptByteBlock, format.cryptByteBlock);
+                sample->SetUINT32(MFSampleExtension_Encryption_SkipByteBlock, format.skipByteBlock);
             }
         }
         *ppSample = sample.detach();
@@ -1304,153 +1388,60 @@ inline void CencMediaStream::NotifySourceEnded()
 // ════════════════════════════════════════════════════════════════════════════════════════════════════════════════
 //  Factory: build the media type / stream descriptor / presentation descriptor and wire the demuxed samples.
 // ════════════════════════════════════════════════════════════════════════════════════════════════════════════════
-/// The audio track, handed to <see cref="BuildCencSource"/> alongside the video. Absent (null) ⇒ video only.
-struct CencAudioFeed
+/// One track of the source: what is fetched of it so far.
+struct CencTrackFeed
 {
-    cenc::InitInfo info;
+    std::shared_ptr<const cenc::InitInfo> format;   // of the first Period
+    bool isProtected = false;                       // whether any Period is encrypted: only then does the pipeline get a decryptor
     std::vector<cenc::Sample> samples;
 };
 
-/// Build the AAC media type for the protected pipeline. Two things here are easy to get silently wrong:
-///  • MF wants the AAC configuration as MF_MT_USER_DATA in the HEAACWAVEINFO layout — the 12 bytes that FOLLOW the
-///    WAVEFORMATEX part (payload type, profile-level, struct type, two reserved fields) and THEN the raw
-///    AudioSpecificConfig. Handing it the bare ASC produces a type MF accepts and then fails to decode.
-///  • payload type 0 means "raw AAC access units" (what fMP4 stores). Anything else describes ADTS/ADIF framing that
-///    our samples do not have.
-static winrt::com_ptr<IMFMediaType> BuildAacMediaType(const cenc::InitInfo& a)
+static winrt::com_ptr<IMFStreamDescriptor> BuildStreamDescriptor(DWORD streamId, const CencTrackFeed& track)
 {
-    winrt::com_ptr<IMFMediaType> mt;
-    winrt::check_hresult(MFCreateMediaType(mt.put()));
-    mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-    mt->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
-    mt->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, a.sampleRate ? a.sampleRate : 44100);
-    mt->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, a.channels ? a.channels : 2);
-    mt->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
-    mt->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 1);
-    mt->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE);
-    if (a.avgBitrate) mt->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, a.avgBitrate / 8);
-    // AAC-LC unless the AudioSpecificConfig says otherwise; 0x29 is the AAC-LC profile-level indication MF expects.
-    const uint16_t profileLevel = 0x29;
-    mt->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0);
-    mt->SetUINT32(MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, profileLevel);
-
-    std::vector<uint8_t> userData(12, 0);
-    userData[0] = 0; userData[1] = 0;                                   // wPayloadType = 0 (raw AAC)
-    userData[2] = (uint8_t)(profileLevel & 0xFF); userData[3] = (uint8_t)(profileLevel >> 8);
-    userData[4] = 0; userData[5] = 0;                                   // wStructType = 0 (AudioSpecificConfig follows)
-    userData.insert(userData.end(), a.asc.begin(), a.asc.end());
-    mt->SetBlob(MF_MT_USER_DATA, userData.data(), (UINT32)userData.size());
-    return mt;
+    const auto type = BuildStreamType(*track.format, track.isProtected);
+    IMFMediaType* types[1] = { type.get() };
+    winrt::com_ptr<IMFStreamDescriptor> descriptor;
+    winrt::check_hresult(MFCreateStreamDescriptor(streamId, 1, types, descriptor.put()));
+    if (track.isProtected) descriptor->SetUINT32(MF_SD_PROTECTED, 1);
+    winrt::com_ptr<IMFMediaTypeHandler> handler;
+    winrt::check_hresult(descriptor->GetMediaTypeHandler(handler.put()));
+    winrt::check_hresult(handler->SetCurrentMediaType(type.get()));
+    return descriptor;
 }
 
+/// <param name="tracks">The video, and the audio when there is one.</param>
 /// <param name="totalDuration100ns">The WHOLE track's duration when only a prefix has been demuxed so far. Required for a
 /// streaming build: deriving the presentation duration from the samples in hand would declare the track to be as long as
 /// the initial burst (~16s), and the media engine then treats every later position as past the end — the seek bar pins,
 /// the clock overshoots ("0:36 / 0:08"), and Play() after a Pause does nothing because the presentation already ended.</param>
-static winrt::com_ptr<CencMediaSource> BuildCencSource(const cenc::InitInfo& info, std::vector<cenc::Sample>&& samples,
-                                                       CencAudioFeed* audio = nullptr, bool streaming = false,
-                                                       uint64_t totalDuration100ns = 0)
+static winrt::com_ptr<CencMediaSource> BuildCencSource(std::vector<CencTrackFeed>&& tracks, bool streaming, uint64_t totalDuration100ns)
 {
-    winrt::com_ptr<IMFMediaType> mt;
-    winrt::check_hresult(MFCreateMediaType(mt.put()));
-    mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    mt->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
-    MFSetAttributeSize(mt.get(), MF_MT_FRAME_SIZE, info.width, info.height);
-    mt->SetUINT32(MF_MT_INTERLACE_MODE, 2 /*MFVideoInterlace_Progressive*/);
-    if (!info.spspps.empty()) mt->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER, info.spspps.data(), (UINT32)info.spspps.size());
-    mt->SetUINT32(MF_MT_ORIGINAL_4CC, info.codec4cc ? info.codec4cc : cenc::fourcc("avc1"));
-    // Protected-stream advertisement, the Firefox desktop-MFCDM way (gecko MFMediaEngineVideoStream::CreateMediaType +
-    // MFMediaEngineStream::GenerateStreamDescriptor): WRAP the fully-populated clear H.264 type into a
-    // MFMediaType_Protected envelope with MFWrapMediaType and set MF_SD_PROTECTED=1 on the stream descriptor. That is
-    // what tells the media engine's modern EME pipeline "insert the CDM's decryptor before the decoder for this
-    // stream"; without it the engine wires our encrypted samples STRAIGHT into the H.264 decoder, which rejects the
-    // first ciphertext-bearing sample as MF_E_INVALIDREQUEST (decode error 3). (Stamping the raw MF_MT_PROTECTED
-    // attribute on an UNWRAPPED clear type instead selects the legacy ITA/OTA topology, whose trust verification fails
-    // with 0xC00D715B.) The pipeline unwraps the type (MFUnwrapMediaType) after the decryptor, so the decoder still
-    // sees the real H.264 type.
-    winrt::com_ptr<IMFMediaType> streamType = mt;
-    if (info.encrypted)
-    {
-        winrt::com_ptr<IMFMediaType> wrapped;
-        HRESULT hrWrap = MFWrapMediaType(mt.get(), MFMediaType_Protected, MFVideoFormat_H264, wrapped.put());
-        if (FAILED(hrWrap)) LogLine("[cenc-src] MFWrapMediaType(Protected, H.264) failed hr=" + HrText(hrWrap));
-        if (SUCCEEDED(hrWrap)) streamType = wrapped;
-    }
-
-    winrt::com_ptr<IMFStreamDescriptor> sd;
-    IMFMediaType* mts[1] = { streamType.get() };
-    winrt::check_hresult(MFCreateStreamDescriptor(1 /*streamId*/, 1, mts, sd.put()));
-    if (info.encrypted) sd->SetUINT32(MF_SD_PROTECTED, 1);
-    {
-        winrt::com_ptr<IMFMediaTypeHandler> mth;
-        winrt::check_hresult(sd->GetMediaTypeHandler(mth.put()));
-        winrt::check_hresult(mth->SetCurrentMediaType(streamType.get()));
-    }
-
-    // ── the audio stream, same protected envelope as the video ───────────────────────────────────────────────────────
-    winrt::com_ptr<IMFStreamDescriptor> audioSd;
-    if (audio)
-    {
-        auto audioMt = BuildAacMediaType(audio->info);
-        winrt::com_ptr<IMFMediaType> audioStreamType = audioMt;
-        if (audio->info.encrypted)
-        {
-            winrt::com_ptr<IMFMediaType> wrapped;
-            HRESULT hrWrap = MFWrapMediaType(audioMt.get(), MFMediaType_Protected, MFAudioFormat_AAC, wrapped.put());
-            if (FAILED(hrWrap)) LogLine("[cenc-src] MFWrapMediaType(Protected, AAC) failed hr=" + HrText(hrWrap));
-            if (SUCCEEDED(hrWrap)) audioStreamType = wrapped;
-        }
-        IMFMediaType* amts[1] = { audioStreamType.get() };
-        winrt::check_hresult(MFCreateStreamDescriptor(2 /*streamId*/, 1, amts, audioSd.put()));
-        if (audio->info.encrypted) audioSd->SetUINT32(MF_SD_PROTECTED, 1);
-        winrt::com_ptr<IMFMediaTypeHandler> amth;
-        winrt::check_hresult(audioSd->GetMediaTypeHandler(amth.put()));
-        winrt::check_hresult(amth->SetCurrentMediaType(audioStreamType.get()));
-    }
-
-    winrt::com_ptr<IMFPresentationDescriptor> pd;
-    IMFStreamDescriptor* sds[2] = { sd.get(), audioSd.get() };
-    winrt::check_hresult(MFCreatePresentationDescriptor(audioSd ? 2 : 1, sds, pd.put()));
-    pd->SelectStream(0);
-    if (audioSd) pd->SelectStream(1);
-
+    auto source = winrt::make_self<CencMediaSource>();
+    std::vector<winrt::com_ptr<IMFStreamDescriptor>> descriptors;
     // Presentation duration = the longer of the two tracks. Reporting only the video's would cut the last audio samples
     // off (they routinely extend past the final frame), and reporting a partial prefix would make the seek bar lie while
     // the rest of the track is still being fetched — so a STREAMING build reports the caller-supplied total instead.
-    auto endOf = [](const std::vector<cenc::Sample>& v, uint64_t timescale) -> uint64_t {
-        uint64_t endTicks = 0;
-        for (auto const& s : v) { uint64_t e = s.timeTicks + s.durTicks; if (e > endTicks) endTicks = e; }
-        return timescale ? (endTicks * 10000000ULL) / timescale : 0;
-    };
-    uint64_t dur100ns = endOf(samples, info.timescale);
-    if (audio) dur100ns = std::max<uint64_t>(dur100ns, endOf(audio->samples, audio->info.timescale));
-    if (totalDuration100ns > dur100ns) dur100ns = totalDuration100ns;   // streaming: the WHOLE track, not the prefix
-    if (dur100ns) pd->SetUINT64(MF_PD_DURATION, (UINT64)dur100ns);
-
-    auto source = winrt::make_self<CencMediaSource>();
-    auto stream = winrt::make_self<CencMediaStream>();
-    stream->m_sd = sd;
-    stream->m_source = (IMFMediaSource*)source.get();   // weak — source holds the strong ref
-    stream->m_info = info;
-    if (!samples.empty()) stream->m_mediaStartDecodeTicks = samples.front().decodeTicks;
-    stream->m_samples = std::move(samples);
-    stream->m_streamId = 1;
-    stream->m_complete = !streaming;
-    source->m_pd = pd;
-    source->m_streams.push_back(stream);
-
-    if (audio)
+    uint64_t duration = totalDuration100ns;
+    for (CencTrackFeed& track : tracks)
     {
-        auto astream = winrt::make_self<CencMediaStream>();
-        astream->m_sd = audioSd;
-        astream->m_source = (IMFMediaSource*)source.get();
-        astream->m_info = audio->info;
-        if (!audio->samples.empty()) astream->m_mediaStartDecodeTicks = audio->samples.front().decodeTicks;
-        astream->m_samples = std::move(audio->samples);
-        astream->m_streamId = 2;
-        astream->m_complete = !streaming;
-        source->m_streams.push_back(astream);
+        for (auto const& s : track.samples) duration = (std::max)(duration, s.timeTicks + s.durTicks);
+        auto stream = winrt::make_self<CencMediaStream>();
+        stream->m_streamId = (DWORD)descriptors.size() + 1;
+        stream->m_sd = BuildStreamDescriptor(stream->m_streamId, track);
+        stream->m_source = (IMFMediaSource*)source.get();   // weak — source holds the strong ref
+        stream->m_isProtected = track.isProtected;
+        stream->m_deliveredFormat = track.format;
+        stream->m_samples = std::move(track.samples);
+        stream->m_complete = !streaming;
+        descriptors.push_back(stream->m_sd);
+        source->m_streams.push_back(stream);
     }
+
+    std::vector<IMFStreamDescriptor*> descriptorPointers;
+    for (auto const& descriptor : descriptors) descriptorPointers.push_back(descriptor.get());
+    winrt::check_hresult(MFCreatePresentationDescriptor((DWORD)descriptorPointers.size(), descriptorPointers.data(), source->m_pd.put()));
+    for (DWORD i = 0; i < (DWORD)descriptorPointers.size(); i++) source->m_pd->SelectStream(i);
+    if (duration) source->m_pd->SetUINT64(MF_PD_DURATION, duration);
     return source;
 }
 

@@ -1,5 +1,5 @@
 // Tests of the media parser of CommunityToolkit.Maui.MediaElement.PlayReady's native component (CencMediaSource.h) and of the segment
-// lists that its feeder follows (SegmentTimeline.h). The init and media segments are built byte by byte, so they run without the network, a license or a GPU. Exit code: the number of failed tests.
+// lists that its feeder follows (SegmentTimeline.h), and of the buffer of its streams. The init and media segments are built byte by byte, so they run without the network, a license or a GPU. Exit code: the number of failed tests.
 // The parser is static code that PlayReadyNative.cpp includes after the helpers and headers it uses, so the tests include that file.
 #include "PlayReadyNative.cpp"
 #include "Mp4Builder.h"
@@ -509,19 +509,6 @@ namespace
         ExpectEqual(3, (uint64_t)video.FirstFrom(60 * second), "past the end of the media");
     }
 
-    void ARunEndBelongsToTheNearestBoundary()
-    {
-        // Arrange
-        const auto video = NewVideoTimeline();
-
-        // Act & Assert
-        ExpectEqual(0, (uint64_t)video.NearestTo(0), "the start");
-        ExpectEqual(1, (uint64_t)video.NearestTo(2 * second - 10'000), "1 ms before the second segment");
-        ExpectEqual(1, (uint64_t)video.NearestTo(2 * second + 10'000), "1 ms after its start");
-        ExpectEqual(3, (uint64_t)video.NearestTo(5 * second - 10'000), "1 ms before the end of the short last segment");
-        ExpectEqual(3, (uint64_t)video.NearestTo(60 * second), "past the end of the media");
-    }
-
     void AudioFollowsVideoUpToWhereTheVideoEnds()
     {
         // Arrange
@@ -547,22 +534,212 @@ namespace
         ExpectTrue(!IsAudioBehindVideo(video, 3, longAudio, 2), "complete audio is not behind");
     }
 
+    CtmPlayReadyTrack NewNativeTrack(const std::vector<CtmPlayReadyPeriod>& periods, const wchar_t* urls, const std::vector<int64_t>& boundaries)
+    {
+        return { periods.data(), urls, boundaries.data(), (int32_t)periods.size(), (int32_t)boundaries.size() - 1 };
+    }
+
     void ATimelineNeedsAUrlForEverySegmentAndAscendingTimes()
     {
         // Arrange
-        const int64_t boundaries[]{ 0, second, 2 * second };
-        const int64_t descending[]{ 0, 2 * second, second };
+        const std::vector<CtmPlayReadyPeriod> periods{ { L"init", 0, 0, 0 } };
+        const std::vector<int64_t> boundaries{ 0, second, 2 * second };
         SegmentTimeline timeline;
 
         // Act
-        const bool wasCreated = SegmentTimeline::TryCreate(L"https://cdn/a\nhttps://cdn/b", boundaries, 2, timeline);
+        const bool wasCreated = SegmentTimeline::TryCreate(NewNativeTrack(periods, L"https://cdn/a\nhttps://cdn/b", boundaries), timeline);
 
         // Assert
         ExpectTrue(wasCreated && timeline.Count() == 2 && timeline.urls[1] == L"https://cdn/b", "a URL on each line");
-        ExpectTrue(!SegmentTimeline::TryCreate(L"https://cdn/a", boundaries, 2, timeline), "fewer URLs than segments");
-        ExpectTrue(!SegmentTimeline::TryCreate(L"a\nb", descending, 2, timeline), "times that go back");
-        ExpectTrue(!SegmentTimeline::TryCreate(nullptr, boundaries, 2, timeline), "no URLs");
-        ExpectTrue(!SegmentTimeline::TryCreate(L"", boundaries, 0, timeline), "no segments");
+        ExpectTrue(!SegmentTimeline::TryCreate(NewNativeTrack(periods, L"https://cdn/a", boundaries), timeline), "fewer URLs than segments");
+        ExpectTrue(!SegmentTimeline::TryCreate(NewNativeTrack(periods, L"a\nb", { 0, 2 * second, second }), timeline), "times that go back");
+        ExpectTrue(!SegmentTimeline::TryCreate(NewNativeTrack(periods, nullptr, boundaries), timeline), "no URLs");
+        ExpectTrue(!SegmentTimeline::TryCreate(NewNativeTrack(periods, L"", { 0 }), timeline), "no segments");
+    }
+
+    void EveryPeriodOfATimelineHasAnInitSegmentAndSegments()
+    {
+        // Arrange
+        const std::vector<int64_t> boundaries{ 0, second, 2 * second, 3 * second };
+        const auto canCreate = [&](const std::vector<CtmPlayReadyPeriod>& periods, SegmentTimeline& timeline)
+        {
+            return SegmentTimeline::TryCreate(NewNativeTrack(periods, L"a\nb\nc", boundaries), timeline);
+        };
+        SegmentTimeline timeline, refused;
+
+        // Act
+        const bool wasCreated = canCreate({ { L"i0", 0, 0, 0 }, { L"i1", second, second, 1 } }, timeline);
+
+        // Assert
+        ExpectTrue(wasCreated && timeline.PeriodOf(0) == 0 && timeline.PeriodOf(1) == 1 && timeline.PeriodOf(2) == 1, "the Period of a segment");
+        ExpectTrue(!canCreate({}, refused), "no Periods");
+        ExpectTrue(!canCreate({ { nullptr, 0, 0, 0 } }, refused), "no init segment");
+        ExpectTrue(!canCreate({ { L"i0", 0, 0, 1 } }, refused), "segments before the first Period");
+        ExpectTrue(!canCreate({ { L"i0", 0, 0, 0 }, { L"i1", second, 0, 0 } }, refused), "a Period without segments");
+        ExpectTrue(!canCreate({ { L"i0", 0, 0, 0 }, { L"i1", second, 0, 3 } }, refused), "a Period past the last segment");
+    }
+
+    // ── The timeline of the presentation ─────────────────────────────────────────────────────────────────────────────
+
+    std::shared_ptr<const cenc::InitInfo> NewFormat(cenc::TrackKind kind, uint64_t timescale)
+    {
+        auto format = std::make_shared<cenc::InitInfo>();
+        format->kind = kind;
+        format->timescale = timescale;
+        return format;
+    }
+
+    cenc::Sample NewSample(uint64_t time, uint64_t decodeTime, uint64_t duration, bool isKeyframe = true)
+    {
+        cenc::Sample sample;
+        sample.data = { 1 };
+        sample.timeTicks = time;
+        sample.decodeTicks = decodeTime;
+        sample.durTicks = duration;
+        sample.keyframe = isKeyframe;
+        return sample;
+    }
+
+    void SamplesMoveToWhereTheirPeriodPlays()
+    {
+        // Arrange: the Period plays from 10 s what its segments have from 100 s
+        std::vector<cenc::Sample> samples{ NewSample(100 * 24 + 2, 100 * 24, 1), NewSample(100 * 24 + 6, 100 * 24 + 1, 1, false) };
+        const auto format = NewFormat(cenc::TrackKind::Video, 24);
+
+        // Act
+        cenc::PlaceOnTimeline(samples, format, 7, 10 * second, -90 * second);
+
+        // Assert
+        ExpectEqual(10 * second + 833333, samples.at(0).timeTicks, "presentation time");
+        ExpectEqual(10 * second, samples.at(0).decodeTicks, "decode time");
+        ExpectEqual(416667, samples.at(0).durTicks, "duration, up to where the next frame starts");
+        ExpectEqual(10 * second + 416666, samples.at(1).decodeTicks, "decode time of the second sample");
+        ExpectTrue(samples.at(0).startsSegment && !samples.at(1).startsSegment, "only the first sample starts the segment");
+        ExpectTrue(samples.at(1).segment == 7 && samples.at(1).format == format, "every sample knows its segment and format");
+    }
+
+    void MediaFromBeforeItsPeriodIsCutFromAudioAndShownAtTheStartAsVideo()
+    {
+        // Arrange: the Period starts 1 s into the segment
+        const std::vector<cenc::Sample> segment{ NewSample(0, 0, 500), NewSample(500, 500, 500), NewSample(1000, 1000, 500) };
+        std::vector<cenc::Sample> audio = segment, video = segment;
+
+        // Act
+        cenc::PlaceOnTimeline(audio, NewFormat(cenc::TrackKind::Audio, 1000), 0, 5 * second, 4 * second);
+        cenc::PlaceOnTimeline(video, NewFormat(cenc::TrackKind::Video, 1000), 0, 5 * second, 4 * second);
+
+        // Assert
+        ExpectEqual(1, audio.size(), "audio samples");
+        ExpectEqual(5 * second, audio.at(0).timeTicks, "time of the audio");
+        ExpectTrue(audio.at(0).startsSegment, "the first audio sample that is left starts the segment");
+        ExpectEqual(3, video.size(), "video samples");
+        ExpectEqual(5 * second, video.at(0).timeTicks, "time of the first frame");
+        ExpectEqual(4 * second, video.at(0).decodeTicks, "decode time of the first frame");
+        ExpectEqual(5 * second, video.at(2).timeTicks, "time of the third frame");
+    }
+
+    void ATimeThatWouldWrapIsLimited()
+    {
+        // Arrange
+        std::vector<cenc::Sample> samples{ NewSample(cenc::kMaxMediaTicks, cenc::kMaxMediaTicks, 1) };
+
+        // Act
+        cenc::PlaceOnTimeline(samples, NewFormat(cenc::TrackKind::Audio, 1), 0, 0, 10 * second);
+
+        // Assert
+        ExpectEqual(cenc::kMaxMediaTicks + 10 * second, samples.at(0).timeTicks, "presentation time");
+    }
+
+    // ── The buffer of a stream ───────────────────────────────────────────────────────────────────────────────────────
+
+    // A segment of 2 s with a keyframe at its start and one frame after it
+    std::vector<cenc::Sample> NewBufferedSegment(int segment, int64_t start)
+    {
+        std::vector<cenc::Sample> samples{ NewSample(0, 0, 1), NewSample(1, 1, 1, false) };
+        cenc::PlaceOnTimeline(samples, NewFormat(cenc::TrackKind::Video, 1), segment, start, start);
+        return samples;
+    }
+
+    void ASeekIntoTheBufferContinuesAfterTheRunThatServesIt()
+    {
+        // Arrange: segments 0 to 2, and segment 6 from an earlier seek
+        auto stream = winrt::make_self<CencMediaStream>();
+        for (int segment : { 0, 1, 2, 6 }) stream->AppendSamples(NewBufferedSegment(segment, segment * 2 * second));
+
+        // Act & Assert
+        ExpectTrue(stream->SegmentAfterRun(3'000, true) == 3, "a seek into the first run");
+        ExpectTrue(stream->SegmentAfterRun(12'500, true) == 7, "a seek into the second run");
+        ExpectTrue(stream->SegmentAfterRun(9'000, true) == -1, "a seek between the runs");
+        ExpectTrue(stream->SegmentAfterRun(20'000, true) == -1, "a seek past the buffer");
+    }
+
+    void ARunContinuesAcrossPeriodsThatLeaveAGapOrOverlap()
+    {
+        // Arrange: segment 1 ends 0.5 s before the Period of segment 2 starts, whose last segment runs 1 s into the next Period
+        auto stream = winrt::make_self<CencMediaStream>();
+        stream->AppendSamples(NewBufferedSegment(0, 0));
+        stream->AppendSamples(NewBufferedSegment(1, 2 * second));
+        stream->AppendSamples(NewBufferedSegment(2, 4 * second + second / 2));
+        stream->AppendSamples(NewBufferedSegment(3, 5 * second + second / 2));
+
+        // Act
+        const int next = stream->SegmentAfterRun(1'000, true);
+
+        // Assert
+        ExpectTrue(next == 4, "the run has every segment");
+        ExpectEqual(7, stream->m_samples.size(), "the frame that the next Period replaces is gone");
+    }
+
+    void APeriodWithOtherAudioAnnouncesItsFormatBeforeItsFirstSample()
+    {
+        // Arrange: a Period of 44.1 kHz, then one of 48 kHz
+        auto stream = winrt::make_self<CencMediaStream>();
+        auto format = [](uint32_t sampleRate)
+        {
+            auto info = std::make_shared<cenc::InitInfo>(*NewFormat(cenc::TrackKind::Audio, 1));
+            info->channels = 2;
+            info->sampleRate = sampleRate;
+            info->asc = { (uint8_t)(sampleRate >> 8), 1 };
+            return info;
+        };
+        const auto before = format(44100), after = format(48000);
+        stream->m_sd = BuildStreamDescriptor(2, { before, true, {} });
+        stream->m_isProtected = true;
+        stream->m_deliveredFormat = before;
+        for (int segment : { 0, 1 })
+        {
+            std::vector<cenc::Sample> samples{ NewSample(0, 0, 1) };
+            cenc::PlaceOnTimeline(samples, segment == 0 ? before : after, segment, segment * second, segment * second);
+            stream->AppendSamples(std::move(samples));
+        }
+        PROPVARIANT start;
+        PropVariantInit(&start);
+
+        // Act
+        stream->Start(&start, false, true);
+        winrt::check_hresult(stream->RequestSample(nullptr));
+        winrt::check_hresult(stream->RequestSample(nullptr));
+
+        // Assert
+        std::vector<MediaEventType> types;
+        winrt::com_ptr<IMFMediaEvent> event;
+        PROPVARIANT value;
+        PropVariantInit(&value);
+        while (SUCCEEDED(stream->GetEvent(MF_EVENT_FLAG_NO_WAIT, event.put())))
+        {
+            MediaEventType type = MEUnknown;
+            event->GetType(&type);
+            types.push_back(type);
+            if (type == MEStreamFormatChanged) event->GetValue(&value);
+            event = nullptr;
+        }
+        const std::vector<MediaEventType> expected{ MEStreamStarted, MEMediaSample, MEStreamFormatChanged, MEMediaSample };
+        ExpectTrue(types == expected, "the format change is between the samples");
+        winrt::com_ptr<IMFMediaType> inner;
+        if (value.vt == VT_UNKNOWN) MFUnwrapMediaType(winrt::com_ptr<::IUnknown>{ value.punkVal, winrt::take_ownership_from_abi }.as<IMFMediaType>().get(), inner.put());
+        UINT32 sampleRate = 0;
+        if (inner) inner->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &sampleRate);
+        ExpectEqual(48000, sampleRate, "the sample rate in the protected type");
     }
 
     struct Test
@@ -600,10 +777,16 @@ namespace
         { "ParseInitRejectsAnEncryptedTrackWithAnotherIvSize", ParseInitRejectsAnEncryptedTrackWithAnotherIvSize },
         { "ATimeIsInTheSegmentThatStartsAtOrBeforeIt", ATimeIsInTheSegmentThatStartsAtOrBeforeIt },
         { "TheFirstSegmentFromATimeStartsAtOrAfterIt", TheFirstSegmentFromATimeStartsAtOrAfterIt },
-        { "ARunEndBelongsToTheNearestBoundary", ARunEndBelongsToTheNearestBoundary },
         { "AudioFollowsVideoUpToWhereTheVideoEnds", AudioFollowsVideoUpToWhereTheVideoEnds },
         { "AudioIsBehindUntilItsEndOnceTheVideoIsComplete", AudioIsBehindUntilItsEndOnceTheVideoIsComplete },
         { "ATimelineNeedsAUrlForEverySegmentAndAscendingTimes", ATimelineNeedsAUrlForEverySegmentAndAscendingTimes },
+        { "EveryPeriodOfATimelineHasAnInitSegmentAndSegments", EveryPeriodOfATimelineHasAnInitSegmentAndSegments },
+        { "SamplesMoveToWhereTheirPeriodPlays", SamplesMoveToWhereTheirPeriodPlays },
+        { "MediaFromBeforeItsPeriodIsCutFromAudioAndShownAtTheStartAsVideo", MediaFromBeforeItsPeriodIsCutFromAudioAndShownAtTheStartAsVideo },
+        { "ATimeThatWouldWrapIsLimited", ATimeThatWouldWrapIsLimited },
+        { "ASeekIntoTheBufferContinuesAfterTheRunThatServesIt", ASeekIntoTheBufferContinuesAfterTheRunThatServesIt },
+        { "ARunContinuesAcrossPeriodsThatLeaveAGapOrOverlap", ARunContinuesAcrossPeriodsThatLeaveAGapOrOverlap },
+        { "APeriodWithOtherAudioAnnouncesItsFormatBeforeItsFirstSample", APeriodWithOtherAudioAnnouncesItsFormatBeforeItsFirstSample },
     };
 }
 

@@ -65,6 +65,16 @@ namespace
         uint64_t decodeTicks = 0;
         cenc::ParseSegment(segment, info, samples, decodeTicks);
         CheckSamples(samples, info, segment.size());
+
+        cenc::PlaceOnTimeline(samples, std::make_shared<cenc::InitInfo>(info), 0, 20'000'000, -10'000'000);
+        for (auto& sample : samples)
+        {
+            // A time that wrapped would be far past the limit of the times that the parser accepts
+            if (sample.timeTicks < 20'000'000 || sample.timeTicks > cenc::kMaxMediaTicks || sample.durTicks > cenc::kMaxMediaTicks)
+            {
+                std::abort();
+            }
+        }
     }
 
     Bytes CreateInput(uint8_t options, const Bytes& init, const Bytes& segment)

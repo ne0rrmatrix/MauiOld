@@ -46,14 +46,20 @@ public class CaptionTrackReaderWindowsTests : WinMediaTestBase
 		return [.. Box("styp", UInt32(0)), .. NewMovieFragment(dataOffset), .. Box("mdat", [.. samples.Select(s => s.Boxes)])];
 	}
 
-	static DashTrack NewTrack() => new()
+	static DashTrack NewTrack()
+	{
+		var period = NewPeriod("sub_$Number$.m4s", 0, 4, 8) with { SegmentsEnd = TimeSpan.FromSeconds(12) };
+		return new DashTrack(period, [period]);
+	}
+
+	static DashTrackPeriod NewPeriod(string media, params int[] segmentStartSeconds) => new()
 	{
 		InitUrl = new Uri("https://cdn.example/init.mp4"),
-		SegmentUrlTemplate = new DashUrlTemplate(new Uri("https://cdn.example/"), "sub_$Number$.m4s", "sub", 0),
+		SegmentUrlTemplate = new DashUrlTemplate(new Uri("https://cdn.example/"), media, "sub", 0),
 		StartNumber = 1,
-		SegmentTimes = [0, 4, 8],
-		SegmentStarts = [TimeSpan.Zero, TimeSpan.FromSeconds(4), TimeSpan.FromSeconds(8)],
-		SegmentsEnd = TimeSpan.FromSeconds(12),
+		SegmentTimes = [.. segmentStartSeconds],
+		SegmentStarts = [.. segmentStartSeconds.Select(s => TimeSpan.FromSeconds(s))],
+		SegmentsEnd = TimeSpan.FromSeconds(segmentStartSeconds[^1] + 4),
 		Label = "English",
 	};
 
@@ -137,5 +143,29 @@ public class CaptionTrackReaderWindowsTests : WinMediaTestBase
 
 		// Assert
 		await WaitUntilOnUiAsync(() => reader.GetText(TimeSpan.Zero) is "First", "The segment was never loaded again.");
+	}
+
+	[Fact]
+	public async Task TheCaptionsOfEveryPeriodShowWhereItPlaysAndNotInOneWithoutCaptions()
+	{
+		// Arrange: a movie that is cut at 3 s, in the middle of its first segment, for an advertisement of 10 s
+		var beforeAdvertisement = NewPeriod("sub_$Number$.m4s", 0) with { SegmentsEnd = TimeSpan.FromSeconds(3) };
+		var afterAdvertisement = NewPeriod("sub_$Number$.m4s", 13) with { SegmentsEnd = TimeSpan.FromSeconds(14), Start = TimeSpan.FromSeconds(13), TimeOffset = TimeSpan.FromSeconds(10) };
+		using var handler = new SegmentHandler(name => name is "init.mp4" ? NewInitializationSegment() : NewMediaSegment(0, (2000, Box("vtte")), (2000, NewCue("First"))));
+		using var httpClient = new HttpClient(handler);
+		using var reader = new CaptionTrackReader(new DashTrack(beforeAdvertisement, [beforeAdvertisement, afterAdvertisement]), httpClient);
+
+		// Act
+		await WaitUntilOnUiAsync(() => reader.GetText(TimeSpan.FromSeconds(2)).Length > 0, "The captions of the first Period never loaded.");
+		await WaitUntilOnUiAsync(() => reader.GetText(TimeSpan.FromSeconds(13)).Length > 0, "The captions of the last Period never loaded.");
+
+		// Assert
+		await InvokeOnMainThreadAsync(() =>
+		{
+			Assert.Equal("First", reader.GetText(TimeSpan.FromSeconds(2.9)));
+			Assert.Equal(string.Empty, reader.GetText(TimeSpan.FromSeconds(3.5)));
+			Assert.Equal(string.Empty, reader.GetText(TimeSpan.FromSeconds(12.5)));
+			Assert.Equal("First", reader.GetText(TimeSpan.FromSeconds(13)));
+		});
 	}
 }

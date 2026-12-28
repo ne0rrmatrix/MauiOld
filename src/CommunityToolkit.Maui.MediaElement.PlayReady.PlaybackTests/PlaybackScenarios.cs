@@ -29,6 +29,9 @@ static class PlaybackScenarios
 	// Enough to open the media first, which takes a few seconds
 	static readonly TimeSpan timeUntilExpiration = TimeSpan.FromSeconds(25);
 
+	// An advertisement between two parts of a movie, which is cut in the middle of a segment
+	static readonly MultiPeriodTestVector movieWithAdvertisement = new(new(PeriodSource.Protected, 0, 10), new(PeriodSource.Clear, 100, 10), new(PeriodSource.Protected, 10, 30));
+
 	public static IReadOnlyList<PlaybackScenario> All { get; } =
 	[
 		new("play", "opens, gets a license and plays 8 s", ProtectedMedia_GetsALicenseAndPlays),
@@ -58,6 +61,11 @@ static class PlaybackScenarios
 		new("timeseek", "audio and video that are cut at different times: a seek to 10 min fetches the segments that contain it and plays on", SeekFarAhead_FetchesTheSegmentsOfBothTracksThatContainIt) { Vector = new MicrosoftTestVector(unrestrictedLicense) },
 		new("timeend", "audio and video that are cut at different times: plays to the end, fetching both last segments, then Play restarts from 0", PlayToTheEndThenPlay_FetchesBothLastSegmentsAndRestartsFromTheStart) { Vector = new MicrosoftTestVector(unrestrictedLicense) },
 		new("timequality", "audio and video that are cut at different times: the video becomes sharper without standing still", FastConnection_PlaysABetterQuality) { Vector = new MicrosoftTestVector(unrestrictedLicense) },
+		new("periods", "a clear Period between two protected ones: plays through all of them, each in time, and ends", SeveralPeriods_PlayOneAfterTheOther) { Vector = movieWithAdvertisement },
+		new("periodsclear", "a clear Period first: the license is requested for the protected one after it, and both play", SeveralPeriods_PlayOneAfterTheOther) { Vector = new MultiPeriodTestVector(new(PeriodSource.Clear, 100, 10), new(PeriodSource.Protected, 0, 10)) },
+		new("periodsaudio", "Periods whose audio and video are encoded differently play one after the other", SeveralPeriods_PlayOneAfterTheOther) { Vector = new MultiPeriodTestVector(new(PeriodSource.Protected, 0, 10), new(PeriodSource.ClearWithOtherAudio, 100, 10), new(PeriodSource.Protected, 10, 10)) },
+		new("periodsseek", "seeks into another Period and back play on from there", SeekIntoAnotherPeriodAndBack_PlaysOnFromThere) { Vector = movieWithAdvertisement },
+		new("periodsquality", "the video of media with several Periods becomes 1080p without standing still", FastConnection_PlaysTheBestQuality) { Vector = movieWithAdvertisement },
 		new("expired", "a license that has expired fails with a message that says so", ExpiredLicense_FailsWithAMessageThatSaysSo) { Vector = new MicrosoftTestVector("begindate:20170101,expiration:20170201") },
 		new("expiring", "a license that expires during playback plays on or fails with a message that says so", LicenseThatExpiresDuringPlayback_PlaysOnOrFailsWithAMessageThatSaysSo) { Vector = new MicrosoftTestVector($"expiration:{DateTime.UtcNow + timeUntilExpiration:yyyyMMddHHmmss},realtime:true,{allowUnknownOutputs}") },
 		new("revoked", "a license server that refuses a revoked device fails the media with the server's reason", session => RefusedLicense_FailsWithTheReasonOfTheServer(session, "Device Certificate Revoked. (0x8004c065)")) { Vector = new MicrosoftTestVector("revoked:true") },
@@ -195,10 +203,59 @@ static class PlaybackScenarios
 
 		void AssertFirstRequestContains(string trackName, DashTrack track)
 		{
-			var expectedNumber = track.StartNumber + track.GetSegmentIndex(target);
+			var expectedNumber = session.FirstNumber + track.GetSegmentIndex(target);
 			var firstNumber = requests.First(e => e.Track == trackName).Number;
 			PlaybackSession.AssertTrue(firstNumber == expectedNumber, $"the first {trackName} segment after the seek is {firstNumber}, but {expectedNumber} contains the target");
 		}
+	}
+
+	static async Task SeveralPeriods_PlayOneAfterTheOther(PlaybackSession session)
+	{
+		// Arrange
+		var periods = session.Video.Periods;
+		await session.PlayFromStartAsync();
+
+		foreach (var period in periods)
+		{
+			// Act
+			var checkedPosition = (long)period.Start.TotalMilliseconds + 4_000;
+			var remainingMs = checkedPosition - session.Position.TotalMilliseconds;
+			await session.WaitUntilAsync(s => s.PositionMs >= checkedPosition, TimeSpan.FromMilliseconds(remainingMs + 4_000), $"the Period at {period.Start.TotalSeconds} s did not play in time");
+
+			// Assert
+			var decodedHeight = session.Player.TryGetQualitySnapshot(out var snapshot) ? snapshot.DecodedHeight : 0;
+			Console.WriteLine($"  at {session.Position.TotalSeconds:F1} s the video is {decodedHeight} pixels high");
+			PlaybackSession.AssertTrue(decodedHeight == period.Height, $"the video at {session.Position.TotalSeconds:F1} s is {decodedHeight} pixels high instead of {period.Height}");
+		}
+
+		// Act
+		await session.WaitForEndAsync(session.Duration - session.Position + TimeSpan.FromSeconds(4));
+
+		// Assert
+		session.AssertLastSegmentsWereFetched();
+		var repeatedCount = session.Proxy.GetSegmentEvents().Where(e => e.Kind is SegmentEventKind.Started).GroupBy(e => (e.Track, e.Number)).Count(g => g.Count() > 1);
+		PlaybackSession.AssertTrue(repeatedCount is 0, $"{repeatedCount} segments were fetched more than once");
+	}
+
+	static async Task SeekIntoAnotherPeriodAndBack_PlaysOnFromThere(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+		await session.WaitForPositionAsync(2_000, "playback never reached 2 s");
+
+		foreach (var target in new[] { 45, 12, 5, 24 }.Select(seconds => TimeSpan.FromSeconds(seconds)))
+		{
+			// Act
+			await session.SeekAndWaitAsync(target);
+
+			// Assert
+			await session.WaitUntilAsync(s => s.State is (int)PlayReadyNativeState.Playing && s.PositionMs > target.TotalMilliseconds + 3_000, TimeSpan.FromSeconds(12), $"it did not play on after the seek to {target.TotalSeconds} s");
+			PlaybackSession.AssertTrue(session.Position < target + TimeSpan.FromSeconds(5), $"it plays at {session.Position.TotalSeconds:F1} s after the seek to {target.TotalSeconds} s");
+		}
+
+		// Assert
+		await session.WaitForEndAsync(TimeSpan.FromSeconds(40));
+		session.AssertLastSegmentsWereFetched();
 	}
 
 	static async Task ConnectionThatBecomesSlow_PlaysALowerQuality(PlaybackSession session)
@@ -364,7 +421,7 @@ static class PlaybackScenarios
 	{
 		// Arrange
 		session.Proxy.AudioDelayMs = 1_500;
-		session.Proxy.AudioDelayFromNumber = PlaybackSession.GetLastNumber(session.Audio) - 12;
+		session.Proxy.AudioDelayFromNumber = session.GetLastNumber(session.Audio) - 12;
 		await session.PlayFromStartAsync();
 		await session.WaitForPositionAsync(2_000, "playback never reached 2 s");
 		await session.SeekAndWaitAsync(session.Duration - TimeSpan.FromSeconds(44));
@@ -392,7 +449,7 @@ static class PlaybackScenarios
 
 		// Assert
 		await session.WaitUntilAsync(s => s.State is (int)PlayReadyNativeState.Playing && s.PositionMs is >= 1_000 and < 4_000, TimeSpan.FromSeconds(15), "Play after Stop did not play from the start");
-		var refetched = session.Proxy.GetSegmentEvents().Skip(eventCountBeforeStop).Where(e => e.Kind is SegmentEventKind.Started && e.Number == session.Video.StartNumber).ToList();
+		var refetched = session.Proxy.GetSegmentEvents().Skip(eventCountBeforeStop).Where(e => e.Kind is SegmentEventKind.Started && e.Number == session.FirstNumber).ToList();
 		PlaybackSession.AssertTrue(refetched.Count is 0, $"Stop fetched the first segments again: {FormatSegments(refetched)}");
 	}
 
@@ -440,7 +497,7 @@ static class PlaybackScenarios
 			var eventCountBeforeSeek = session.Proxy.GetSegmentEvents().Count;
 
 			// Into segment k - 1, the last one both tracks have whole, and not behind the playhead, as the buffer behind it is trimmed
-			var target = TimeSpan.FromMilliseconds(Math.Max(session.Position.TotalMilliseconds, ((audioNumber - session.Video.StartNumber - 1) * session.SegmentDurationMs) + 500));
+			var target = TimeSpan.FromMilliseconds(Math.Max(session.Position.TotalMilliseconds, ((audioNumber - session.FirstNumber - 1) * session.SegmentDurationMs) + 500));
 			await session.SeekAndWaitAsync(target);
 
 			await session.WaitUntilOrTimeoutAsync(() => session.Proxy.GetSegmentEvents().Skip(eventCountBeforeSeek).Any(e => e.Track is "audio" && e.Number == audioNumber && e.Kind is not SegmentEventKind.Started), TimeSpan.FromSeconds(10));
@@ -451,7 +508,7 @@ static class PlaybackScenarios
 			Console.WriteLine($"  attempt {attempt}: audio {audioNumber} in flight; seek to {target.TotalSeconds:F1} s; then video {string.Join(",", videoNumbers)} audio {string.Join(",", audioNumbers)}{(wasAudioRequestCancelled ? string.Empty : " (audio request finished, not cancelled)")}");
 
 			// A seek the buffer cannot serve restarts both tracks at the target's segment, so there is no race to check
-			var targetNumber = session.Video.StartNumber + (int)(target.TotalMilliseconds / session.SegmentDurationMs);
+			var targetNumber = session.FirstNumber + (int)(target.TotalMilliseconds / session.SegmentDurationMs);
 			var wasSeekBuffered = videoNumbers.Count > 0 && videoNumbers[0] > targetNumber;
 			if (!wasSeekBuffered)
 			{

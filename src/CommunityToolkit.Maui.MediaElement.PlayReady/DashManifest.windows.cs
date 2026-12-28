@@ -1,61 +1,22 @@
 using System.Globalization;
-using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
 
 namespace CommunityToolkit.Maui.PlayReady;
 
-/// <summary>
-/// One Representation of a video, audio or caption AdaptationSet, with the URL and the time of each of its segments. Each track has its own
-/// segments: those of the audio often start at other times than those of the video.
-/// </summary>
-sealed record DashTrack
-{
-	public required Uri InitUrl { get; init; }
-
-	public required DashUrlTemplate SegmentUrlTemplate { get; init; }
-
-	/// <summary>The <c>$Number$</c> of the first segment.</summary>
-	public required int StartNumber { get; init; }
-
-	/// <summary>The <c>$Time$</c> of each segment, in the units of the manifest's timescale.</summary>
-	public required List<long> SegmentTimes { get; init; }
-
-	/// <summary>When each segment starts, in ascending order.</summary>
-	public required List<TimeSpan> SegmentStarts { get; init; }
-
-	/// <summary>When the last segment ends.</summary>
-	public required TimeSpan SegmentsEnd { get; init; }
-
-	/// <summary>The bits per second that the manifest states, or 0.</summary>
-	public int Bandwidth { get; init; }
-
-	/// <summary>The size of a video track that the manifest states, or 0.</summary>
-	public int Width { get; init; }
-
-	public int Height { get; init; }
-
-	/// <summary>The name of the track in the transport controls' menu.</summary>
-	public required string Label { get; init; }
-
-	public int SegmentCount => SegmentStarts.Count;
-
-	public Uri GetSegmentUrl(int index) => SegmentUrlTemplate.GetUrl((long)StartNumber + index, SegmentTimes[index]);
-
-	/// <summary>The index of the segment that contains <paramref name="position"/>.</summary>
-	public int GetSegmentIndex(TimeSpan position)
-	{
-		var index = SegmentStarts.BinarySearch(position);
-		return Math.Max(0, index >= 0 ? index : ~index - 1);
-	}
-}
-
 /// <summary>Parses the <c>SegmentTemplate</c> of a DASH MPD's video, audio and caption tracks into the fields the native PlayReady
 /// player's open request and <see cref="CaptionTrackReader"/> need. Unlike the previous WebView2/dash.js path — where dash.js parsed the manifest
 /// itself in JS — the native player has no manifest parser of its own, so this is done here in managed code.</summary>
-sealed partial class DashManifest
+sealed class DashManifest
 {
 	const string trickModeSchemeUri = "http://dashif.org/guidelines/trickmode";
+	const string emptyRemotePeriodUri = "urn:mpeg:dash:resolve-to-zero:2013";
+
+	static readonly XName remoteElementAttribute = XName.Get("href", "http://www.w3.org/1999/xlink");
+	static readonly XName keyIdAttribute = XName.Get("default_KID", "urn:mpeg:cenc:2013");
+
+	// The duration is Zero when the manifest does not state it, which only the last Period may do
+	sealed record Period(XElement Element, Uri BaseUrl, TimeSpan Start, TimeSpan Duration, bool IsLast);
 
 	/// <summary>The qualities of the video, from the lowest bandwidth to the highest. The first one opens.</summary>
 	public required IReadOnlyList<DashTrack> VideoTracks { get; init; }
@@ -82,32 +43,110 @@ sealed partial class DashManifest
 			throw new NotSupportedException("Live DASH streams are not supported.");
 		}
 
-		var period = root.Elements(ns + "Period").Take(2).ToList() switch
-		{
-			[] => throw new InvalidOperationException("MPD has no Period element"),
-			[var onlyPeriod] => onlyPeriod,
-			_ => throw new NotSupportedException("DASH media with more than one Period is not supported."),
-		};
+		var periods = GetPeriods(root, ResolveBaseUrl(mpdUri, root, ns), ns);
+		var adaptationSets = periods.ConvertAll(p => (Period: p, Sets: p.Element.Elements(ns + "AdaptationSet").ToList()));
 
-		var periodDuration = ParseIsoDuration(
-			root.Attribute("mediaPresentationDuration")?.Value
-			?? period.Attribute("duration")?.Value
-			?? "PT0S");
-
-		var adaptationSets = period.Elements(ns + "AdaptationSet").ToList();
-
-		var periodBase = ResolveBaseUrl(ResolveBaseUrl(mpdUri, root, ns), period, ns);
+		// The tracks are those of the longest Period: the others are often advertisements
+		var mainIndex = periods.IndexOf(periods.MaxBy(p => p.Duration) ?? periods[0]);
 
 		return new DashManifest
 		{
-			VideoTracks = BuildVideoTracks(GetVideoRepresentations(adaptationSets, ns), ns, periodBase, periodDuration),
-			AudioTracks = [.. GetAudioSets(adaptationSets, ns)
-				.Select((a, index) => BuildTrack("audio", a.Set, a.Representation, ns, periodBase, periodDuration, index))],
-			CaptionTracks = [.. GetFirstRepresentations(adaptationSets, ns)
+			VideoTracks = JoinVideoTracks(adaptationSets.ConvertAll(p => BuildVideoTracks(GetVideoRepresentations(p.Sets, ns), ns, p.Period)), mainIndex),
+			AudioTracks = JoinAudioTracks(adaptationSets.ConvertAll(p => GetAudioSets(p.Sets, ns)
+				.Select((a, index) => BuildTrack("audio", a.Set, a.Representation, ns, p.Period, index)).ToList()), mainIndex),
+			CaptionTracks = JoinCaptionTracks(adaptationSets.ConvertAll(p => GetFirstRepresentations(p.Sets, ns)
 				.Where(a => HasCodec(a.Set, a.Representation, "wvtt") && !IsEncrypted(a.Set, a.Representation, ns) && HasAddressableSegments(a.Set, a.Representation, ns))
-				.Select((a, index) => BuildTrack("caption", a.Set, a.Representation, ns, periodBase, periodDuration, index))],
-			Duration = periodDuration,
+				.Select((a, index) => BuildTrack("caption", a.Set, a.Representation, ns, p.Period, index)).ToList())),
+			Duration = periods[^1].Duration > TimeSpan.Zero ? periods[^1].Start + periods[^1].Duration : TimeSpan.Zero,
 		};
+	}
+
+	static List<Period> GetPeriods(XElement root, Uri baseUrl, XNamespace ns)
+	{
+		// A remote Period without content is what a server without an advertisement to insert leaves behind
+		var elements = root.Elements(ns + "Period")
+			.Where(p => (string?)p.Attribute(remoteElementAttribute) is not emptyRemotePeriodUri && GetDuration(p) != TimeSpan.Zero)
+			.ToList();
+		if (elements.Count is 0)
+		{
+			throw new InvalidOperationException("MPD has no Period element");
+		}
+
+		if (elements.Any(p => p.Attribute(remoteElementAttribute) is not null))
+		{
+			throw new NotSupportedException("DASH media with a remote Period (xlink:href) is not supported.");
+		}
+
+		var starts = new List<TimeSpan>();
+		for (var i = 0; i < elements.Count; i++)
+		{
+			starts.Add(ParseIsoDuration((string?)elements[i].Attribute("start"))
+				?? (i is 0 ? TimeSpan.Zero : starts[i - 1] + GetDuration(elements[i - 1]))
+				?? throw new InvalidOperationException("MPD has a Period without a start after one without a duration"));
+		}
+
+		var mediaEnd = ParseIsoDuration((string?)root.Attribute("mediaPresentationDuration"))
+			?? starts[^1] + GetDuration(elements[^1])
+			?? starts[^1];
+		var periods = new List<Period>();
+		for (var i = 0; i < elements.Count; i++)
+		{
+			var isLast = i == elements.Count - 1;
+			var duration = (isLast ? mediaEnd : starts[i + 1]) - starts[i];
+			if (duration < TimeSpan.Zero || (duration == TimeSpan.Zero && !isLast))
+			{
+				throw new InvalidOperationException("MPD has Periods that do not start one after the other");
+			}
+
+			periods.Add(new(elements[i], ResolveBaseUrl(baseUrl, elements[i], ns), starts[i], duration, isLast));
+		}
+
+		return periods;
+
+		static TimeSpan? GetDuration(XElement period) => ParseIsoDuration((string?)period.Attribute("duration"));
+	}
+
+	// Each quality of the main Period goes on in the other Periods in the same size, or else in the best quality that needs no more bandwidth
+	static List<DashTrack> JoinVideoTracks(List<List<DashTrackPeriod>> qualitiesByPeriod, int mainIndex)
+	{
+		return qualitiesByPeriod[mainIndex].ConvertAll(quality =>
+			JoinPeriods("video", quality, qualitiesByPeriod.Select((qualities, i) => i == mainIndex ? quality : FindQuality(qualities, quality))));
+
+		static DashTrackPeriod FindQuality(List<DashTrackPeriod> qualities, DashTrackPeriod wanted) =>
+			qualities.Where(q => q.Height > 0 && q.Height == wanted.Height).MinBy(q => Math.Abs((long)q.Bandwidth - wanted.Bandwidth))
+			?? qualities.LastOrDefault(q => q.Bandwidth <= wanted.Bandwidth)
+			?? qualities[0];
+	}
+
+	static List<DashTrack> JoinAudioTracks(List<List<DashTrackPeriod>> tracksByPeriod, int mainIndex)
+	{
+		if (tracksByPeriod.Any(t => t.Count is 0) && tracksByPeriod.Any(t => t.Count > 0))
+		{
+			throw new NotSupportedException("DASH media that has audio in only some of its Periods is not supported.");
+		}
+
+		return tracksByPeriod[mainIndex].ConvertAll(track =>
+			JoinPeriods("audio", track, tracksByPeriod.Select((tracks, i) => i == mainIndex ? track : FindTrack(tracks, track))));
+
+		static DashTrackPeriod FindTrack(List<DashTrackPeriod> tracks, DashTrackPeriod wanted) =>
+			tracks.Find(t => t.Label == wanted.Label)
+			?? tracks.Find(t => t.Language is not null && string.Equals(t.Language, wanted.Language, StringComparison.OrdinalIgnoreCase))
+			?? tracks[0];
+	}
+
+	// An advertisement often has no captions: a caption track then has nothing to show there
+	static List<DashTrack> JoinCaptionTracks(List<List<DashTrackPeriod>> tracksByPeriod) =>
+		[.. tracksByPeriod
+			.SelectMany(tracks => tracks.Select((track, i) => (Track: track, SameLabelCount: tracks.Take(i).Count(t => t.Label == track.Label))))
+			.GroupBy(t => (t.Track.Label, t.SameLabelCount), t => t.Track)
+			.Select(sameTrack => new DashTrack(sameTrack.First(), [.. sameTrack]))];
+
+	static DashTrack JoinPeriods(string kind, DashTrackPeriod mainPeriod, IEnumerable<DashTrackPeriod> periods)
+	{
+		var track = new DashTrack(mainPeriod, [.. periods]);
+		return track.Periods.Select(p => p.KeyId).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).Count() > 1
+			? throw new NotSupportedException($"The {kind} is encrypted with another key in each Period. Only one key is supported.")
+			: track;
 	}
 
 	static XElement ParseMpd(string xml)
@@ -153,15 +192,15 @@ sealed partial class DashManifest
 	}
 
 	// The player switches between the representations of one AdaptationSet, which show the same content, when their segments start at the same times
-	static List<DashTrack> BuildVideoTracks(List<(XElement Set, XElement Representation)> representations, XNamespace ns, Uri periodBase, TimeSpan periodDuration)
+	static List<DashTrackPeriod> BuildVideoTracks(List<(XElement Set, XElement Representation)> representations, XNamespace ns, Period period)
 	{
 		var ascending = representations.OrderBy(v => (int?)v.Representation.Attribute("bandwidth") ?? int.MaxValue).ToList();
 		var (firstSet, firstRepresentation) = ascending[0];
-		var first = BuildTrack("video", firstSet, firstRepresentation, ns, periodBase, periodDuration);
+		var first = BuildTrack("video", firstSet, firstRepresentation, ns, period);
 
 		var others = ascending.Skip(1)
 			.Where(v => v.Set == firstSet && HasAddressableSegments(v.Set, v.Representation, ns))
-			.Select(v => BuildTrack("video", v.Set, v.Representation, ns, periodBase, periodDuration))
+			.Select(v => BuildTrack("video", v.Set, v.Representation, ns, period))
 			.Where(t => t.Bandwidth > first.Bandwidth && t.SegmentStarts.SequenceEqual(first.SegmentStarts));
 		return [first, .. others];
 	}
@@ -268,7 +307,7 @@ sealed partial class DashManifest
 			? new Uri(parentBase, baseUrl.Trim())
 			: parentBase;
 
-	static DashTrack BuildTrack(string kind, XElement adaptationSet, XElement representation, XNamespace ns, Uri periodBase, TimeSpan periodDuration, int trackIndex = 0)
+	static DashTrackPeriod BuildTrack(string kind, XElement adaptationSet, XElement representation, XNamespace ns, Period period, int trackIndex = 0)
 	{
 		var template = GetSegmentTemplate(adaptationSet, representation, ns)
 			?? throw new NotSupportedException($"The {kind} segments are not addressed by a SegmentTemplate. Only a SegmentTemplate is supported.");
@@ -283,41 +322,58 @@ sealed partial class DashManifest
 		}
 
 		var timescale = (uint?)template.Attribute("timescale") ?? 1;
-		var (segmentTimes, endTime) = GetSegmentTimes(kind, template, ns, periodDuration, timescale);
-		if (segmentTimes.Count is 0)
+		var timeOffset = (long?)template.Attribute("presentationTimeOffset") ?? 0;
+		var periodEnd = timeOffset + (long)Math.Round(period.Duration.TotalSeconds * timescale);
+		var (segmentTimes, endTime) = GetSegmentTimes(kind, template, ns, timeOffset, periodEnd);
+
+		// The manifest can list segments that are not in the Period, for example when an advertisement cuts the media in two
+		var skippedCount = Math.Max(0, segmentTimes.FindLastIndex(time => time <= timeOffset));
+		segmentTimes.RemoveRange(0, skippedCount);
+		if (!period.IsLast)
 		{
-			throw new InvalidOperationException($"The number of {kind} segments could not be determined: the MPD states no presentation duration.");
+			segmentTimes.RemoveAll(time => time >= periodEnd);
+			endTime = Math.Min(endTime, periodEnd);
 		}
 
-		var trackBase = ResolveBaseUrl(ResolveBaseUrl(periodBase, adaptationSet, ns), representation, ns);
+		if (segmentTimes.Count is 0)
+		{
+			throw new InvalidOperationException(period.Duration == TimeSpan.Zero
+				? $"The number of {kind} segments could not be determined: the MPD states no presentation duration."
+				: $"A Period of the MPD has no {kind} segments");
+		}
+
+		var trackBase = ResolveBaseUrl(ResolveBaseUrl(period.BaseUrl, adaptationSet, ns), representation, ns);
 		var bandwidth = (int?)representation.Attribute("bandwidth") ?? 0;
-		return new DashTrack
+		return new DashTrackPeriod
 		{
 			InitUrl = NewUrlTemplate(initialization).GetUrl(),
 			SegmentUrlTemplate = NewUrlTemplate(media),
-			StartNumber = (int?)template.Attribute("startNumber") ?? 1,
+			StartNumber = ((int?)template.Attribute("startNumber") ?? 1) + skippedCount,
 			SegmentTimes = segmentTimes,
-			SegmentStarts = segmentTimes.ConvertAll(ToTimeSpan),
-			SegmentsEnd = ToTimeSpan(endTime),
+			SegmentStarts = segmentTimes.ConvertAll(ToPresentationTime),
+			SegmentsEnd = ToPresentationTime(endTime),
+			Start = period.Start,
+			TimeOffset = period.Start - TimeSpan.FromSeconds(timeOffset / (double)timescale),
 			Bandwidth = bandwidth,
 			Width = GetSize("width"),
 			Height = GetSize("height"),
 			Label = GetLabel(adaptationSet, ns, trackIndex),
+			Language = (string?)adaptationSet.Attribute("lang"),
+			KeyId = (string?)adaptationSet.Elements(ns + "ContentProtection").Concat(representation.Elements(ns + "ContentProtection"))
+				.Attributes(keyIdAttribute).FirstOrDefault(),
 		};
 
 		DashUrlTemplate NewUrlTemplate(string urlTemplate) => new(trackBase, urlTemplate, (string?)representation.Attribute("id") ?? string.Empty, bandwidth);
 
-		TimeSpan ToTimeSpan(long time) => TimeSpan.FromSeconds(time / (double)timescale);
+		// A segment that starts before its Period plays from the start of the Period
+		TimeSpan ToPresentationTime(long time) => period.Start + TimeSpan.FromSeconds(Math.Max(0, time - timeOffset) / (double)timescale);
 
 		int GetSize(string attribute) => (int?)representation.Attribute(attribute) ?? (int?)adaptationSet.Attribute(attribute) ?? 0;
 	}
 
 	// The start of each segment and the end of the last one, in units of the timescale
-	static (List<long> Times, long End) GetSegmentTimes(string kind, XElement template, XNamespace ns, TimeSpan periodDuration, uint timescale)
+	static (List<long> Times, long End) GetSegmentTimes(string kind, XElement template, XNamespace ns, long periodStart, long periodEnd)
 	{
-		var periodStart = (long?)template.Attribute("presentationTimeOffset") ?? 0;
-		var periodEnd = periodStart + (long)Math.Round(periodDuration.TotalSeconds * timescale);
-
 		if (template.Element(ns + "SegmentTimeline") is not XElement timeline)
 		{
 			var segmentDuration = (long?)template.Attribute("duration") ?? 0;
@@ -363,21 +419,20 @@ sealed partial class DashManifest
 		}
 	}
 
-	[GeneratedRegex(@"^P(?:(?<days>\d+)D)?(?:T(?:(?<hours>\d+)H)?(?:(?<minutes>\d+)M)?(?:(?<seconds>[\d.]+)S)?)?$")]
-	private static partial Regex IsoDurationRegex();
-
-	static TimeSpan ParseIsoDuration(string value)
+	static TimeSpan? ParseIsoDuration(string? value)
 	{
-		var m = IsoDurationRegex().Match(value);
-		if (!m.Success)
+		if (value is null)
 		{
-			return TimeSpan.Zero;
+			return null;
 		}
 
-		var days = m.Groups["days"].Success ? double.Parse(m.Groups["days"].Value, CultureInfo.InvariantCulture) : 0;
-		var hours = m.Groups["hours"].Success ? double.Parse(m.Groups["hours"].Value, CultureInfo.InvariantCulture) : 0;
-		var minutes = m.Groups["minutes"].Success ? double.Parse(m.Groups["minutes"].Value, CultureInfo.InvariantCulture) : 0;
-		var seconds = m.Groups["seconds"].Success ? double.Parse(m.Groups["seconds"].Value, CultureInfo.InvariantCulture) : 0;
-		return TimeSpan.FromSeconds(days * 86400 + hours * 3600 + minutes * 60 + seconds);
+		try
+		{
+			return XmlConvert.ToTimeSpan(value.Trim());
+		}
+		catch (Exception ex) when (ex is FormatException or OverflowException)
+		{
+			return null;
+		}
 	}
 }

@@ -11,6 +11,10 @@ public class DashManifestWindowsTests
 {
 	const string h264Set = """<AdaptationSet contentType="video" codecs="avc1.640028"><Representation id="v"><SegmentTemplate duration="4" initialization="i.mp4" media="$Number$.m4s" /></Representation></AdaptationSet>""";
 
+	const string aacSet = """<AdaptationSet contentType="audio" codecs="mp4a.40.2"><Representation id="a"><SegmentTemplate duration="4" initialization="a.mp4" media="a$Number$.m4s" /></Representation></AdaptationSet>""";
+	const string h264SetWithKey1 = """<AdaptationSet contentType="video" codecs="avc1.640028"><ContentProtection xmlns:cenc="urn:mpeg:cenc:2013" cenc:default_KID="4060a865-8878-4267-9cbf-91ae5bae1e72" /><Representation id="v"><SegmentTemplate duration="4" initialization="i.mp4" media="$Number$.m4s" /></Representation></AdaptationSet>""";
+	const string h264SetWithKey2 = """<AdaptationSet contentType="video" codecs="avc1.640028"><ContentProtection xmlns:cenc="urn:mpeg:cenc:2013" cenc:default_KID="00000000-8878-4267-9cbf-91ae5bae1e72" /><Representation id="v"><SegmentTemplate duration="4" initialization="i.mp4" media="$Number$.m4s" /></Representation></AdaptationSet>""";
+
 	static readonly Uri manifestUri = new("https://cdn.example/movies/42/manifest.mpd");
 
 	sealed class ManifestHandler(string manifest) : HttpMessageHandler
@@ -35,6 +39,14 @@ public class DashManifestWindowsTests
 
 		Assert.Equal(manifestUri, Assert.Single(handler.RequestedUris));
 		return loaded;
+	}
+
+	static Uri GetInitUrl(DashTrack track) => track.Periods[0].InitUrl;
+
+	static Uri GetSegmentUrl(DashTrack track, int index)
+	{
+		var (period, indexInPeriod) = track.FindSegment(index);
+		return period.GetSegmentUrl(indexInPeriod);
 	}
 
 	[Fact]
@@ -67,13 +79,13 @@ public class DashManifestWindowsTests
 		// Assert
 		Assert.Equal(TimeSpan.FromSeconds(90.5), parsed.Duration);
 
-		Assert.Equal(new Uri("https://cdn.example/movies/42/v-low/init.mp4"), parsed.VideoTracks[0].InitUrl);
-		Assert.Equal(new Uri("https://cdn.example/movies/42/v-low/1.m4s"), parsed.VideoTracks[0].GetSegmentUrl(0));
+		Assert.Equal(new Uri("https://cdn.example/movies/42/v-low/init.mp4"), GetInitUrl(parsed.VideoTracks[0]));
+		Assert.Equal(new Uri("https://cdn.example/movies/42/v-low/1.m4s"), GetSegmentUrl(parsed.VideoTracks[0], 0));
 		Assert.Equal(23, parsed.VideoTracks[0].SegmentCount);
 
 		var audio = Assert.Single(parsed.AudioTracks);
-		Assert.Equal(new Uri("https://cdn.example/movies/42/audio/128000/init.mp4"), audio.InitUrl);
-		Assert.Equal(new Uri("https://cdn.example/movies/42/audio/128000/seg-0.m4s"), audio.GetSegmentUrl(0));
+		Assert.Equal(new Uri("https://cdn.example/movies/42/audio/128000/init.mp4"), GetInitUrl(audio));
+		Assert.Equal(new Uri("https://cdn.example/movies/42/audio/128000/seg-0.m4s"), GetSegmentUrl(audio, 0));
 		Assert.Equal(23, audio.SegmentCount);
 	}
 
@@ -103,7 +115,7 @@ public class DashManifestWindowsTests
 
 		// Assert
 		Assert.Equal(5, parsed.VideoTracks[0].SegmentCount);
-		Assert.Equal(new Uri("https://cdn.example/movies/42/chunk_9.m4s"), parsed.VideoTracks[0].GetSegmentUrl(4));
+		Assert.Equal(new Uri("https://cdn.example/movies/42/chunk_9.m4s"), GetSegmentUrl(parsed.VideoTracks[0], 4));
 		Assert.Empty(parsed.AudioTracks);
 	}
 
@@ -130,14 +142,16 @@ public class DashManifestWindowsTests
 		var parsed = await LoadAsync(manifest);
 
 		// Assert
-		Assert.Equal(new Uri("https://segments.example/root/period1/video/init.mp4"), parsed.VideoTracks[0].InitUrl);
-		Assert.Equal(new Uri("https://segments.example/root/period1/video/2.m4s"), parsed.VideoTracks[0].GetSegmentUrl(1));
+		Assert.Equal(new Uri("https://segments.example/root/period1/video/init.mp4"), GetInitUrl(parsed.VideoTracks[0]));
+		Assert.Equal(new Uri("https://segments.example/root/period1/video/2.m4s"), GetSegmentUrl(parsed.VideoTracks[0], 1));
 		Assert.Equal(2, parsed.VideoTracks[0].SegmentCount);
 	}
 
 	[Theory]
 	[InlineData("""type="static" """, """<Period><AdaptationSet contentType="audio"><Representation id="a" bandwidth="1"><SegmentTemplate duration="4" initialization="i.mp4" media="$Number$.m4s" /></Representation></AdaptationSet></Period>""", "no video Representation")]
 	[InlineData("""type="static" """, "", "no Period")]
+	[InlineData("""type="static" """, $"""<Period>{h264Set}</Period><Period>{h264Set}</Period>""", "a Period without a start")]
+	[InlineData("""type="static" """, $"""<Period start="PT5S">{h264Set}</Period><Period start="PT4S">{h264Set}</Period>""", "do not start one after the other")]
 	public async Task AnInvalidManifestFailsWithAMessageThatSaysWhy(string attributes, string periods, string expectedMessagePart)
 	{
 		// Arrange
@@ -159,7 +173,9 @@ public class DashManifestWindowsTests
 	[InlineData(h264Set + """<AdaptationSet contentType="audio" codecs="ec-3"><Representation id="a" /></AdaptationSet>""", "encoded as ec-3")]
 	[InlineData(h264Set + """<AdaptationSet contentType="audio" codecs="mp4a.40.2"><ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cbcs" /><Representation id="a" /></AdaptationSet>""", "audio is encrypted with cbcs")]
 	[InlineData(h264Set + """<AdaptationSet contentType="audio" codecs="mp4a.40.2"><Representation id="a"><SegmentTemplate duration="4" initialization="i.mp4" media="$Bandwidth$.m4s" /></Representation></AdaptationSet>""", "audio segments are addressed by '$Bandwidth$.m4s'")]
-	[InlineData(h264Set + """</Period><Period>""" + h264Set, "more than one Period")]
+	[InlineData(h264Set + """</Period><Period xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="https://ads.example/period.xml">""", "remote Period")]
+	[InlineData(h264Set + """</Period><Period start="PT4S">""" + h264Set + aacSet, "audio in only some of its Periods")]
+	[InlineData(h264SetWithKey1 + """</Period><Period start="PT4S">""" + h264SetWithKey2, "encrypted with another key in each Period")]
 	public async Task MediaThePlayerCannotPlayIsNotSupportedWithAMessageThatSaysWhy(string adaptationSets, string expectedMessagePart)
 	{
 		// Arrange
@@ -236,7 +252,7 @@ public class DashManifestWindowsTests
 		var parsed = await LoadAsync(manifest);
 
 		// Assert
-		Assert.Equal(new Uri("https://cdn.example/movies/42/low.mp4"), parsed.VideoTracks[0].InitUrl);
+		Assert.Equal(new Uri("https://cdn.example/movies/42/low.mp4"), GetInitUrl(parsed.VideoTracks[0]));
 	}
 
 	[Fact]
@@ -296,8 +312,8 @@ public class DashManifestWindowsTests
 		var video = Assert.Single((await LoadAsync(manifest)).VideoTracks);
 
 		// Assert
-		Assert.Equal(new Uri("https://cdn.example/movies/42/v1-00400000.mp4"), video.InitUrl);
-		Assert.Equal([new Uri(manifestUri, expectedFirst), new Uri(manifestUri, expectedSecond)], [video.GetSegmentUrl(0), video.GetSegmentUrl(1)]);
+		Assert.Equal(new Uri("https://cdn.example/movies/42/v1-00400000.mp4"), GetInitUrl(video));
+		Assert.Equal([new Uri(manifestUri, expectedFirst), new Uri(manifestUri, expectedSecond)], [GetSegmentUrl(video, 0), GetSegmentUrl(video, 1)]);
 	}
 
 	[Fact]
@@ -353,7 +369,7 @@ public class DashManifestWindowsTests
 		var parsed = await LoadAsync(manifest);
 
 		// Assert
-		Assert.Equal(expectedTimes, parsed.VideoTracks[0].SegmentTimes);
+		Assert.Equal(expectedTimes, parsed.VideoTracks[0].Periods[0].SegmentTimes);
 	}
 
 	[Theory]
@@ -414,6 +430,95 @@ public class DashManifestWindowsTests
 		var segmentIndex = captionTrack.GetSegmentIndex(TimeSpan.FromSeconds(positionSeconds));
 
 		// Assert
-		Assert.Equal(new Uri("https://cdn.example/movies/42/" + expectedSegment), captionTrack.GetSegmentUrl(segmentIndex));
+		Assert.Equal(new Uri("https://cdn.example/movies/42/" + expectedSegment), GetSegmentUrl(captionTrack, segmentIndex));
+	}
+
+	[Fact]
+	public async Task ThePeriodsOfAMoviePlayOneAfterTheOther()
+	{
+		// Arrange: a movie that is cut at 6 s, in the middle of its second segment, for an advertisement of 4 s
+		const string movie = """<SegmentTimeline><S t="100000" d="4000" r="3" /></SegmentTimeline>""";
+		const string manifest = $"""
+			<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static">
+			  <Period duration="PT6S">
+			    <AdaptationSet contentType="video"><Representation id="v"><SegmentTemplate timescale="1000" presentationTimeOffset="100000" initialization="i.mp4" media="$Number$.m4s">{movie}</SegmentTemplate></Representation></AdaptationSet>
+			  </Period>
+			  <Period duration="PT4S">
+			    <BaseURL>ad/</BaseURL>
+			    <AdaptationSet contentType="video"><Representation id="v"><SegmentTemplate duration="4" initialization="i.mp4" media="$Number$.m4s" /></Representation></AdaptationSet>
+			  </Period>
+			  <Period duration="PT10S">
+			    <AdaptationSet contentType="video"><Representation id="v"><SegmentTemplate timescale="1000" presentationTimeOffset="106000" initialization="i.mp4" media="$Number$.m4s">{movie}</SegmentTemplate></Representation></AdaptationSet>
+			  </Period>
+			</MPD>
+			""";
+
+		// Act
+		var parsed = await LoadAsync(manifest);
+
+		// Assert
+		var video = Assert.Single(parsed.VideoTracks);
+		Assert.Equal(TimeSpan.FromSeconds(20), parsed.Duration);
+		Assert.Equal([0, 6, 10], video.Periods.Select(p => p.Start.TotalSeconds));
+		Assert.Equal([-100, 6, -96], video.Periods.Select(p => p.TimeOffset.TotalSeconds));
+		Assert.Equal([0, 4, 6, 10, 12, 16], video.SegmentStarts.Select(s => s.TotalSeconds));
+		Assert.Equal(TimeSpan.FromSeconds(20), video.SegmentsEnd);
+		Assert.Equal(["1.m4s", "2.m4s", "ad/1.m4s", "2.m4s", "3.m4s", "4.m4s"],
+			Enumerable.Range(0, video.SegmentCount).Select(i => manifestUri.MakeRelativeUri(GetSegmentUrl(video, i)).ToString()));
+	}
+
+	[Theory]
+	[InlineData("""<Period start="PT0S">{0}</Period><Period start="PT6S">{0}</Period>""", new double[] { 0, 6 })]
+	[InlineData("""<Period duration="PT6S">{0}</Period><Period duration="PT0S">{0}</Period><Period>{0}</Period>""", new double[] { 0, 6 })]
+	[InlineData("""<Period duration="PT6S">{0}</Period><Period xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="urn:mpeg:dash:resolve-to-zero:2013" /><Period>{0}</Period>""", new double[] { 0, 6 })]
+	[InlineData("""<Period duration="P0Y0M0DT0H0M6.000S">{0}</Period><Period>{0}</Period>""", new double[] { 0, 6 })]
+	public async Task APeriodStartsWhereTheManifestSaysOrWhereTheOneBeforeItEnds(string periods, double[] expectedStarts)
+	{
+		// Arrange
+		var manifest = $"""<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT10S">{periods.Replace("{0}", h264Set, StringComparison.Ordinal)}</MPD>""";
+
+		// Act
+		var parsed = await LoadAsync(manifest);
+
+		// Assert
+		Assert.Equal(expectedStarts, parsed.VideoTracks[0].Periods.Select(p => p.Start.TotalSeconds));
+		Assert.Equal(TimeSpan.FromSeconds(10), parsed.VideoTracks[0].SegmentsEnd);
+	}
+
+	[Fact]
+	public async Task TheTracksOfTheLongestPeriodGoOnInTheOthersWithWhatIsMostLikeThem()
+	{
+		// Arrange
+		const string template = """<SegmentTemplate duration="4" initialization="$RepresentationID$.mp4" media="$Number$.m4s" />""";
+		const string manifest = $"""
+			<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT28S">
+			  <Period duration="PT8S">
+			    <AdaptationSet contentType="video">{template}
+			      <Representation id="ad-540" bandwidth="900000" height="540" /><Representation id="ad-720" bandwidth="2500000" height="720" />
+			    </AdaptationSet>
+			    <AdaptationSet contentType="audio" lang="de">{template}<Representation id="ad-de" /></AdaptationSet>
+			    <AdaptationSet contentType="audio" lang="en">{template}<Representation id="ad-en" /></AdaptationSet>
+			  </Period>
+			  <Period>
+			    <AdaptationSet contentType="video">{template}
+			      <Representation id="288" bandwidth="400000" height="288" /><Representation id="720" bandwidth="2000000" height="720" /><Representation id="1080" bandwidth="4000000" height="1080" />
+			    </AdaptationSet>
+			    <AdaptationSet contentType="audio" lang="en" label="Stereo">{template}<Representation id="en" /></AdaptationSet>
+			    <AdaptationSet contentType="audio" lang="fr">{template}<Representation id="fr" /></AdaptationSet>
+			    <AdaptationSet contentType="text" lang="en">{template}<Representation id="sub-en" codecs="wvtt" /></AdaptationSet>
+			  </Period>
+			</MPD>
+			""";
+
+		// Act
+		var parsed = await LoadAsync(manifest);
+
+		// Assert
+		Assert.Equal(["ad-540, 288", "ad-720, 720", "ad-720, 1080"], parsed.VideoTracks.Select(FormatPeriods));
+		Assert.Equal(["ad-en, en", "ad-de, fr"], parsed.AudioTracks.Select(FormatPeriods));
+		Assert.Equal(["Stereo", System.Globalization.CultureInfo.GetCultureInfo("fr").DisplayName], parsed.AudioTracks.Select(t => t.Label));
+		Assert.Equal(["sub-en"], parsed.CaptionTracks.Select(FormatPeriods));
+
+		static string FormatPeriods(DashTrack track) => string.Join(", ", track.Periods.Select(p => Path.GetFileNameWithoutExtension(p.InitUrl.AbsolutePath)));
 	}
 }

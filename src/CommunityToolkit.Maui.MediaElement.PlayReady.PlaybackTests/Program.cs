@@ -26,7 +26,7 @@ static class Program
 		{
 			foreach (var scenario in PlaybackScenarios.All)
 			{
-				Console.WriteLine($"{scenario.Name,-13} {scenario.Description}");
+				Console.WriteLine($"{scenario.Name,-14} {scenario.Description}");
 			}
 
 			return (int)ScenarioExitCode.Passed;
@@ -113,7 +113,7 @@ static class Program
 		Console.WriteLine("== summary ==");
 		foreach (var (name, result, _) in results)
 		{
-			Console.WriteLine($"{name,-13} {result}");
+			Console.WriteLine($"{name,-14} {result}");
 		}
 
 		var passedCount = results.Count(r => r.Result is "PASS");
@@ -152,11 +152,14 @@ static class Program
 		try
 		{
 			using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
-			using var manifestResponse = await http.GetAsync(vector.ManifestUrl);
-			if (!manifestResponse.IsSuccessStatusCode)
+			foreach (var manifestUrl in vector.UpstreamManifestUrls)
 			{
-				Console.WriteLine($"The manifest of the {vector.Name} test vector returned HTTP {(int)manifestResponse.StatusCode}.");
-				return false;
+				using var manifestResponse = await http.GetAsync(manifestUrl);
+				if (!manifestResponse.IsSuccessStatusCode)
+				{
+					Console.WriteLine($"The manifest of the {vector.Name} test vector returned HTTP {(int)manifestResponse.StatusCode}.");
+					return false;
+				}
 			}
 
 			// The license server only answers license requests, so a connection is all that can be checked before a test asks for one

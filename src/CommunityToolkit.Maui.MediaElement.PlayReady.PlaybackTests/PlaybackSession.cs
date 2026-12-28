@@ -63,8 +63,10 @@ sealed partial class PlaybackSession : IDisposable
 
 	static DashTrack TakeSegmentsBefore(DashTrack track, TimeSpan end)
 	{
-		var count = track.SegmentStarts.Count(start => start < end);
-		return track with { SegmentTimes = track.SegmentTimes[..count], SegmentStarts = track.SegmentStarts[..count], SegmentsEnd = end };
+		var period = track.Periods[0];
+		var count = period.SegmentStarts.Count(start => start < end);
+		var shortPeriod = period with { SegmentTimes = period.SegmentTimes[..count], SegmentStarts = period.SegmentStarts[..count], SegmentsEnd = end };
+		return new DashTrack(shortPeriod, [shortPeriod]);
 	}
 
 	static PlayReadyNativePlayer Open(PlayReadyOpenRequest openRequest)
@@ -231,7 +233,10 @@ sealed partial class PlaybackSession : IDisposable
 	public int GetHighestFetchedNumber(string track) =>
 		Proxy.GetSegmentEvents().Where(e => e.Track == track && e.Kind is SegmentEventKind.Done).Select(e => e.Number).DefaultIfEmpty(-1).Max();
 
-	public static int GetLastNumber(DashTrack track) => track.StartNumber + track.SegmentCount - 1;
+	/// <summary>The number of the first segment of a track. A <see cref="MultiPeriodTestVector"/> counts on from it in the later Periods.</summary>
+	public int FirstNumber => Proxy.Vector is MultiPeriodTestVector ? 1 : Video.Periods[0].StartNumber;
+
+	public int GetLastNumber(DashTrack track) => FirstNumber + track.SegmentCount - 1;
 
 	public void AssertLastSegmentsWereFetched()
 	{
