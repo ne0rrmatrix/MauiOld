@@ -20,7 +20,7 @@ sealed class SegmentProxy : IAsyncDisposable
 	const string manifestName = "manifest.mpd";
 
 	readonly HttpListener listener = new();
-	readonly HttpClient upstream = new() { Timeout = TimeSpan.FromSeconds(60) };
+	readonly HttpClient upstream = new() { Timeout = TimeSpan.FromSeconds(15) };
 	readonly ConcurrentDictionary<string, byte[]> cache = new(StringComparer.Ordinal);
 	readonly ConcurrentQueue<SegmentEvent> events = new();
 	readonly Stopwatch clock = Stopwatch.StartNew();
@@ -192,7 +192,7 @@ sealed class SegmentProxy : IAsyncDisposable
 			return manifest;
 		}
 
-		using var response = await upstream.GetAsync(name is manifestName ? Vector.ManifestUrl : Vector.GetUpstreamUrl(name), stopping.Token);
+		using var response = await GetFromUpstreamAsync(name is manifestName ? Vector.ManifestUrl : Vector.GetUpstreamUrl(name));
 		if (!response.IsSuccessStatusCode)
 		{
 			return null;
@@ -201,6 +201,23 @@ sealed class SegmentProxy : IAsyncDisposable
 		var bytes = await response.Content.ReadAsByteArrayAsync(stopping.Token);
 		cache[name] = bytes;
 		return bytes;
+	}
+
+	// A public test server sometimes never answers a request, which says nothing about the player
+	async Task<HttpResponseMessage> GetFromUpstreamAsync(Uri url)
+	{
+		const int attemptCount = 3;
+		for (var attempt = 1; ; attempt++)
+		{
+			try
+			{
+				return await upstream.GetAsync(url, stopping.Token);
+			}
+			catch (Exception ex) when (attempt < attemptCount && ex is HttpRequestException or TaskCanceledException { InnerException: TimeoutException })
+			{
+				Console.WriteLine($"  attempt {attempt} to download {url} failed: {ex.Message}");
+			}
+		}
 	}
 
 	static int GetFreePort()
