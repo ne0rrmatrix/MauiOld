@@ -45,6 +45,9 @@ public static class DeviceTestCapabilities
 	/// <summary>Android, iOS and Mac Catalyst: the platform's online speech recognition service, which the online <c>SpeechToTextFromStream</c> tests send their audio to; CI declares it missing because device tests on CI use no network.</summary>
 	public const string OnlineSpeechRecognition = nameof(OnlineSpeechRecognition);
 
+	/// <summary>Windows: the public PlayReady test media and its license server can be reached; the CI job of the device tests declares it missing because device tests on CI use no network, and the PlayReady playback job runs these tests instead.</summary>
+	public const string PlayReadyTestServers = nameof(PlayReadyTestServers);
+
 	/// <summary>iOS and Mac Catalyst: the app has the camera permission, which the CI grants before the run.</summary>
 	public const string CameraPermission = nameof(CameraPermission);
 

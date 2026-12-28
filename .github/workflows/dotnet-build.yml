@@ -416,6 +416,12 @@ jobs:
             -   name: Run the PlayReady playback tests
                 run: pwsh ./src/CommunityToolkit.Maui.MediaElement.PlayReady.PlaybackTests/run.ps1
 
+            # The same media in a MediaElement: the only device tests that use the network, so device-tests.yml declares them missing.
+            -   name: Run the PlayReady device tests
+                if: ${{ !cancelled() }}
+                shell: powershell
+                run: .\eng\devices\run.ps1 -Platform windows-unpackaged -Target buildAndTest -Configuration Release -TestFilter 'Category=PlayReadyPlaybackWindows' -Timeout 00:15:00
+
     # Tag builds only build, sign and publish the packages, so they skip the device tests.
     device_tests:
         name: Device Tests
