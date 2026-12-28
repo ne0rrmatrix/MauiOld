@@ -74,9 +74,9 @@ As for other media, the transport controls have a captions button when the media
 
 ## Limitations
 
-- Video must be H.264 and audio AAC, encrypted with `cenc`. Other codecs, such as HEVC or Dolby Digital Plus, are not supported.
+- Video must be H.264 and audio AAC, encrypted with `cenc`. Other codecs, such as HEVC or Dolby Digital Plus, and `cbcs` encryption are not supported. Media that the player cannot play raises MediaFailed with a message that says why.
 - One protected video plays at a time in a process: the native PlayReady session is process-wide, and protected media that opens stops the protected media that was playing.
-- Only DASH manifests whose SegmentTemplate uses `$Number$` (with a SegmentTimeline or a duration) are supported, and only their first Period. `$RepresentationID$`, `$Bandwidth$` and BaseURL elements are resolved; `$Time$` and number formats such as `$Number%05d$` are not. The video Representation with the lowest bandwidth plays, with the first Representation of the selected audio AdaptationSet; there is no adaptive bitrate switching. HLS and Smooth Streaming are not supported.
+- Only DASH manifests whose SegmentTemplate uses `$Number$` (with a SegmentTimeline or a duration) are supported, with one Period. Live streams are not. `$RepresentationID$`, `$Bandwidth$` and BaseURL elements are resolved; `$Time$` and number formats such as `$Number%05d$` are not. The video Representation with the lowest bandwidth plays, with the first Representation of the selected audio AdaptationSet; there is no adaptive bitrate switching. HLS and Smooth Streaming are not supported.
 - Captions must be WebVTT in fragmented MP4 segments (`wvtt`), not encrypted. TTML (`stpp`) and captions in a single `.vtt` file are not offered in the menu. Their text is shown without the position and the styles of the WebVTT cue.
 - ShouldShowPlaybackControls and ShouldLoopPlayback have no effect on protected media: its transport controls are always shown, and it does not loop. They have no Cast button.
 - A license that the server marks as persistent is requested twice each time the media opens, because the player only learns this from the first license. The PlayReady data of the app is kept in %LOCALAPPDATA%\CommunityToolkit.Maui\PlayReady.

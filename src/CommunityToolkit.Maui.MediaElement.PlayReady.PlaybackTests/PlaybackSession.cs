@@ -11,7 +11,7 @@ sealed partial class PlaybackSession : IDisposable
 		Proxy = proxy;
 		this.openRequest = openRequest;
 		this.audioTracks = audioTracks;
-		Player = Open(openRequest, audioTracks[0]);
+		Player = Open(audioTracks.Count > 0 ? openRequest.WithAudioTrack(audioTracks[0]) : openRequest);
 		Duration = duration;
 		FirstNumber = firstNumber;
 		LastNumber = lastNumber;
@@ -57,10 +57,10 @@ sealed partial class PlaybackSession : IDisposable
 		return new PlaybackSession(proxy, openRequest, manifest.AudioTracks, duration, manifest.Video.StartNumber, manifest.Video.StartNumber + segmentCount - 1);
 	}
 
-	static PlayReadyNativePlayer Open(PlayReadyOpenRequest openRequest, DashTrack audioTrack)
+	static PlayReadyNativePlayer Open(PlayReadyOpenRequest openRequest)
 	{
 		var player = new PlayReadyNativePlayer();
-		player.Start(openRequest.WithAudioTrack(audioTrack));
+		player.Start(openRequest);
 		return player;
 	}
 
@@ -68,7 +68,7 @@ sealed partial class PlaybackSession : IDisposable
 	public void ReopenWithAudioTrack(int index)
 	{
 		Player.Dispose();
-		Player = Open(openRequest, audioTracks[index]);
+		Player = Open(openRequest.WithAudioTrack(audioTracks[index]));
 	}
 
 	public static void AssertTrue(bool condition, string failureMessage)
@@ -121,6 +121,24 @@ sealed partial class PlaybackSession : IDisposable
 		}
 
 		throw new TimeoutException(failureMessage);
+	}
+
+	/// <summary>Waits until the session fails, and returns its error code.</summary>
+	public async Task<int> WaitForErrorAsync()
+	{
+		var errorCode = 0;
+		await WaitUntilOrTimeoutAsync(() =>
+		{
+			if (!Player.TryGetSnapshot(out var snapshot) || snapshot.State is not (int)PlayReadyNativeState.Error)
+			{
+				return false;
+			}
+
+			errorCode = snapshot.ErrorHr;
+			return true;
+		}, TimeSpan.FromSeconds(60));
+
+		return errorCode is not 0 ? errorCode : throw new TimeoutException("the session never failed");
 	}
 
 	/// <summary>Waits until <paramref name="hasHappened"/> returns <see langword="true"/> or the time runs out; the caller checks which.</summary>

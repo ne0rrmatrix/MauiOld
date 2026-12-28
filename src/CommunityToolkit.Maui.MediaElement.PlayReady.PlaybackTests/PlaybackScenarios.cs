@@ -36,6 +36,7 @@ static class PlaybackScenarios
 		new("shortreplay", "media of 4 segments: Play at the end plays from the start again", PlayAtTheEnd_PlaysFromTheStartAgain, shortMediaSegmentCount),
 		new("temporary", "a license that may not be stored plays 8 s", ProtectedMedia_GetsALicenseAndPlays) { Vector = new MicrosoftTestVector("persist:false,sl:150") },
 		new("persistent", "a license that may be stored plays 8 s", ProtectedMedia_GetsALicenseAndPlays) { Vector = new MicrosoftTestVector("persist:true,sl:150") },
+		new("cbcs", "media encrypted with cbcs fails as an unsupported format, without a license request", MediaEncryptedWithCbcs_FailsAsAnUnsupportedFormat) { Vector = new MicrosoftCbcsTestVector() },
 	];
 
 	static async Task ProtectedMedia_GetsALicenseAndPlays(PlaybackSession session)
@@ -45,6 +46,17 @@ static class PlaybackScenarios
 
 		// Assert
 		await session.WaitForPositionAsync(8_000, "playback never reached 8 s");
+	}
+
+	static async Task MediaEncryptedWithCbcs_FailsAsAnUnsupportedFormat(PlaybackSession session)
+	{
+		// Act
+		var errorCode = await session.WaitForErrorAsync();
+
+		// Assert
+		const int unsupportedFormat = unchecked((int)0xC00D3E98);
+		PlaybackSession.AssertTrue(errorCode is unsupportedFormat, $"it failed with 0x{errorCode:X8}");
+		PlaybackSession.AssertTrue(session.Player.LastLicenseError is null, $"a license was requested: {session.Player.LastLicenseError}");
 	}
 
 	static async Task AnotherAudioTrack_PlaysOnFromTheSamePosition(PlaybackSession session)

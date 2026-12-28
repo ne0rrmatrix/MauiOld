@@ -9,6 +9,8 @@ namespace CommunityToolkit.Maui.DeviceTests;
 [Category(TestCategory.ProtectedMediaWindows)]
 public class DashManifestWindowsTests
 {
+	const string h264Set = """<AdaptationSet contentType="video" codecs="avc1.640028"><Representation id="v"><SegmentTemplate duration="4" initialization="i.mp4" media="$Number$.m4s" /></Representation></AdaptationSet>""";
+
 	static readonly Uri manifestUri = new("https://cdn.example/movies/42/manifest.mpd");
 
 	sealed class ManifestHandler(string manifest) : HttpMessageHandler
@@ -140,18 +142,77 @@ public class DashManifestWindowsTests
 	}
 
 	[Theory]
-	[InlineData("""<AdaptationSet contentType="audio"><Representation id="a" bandwidth="1"><SegmentTemplate duration="4" initialization="i.mp4" media="$Number$.m4s" /></Representation></AdaptationSet>""", "no video AdaptationSet")]
-	[InlineData("""<AdaptationSet contentType="video"><Representation id="v" bandwidth="1"><SegmentTemplate duration="4" initialization="i.mp4" media="$Time$.m4s" /></Representation></AdaptationSet>""", "$Number$")]
-	public async Task AManifestThePlayerCannotPlayFailsWithAMessageThatSaysWhy(string adaptationSet, string expectedMessagePart)
+	[InlineData("""type="static" """, """<Period><AdaptationSet contentType="audio"><Representation id="a" bandwidth="1"><SegmentTemplate duration="4" initialization="i.mp4" media="$Number$.m4s" /></Representation></AdaptationSet></Period>""", "no video Representation")]
+	[InlineData("""type="static" """, "", "no Period")]
+	public async Task AnInvalidManifestFailsWithAMessageThatSaysWhy(string attributes, string periods, string expectedMessagePart)
 	{
 		// Arrange
-		var manifest = $"""<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S"><Period>{adaptationSet}</Period></MPD>""";
+		var manifest = $"""<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" {attributes} mediaPresentationDuration="PT8S">{periods}</MPD>""";
 
 		// Act
 		var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => LoadAsync(manifest));
 
 		// Assert
 		Assert.Contains(expectedMessagePart, exception.Message, StringComparison.Ordinal);
+	}
+
+	[Theory]
+	[InlineData("""<AdaptationSet contentType="video"><Representation id="v"><SegmentTemplate duration="4" initialization="i.mp4" media="$Time$.m4s" /></Representation></AdaptationSet>""", "'$Time$.m4s'")]
+	[InlineData("""<AdaptationSet contentType="video"><Representation id="v"><SegmentTemplate duration="4" initialization="i.mp4" media="$Number%05d$.m4s" /></Representation></AdaptationSet>""", "'$Number%05d$.m4s'")]
+	[InlineData("""<AdaptationSet contentType="video"><Representation id="v"><BaseURL>v.mp4</BaseURL><SegmentBase indexRange="0-9" /></Representation></AdaptationSet>""", "SegmentTemplate")]
+	[InlineData("""<AdaptationSet contentType="video" codecs="hvc1.2.4.L120.90"><Representation id="v" /></AdaptationSet><AdaptationSet contentType="video"><Representation id="w" codecs="av01.0.08M.10" /></AdaptationSet>""", "encoded as hvc1.2.4.L120.90, av01.0.08M.10")]
+	[InlineData("""<AdaptationSet contentType="video" codecs="avc1.640028"><ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cbcs" /><Representation id="v" /></AdaptationSet>""", "video is encrypted with cbcs")]
+	[InlineData(h264Set + """<AdaptationSet contentType="audio" codecs="ec-3"><Representation id="a" /></AdaptationSet>""", "encoded as ec-3")]
+	[InlineData(h264Set + """<AdaptationSet contentType="audio" codecs="mp4a.40.2"><ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cbcs" /><Representation id="a" /></AdaptationSet>""", "audio is encrypted with cbcs")]
+	[InlineData(h264Set + """<AdaptationSet contentType="audio" codecs="mp4a.40.2"><Representation id="a"><SegmentTemplate duration="4" initialization="i.mp4" media="$Time$.m4s" /></Representation></AdaptationSet>""", "audio segments are addressed by '$Time$.m4s'")]
+	[InlineData(h264Set + """</Period><Period>""" + h264Set, "more than one Period")]
+	public async Task MediaThePlayerCannotPlayIsNotSupportedWithAMessageThatSaysWhy(string adaptationSets, string expectedMessagePart)
+	{
+		// Arrange
+		var manifest = $"""<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S"><Period>{adaptationSets}</Period></MPD>""";
+
+		// Act
+		var exception = await Assert.ThrowsAsync<NotSupportedException>(() => LoadAsync(manifest));
+
+		// Assert
+		Assert.Contains(expectedMessagePart, exception.Message, StringComparison.Ordinal);
+	}
+
+	[Theory]
+	[InlineData($"""<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic"><Period>{h264Set}</Period></MPD>""", "Live")]
+	[InlineData("#EXTM3U\n#EXT-X-VERSION:6", "HLS")]
+	[InlineData("""<SmoothStreamingMedia MajorVersion="2" MinorVersion="0" Duration="80000000" />""", "Smooth Streaming")]
+	public async Task AStreamOfAnotherKindIsNotSupportedWithAMessageThatSaysWhy(string manifest, string expectedMessagePart)
+	{
+		// Act
+		var exception = await Assert.ThrowsAsync<NotSupportedException>(() => LoadAsync(manifest));
+
+		// Assert
+		Assert.Contains(expectedMessagePart, exception.Message, StringComparison.Ordinal);
+	}
+
+	[Fact]
+	public async Task TheVideoThatCanPlayIsChosenAmongTheOthers()
+	{
+		// Arrange
+		const string template = """<SegmentTemplate duration="4" initialization="$RepresentationID$.mp4" media="$Number$.m4s" />""";
+		const string cbcs = """<ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cbcs" />""";
+		const string manifest = $"""
+			<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S">
+			  <Period>
+			    <AdaptationSet contentType="video" codecs="hvc1.2.4.L120.90">{template}<Representation id="hevc" bandwidth="1" /></AdaptationSet>
+			    <AdaptationSet contentType="video" codecs="avc1.640028">{cbcs}{template}<Representation id="cbcs" bandwidth="2" /></AdaptationSet>
+			    <AdaptationSet contentType="video" codecs="avc1.640028"><EssentialProperty schemeIdUri="http://dashif.org/guidelines/trickmode" value="1" />{template}<Representation id="trick-mode" bandwidth="3" /></AdaptationSet>
+			    <AdaptationSet contentType="video" codecs="avc1.640028">{template}<Representation id="high" bandwidth="9" /><Representation id="low" bandwidth="4" /></AdaptationSet>
+			  </Period>
+			</MPD>
+			""";
+
+		// Act
+		var parsed = await LoadAsync(manifest);
+
+		// Assert
+		Assert.Equal(new Uri("https://cdn.example/movies/42/low.mp4"), parsed.Video.InitUrl);
 	}
 
 	[Fact]

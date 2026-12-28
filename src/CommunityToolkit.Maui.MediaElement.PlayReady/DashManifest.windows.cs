@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.RegularExpressions;
+using System.Xml;
 using System.Xml.Linq;
 
 namespace CommunityToolkit.Maui.PlayReady;
@@ -41,6 +42,7 @@ sealed class DashTrack
 sealed partial class DashManifest
 {
 	const string numberToken = "$Number$";
+	const string trickModeSchemeUri = "http://dashif.org/guidelines/trickmode";
 
 	public required DashTrack Video { get; init; }
 
@@ -53,31 +55,36 @@ sealed partial class DashManifest
 	/// <summary>The presentation duration, <see cref="TimeSpan.Zero"/> when the manifest has none.</summary>
 	public TimeSpan Duration { get; init; }
 
+	/// <exception cref="NotSupportedException">The player cannot play the media; the message says why.</exception>
+	/// <exception cref="InvalidOperationException">The manifest is not valid.</exception>
 	public static async Task<DashManifest> LoadAsync(Uri mpdUri, HttpClient http, CancellationToken token)
 	{
 		var xml = await http.GetStringAsync(mpdUri, token).ConfigureAwait(false);
-		var doc = XDocument.Parse(xml);
-		var ns = doc.Root?.Name.Namespace ?? throw new InvalidOperationException("MPD has no root element");
+		var root = ParseMpd(xml);
+		var ns = root.Name.Namespace;
 
-		var period = doc.Root.Element(ns + "Period")
-			?? throw new InvalidOperationException("MPD has no Period element");
+		if ((string?)root.Attribute("type") is "dynamic")
+		{
+			throw new NotSupportedException("Live DASH streams are not supported.");
+		}
+
+		var period = root.Elements(ns + "Period").Take(2).ToList() switch
+		{
+			[] => throw new InvalidOperationException("MPD has no Period element"),
+			[var onlyPeriod] => onlyPeriod,
+			_ => throw new NotSupportedException("DASH media with more than one Period is not supported."),
+		};
 
 		var periodDuration = ParseIsoDuration(
-			doc.Root.Attribute("mediaPresentationDuration")?.Value
+			root.Attribute("mediaPresentationDuration")?.Value
 			?? period.Attribute("duration")?.Value
 			?? "PT0S");
 
 		var adaptationSets = period.Elements(ns + "AdaptationSet").ToList();
 
-		var videoSet = adaptationSets.FirstOrDefault(a => IsContentType(a, ns, "video"))
-			?? throw new InvalidOperationException("MPD has no video AdaptationSet");
+		var (videoSet, videoRep) = GetVideoRepresentations(adaptationSets, ns).MinBy(v => (int?)v.Representation.Attribute("bandwidth") ?? int.MaxValue);
 
-		var videoRep = videoSet.Elements(ns + "Representation")
-			.OrderBy(r => (int?)r.Attribute("bandwidth") ?? int.MaxValue)
-			.FirstOrDefault()
-			?? throw new InvalidOperationException("video AdaptationSet has no Representation");
-
-		var periodBase = ResolveBaseUrl(ResolveBaseUrl(mpdUri, doc.Root, ns), period, ns);
+		var periodBase = ResolveBaseUrl(ResolveBaseUrl(mpdUri, root, ns), period, ns);
 
 		return new DashManifest
 		{
@@ -91,22 +98,86 @@ sealed partial class DashManifest
 		};
 	}
 
+	static XElement ParseMpd(string xml)
+	{
+		XElement? root = null;
+		try
+		{
+			root = XDocument.Parse(xml).Root;
+		}
+		catch (XmlException)
+		{
+			// An HLS playlist, for example, is not XML
+		}
+
+		return root?.Name.LocalName is "MPD"
+			? root
+			: throw new NotSupportedException("It is not a DASH manifest. HLS and Smooth Streaming are not supported.");
+	}
+
+	// The representations the native player can decode. A manifest often offers the same video in several codecs, in any order.
+	static List<(XElement Set, XElement Representation)> GetVideoRepresentations(IEnumerable<XElement> adaptationSets, XNamespace ns)
+	{
+		// A trick mode set has only the pictures for fast forward, at the lowest bandwidth
+		var videoRepresentations = adaptationSets
+			.Where(a => IsContentType(a, ns, "video") && !a.Elements(ns + "EssentialProperty").Any(p => (string?)p.Attribute("schemeIdUri") is trickModeSchemeUri))
+			.SelectMany(a => a.Elements(ns + "Representation"), (set, representation) => (Set: set, Representation: representation))
+			.ToList();
+		if (videoRepresentations.Count is 0)
+		{
+			throw new InvalidOperationException("MPD has no video Representation");
+		}
+
+		var h264Representations = videoRepresentations.Where(v => GetCodecs(v.Set, v.Representation) is null || HasCodec(v.Set, v.Representation, "avc1") || HasCodec(v.Set, v.Representation, "avc3")).ToList();
+		if (h264Representations.Count is 0)
+		{
+			throw new NotSupportedException($"The video is encoded as {JoinCodecs(videoRepresentations)}. Only H.264 is supported.");
+		}
+
+		var cencRepresentations = h264Representations.Where(v => !IsEncryptedWithCbcs(v.Set, v.Representation, ns)).ToList();
+		return cencRepresentations.Count > 0
+			? cencRepresentations
+			: throw new NotSupportedException("The video is encrypted with cbcs. Only cenc encryption is supported.");
+	}
+
+	static bool IsEncryptedWithCbcs(XElement adaptationSet, XElement representation, XNamespace ns) =>
+		adaptationSet.Elements(ns + "ContentProtection").Concat(representation.Elements(ns + "ContentProtection"))
+			.Any(p => string.Equals((string?)p.Attribute("value"), "cbcs", StringComparison.OrdinalIgnoreCase));
+
 	static IEnumerable<(XElement Set, XElement Representation)> GetFirstRepresentations(IEnumerable<XElement> adaptationSets, XNamespace ns) =>
 		from set in adaptationSets
 		let representation = set.Element(ns + "Representation")
 		where representation is not null
 		select (set, representation);
 
-	// The native player decodes AAC only. When no set is known to play, the first one is tried, so that its failure is reported.
+	// Media without sound is valid, but media whose sound cannot play fails: playing it silently would look like a bug of the app
 	static List<(XElement Set, XElement Representation)> GetAudioSets(IEnumerable<XElement> adaptationSets, XNamespace ns)
 	{
 		var audioSets = GetFirstRepresentations(adaptationSets.Where(a => IsContentType(a, ns, "audio")), ns).ToList();
-		var playableSets = audioSets
-			.Where(a => (GetCodecs(a.Set, a.Representation) is null || HasCodec(a.Set, a.Representation, "mp4a")) && HasNumberedSegments(a.Set, a.Representation, ns))
-			.ToList();
+		if (audioSets.Count is 0)
+		{
+			return audioSets;
+		}
 
-		return playableSets.Count > 0 ? playableSets : [.. audioSets.Take(1)];
+		var aacSets = audioSets.Where(a => GetCodecs(a.Set, a.Representation) is null || HasCodec(a.Set, a.Representation, "mp4a")).ToList();
+		if (aacSets.Count is 0)
+		{
+			throw new NotSupportedException($"The audio is encoded as {JoinCodecs(audioSets)}. Only AAC is supported.");
+		}
+
+		var cencSets = aacSets.Where(a => !IsEncryptedWithCbcs(a.Set, a.Representation, ns)).ToList();
+		if (cencSets.Count is 0)
+		{
+			throw new NotSupportedException("The audio is encrypted with cbcs. Only cenc encryption is supported.");
+		}
+
+		// When none has numbered segments, building the first track throws the exception that says so
+		var playableSets = cencSets.Where(a => HasNumberedSegments(a.Set, a.Representation, ns)).ToList();
+		return playableSets.Count > 0 ? playableSets : [.. cencSets.Take(1)];
 	}
+
+	static string JoinCodecs(IEnumerable<(XElement Set, XElement Representation)> representations) =>
+		string.Join(", ", representations.Select(r => GetCodecs(r.Set, r.Representation)).Distinct());
 
 	static string? GetCodecs(XElement adaptationSet, XElement representation) =>
 		(string?)representation.Attribute("codecs") ?? (string?)adaptationSet.Attribute("codecs");
@@ -173,7 +244,7 @@ sealed partial class DashManifest
 	static DashTrack BuildTrack(string kind, XElement adaptationSet, XElement representation, XNamespace ns, Uri periodBase, TimeSpan periodDuration, int trackIndex = 0)
 	{
 		var template = GetSegmentTemplate(adaptationSet, representation, ns)
-			?? throw new InvalidOperationException($"{kind} Representation has no SegmentTemplate");
+			?? throw new NotSupportedException($"The {kind} segments are not addressed by a SegmentTemplate. Only a SegmentTemplate with {numberToken} is supported.");
 
 		var initialization = SubstituteRepresentationTokens((string?)template.Attribute("initialization")
 			?? throw new InvalidOperationException($"{kind} SegmentTemplate has no initialization attribute"), representation);
@@ -216,7 +287,7 @@ sealed partial class DashManifest
 		var tokenIndex = media.IndexOf(numberToken, StringComparison.Ordinal);
 		if (tokenIndex < 0)
 		{
-			throw new InvalidOperationException($"{kind} SegmentTemplate media pattern has no $Number$ token: {media}");
+			throw new NotSupportedException($"The {kind} segments are addressed by '{media}'. Only {numberToken}, without a number format, is supported.");
 		}
 		var mediaPrefix = media[..tokenIndex];
 		var mediaSuffix = media[(tokenIndex + numberToken.Length)..];

@@ -12,8 +12,14 @@ namespace CommunityToolkit.Maui.PlayReady;
 /// </summary>
 sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 {
-	// MF_E_NET_READ: the native component reports a media segment that it could not download, even after retrying
-	const int mediaSegmentDownloadFailed = unchecked((int)0xC00D426A);
+	// MF_E_NET_READ: the native component could not download a part of the media, even after retrying
+	const int mediaDownloadFailed = unchecked((int)0xC00D426A);
+
+	// MF_E_UNSUPPORTED_FORMAT: the native component cannot play what the media's initialization segment describes
+	const int mediaFormatNotSupported = unchecked((int)0xC00D3E98);
+
+	// MF_TYPE_ERR: the content decryption module did not accept the license
+	const int licenseRejected = unchecked((int)0x80704005);
 
 	readonly PlayReadyOpenRequest openRequest;
 	readonly IReadOnlyList<DashTrack> audioTracks;
@@ -269,6 +275,14 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		return duration > TimeSpan.Zero && position > duration ? duration : position;
 	}
 
+	internal static string GetErrorMessage(int errorCode) => errorCode switch
+	{
+		mediaDownloadFailed => "A part of the media could not be downloaded.",
+		mediaFormatNotSupported => "The PlayReady player for Windows cannot play this media. It plays H.264 video and AAC audio that are encrypted with cenc.",
+		licenseRejected => "Windows did not accept the PlayReady license of the media.",
+		_ => $"The native PlayReady component failed (0x{unchecked((uint)errorCode):X8}). The component writes its diagnostics to the debugger output.",
+	};
+
 	void ReportSnapshot()
 	{
 		if (isDisposed || !nativePlayer.TryGetSnapshot(out var snapshot))
@@ -353,11 +367,7 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 
 			case PlayReadyNativeState.Error:
 				snapshotTimer.Stop();
-				host.ReportMediaFailed(nativePlayer.LastLicenseError
-					?? (snapshot.ErrorHr == mediaSegmentDownloadFailed
-						? "A segment of the media could not be downloaded."
-						: $"The native PlayReady component failed (0x{unchecked((uint)snapshot.ErrorHr):X8}). "
-							+ "The component writes its diagnostics to the debugger output."));
+				host.ReportMediaFailed(nativePlayer.LastLicenseError ?? GetErrorMessage(snapshot.ErrorHr));
 				break;
 		}
 	}

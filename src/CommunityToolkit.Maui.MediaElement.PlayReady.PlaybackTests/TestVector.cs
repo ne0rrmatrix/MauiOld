@@ -103,3 +103,35 @@ sealed partial class MicrosoftTestVector(string licenseConfiguration) : TestVect
 	[GeneratedRegex(@"^(?<track>audio|video)-ms_(?:init\.mp4|(?<number>\d+)\.m4s)$")]
 	private static partial Regex FileNameRegex();
 }
+
+/// <summary>
+/// Microsoft's "Big Buck Bunny" vector, which is encrypted with cbcs although its manifest says cenc
+/// (https://learn.microsoft.com/playready/advanced/testcontent/playready-4x-test-content).
+/// </summary>
+sealed class MicrosoftCbcsTestVector : TestVector
+{
+	const string directory = "https://test.playready.microsoft.com/media/dash/APPLEENC_CBCS_BBB_1080p/";
+
+	public override string Name => "Microsoft cbcs";
+
+	public override Uri ManifestUrl { get; } = new(directory + "1080p.mpd");
+
+	// There is no such license server, so that a license request leaves an error behind: the media is refused before one is made
+	public override Uri LicenseServerUrl { get; } = new("https://test.playready.microsoft.com/service/no-such-license-server");
+
+	// The vector's own manifest also offers its audio, whose AC-3 codec would be refused before the video is read
+	public override byte[] ManifestOverride { get; } = Encoding.UTF8.GetBytes("""
+		<?xml version="1.0" encoding="utf-8"?>
+		<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S">
+		  <Period>
+		    <AdaptationSet contentType="video" mimeType="video/mp4" codecs="avc1.640028">
+		      <ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc" />
+		      <SegmentTemplate timescale="1" duration="8" startNumber="1" initialization="video/bbb_sunflower_1080p_60fps_normal_VIDEO0.mp4" media="video/bbb_sunflower_1080p_60fps_normal_VIDEO$Number$.mp4" />
+		      <Representation id="video" bandwidth="10646158" width="1920" height="1080" />
+		    </AdaptationSet>
+		  </Period>
+		</MPD>
+		""");
+
+	public override Uri GetUpstreamUrl(string name) => new(ManifestUrl, name);
+}

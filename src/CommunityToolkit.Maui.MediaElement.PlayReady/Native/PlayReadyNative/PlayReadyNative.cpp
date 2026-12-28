@@ -1026,13 +1026,21 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
     {
         LogLine("[cenc] video init segment unusable (HTTP " + std::to_string(st) + ", " + std::to_string(initSeg.size()) +
                 " bytes): no usable H.264 sample entry");
+        SurfaceSessionError(st == 200 ? MF_E_UNSUPPORTED_FORMAT : MF_E_NET_READ);
+        return false;
+    }
+    if (info.kind != cenc::TrackKind::Video || info.scheme == 1 || info.nalLenSize != 4)
+    {
+        LogLine(std::string("[cenc] unsupported video: ") + (info.kind != cenc::TrackKind::Video ? "the track is audio" :
+                info.scheme == 1 ? "encrypted with cbcs" : "NAL lengths of " + std::to_string(info.nalLenSize) + " bytes"));
+        SurfaceSessionError(MF_E_UNSUPPORTED_FORMAT);
         return false;
     }
     // The KID (hex) for the managed license callback.
     { std::wstringstream ks; for (int i = 0; i < 16; i++) ks << std::hex << std::setw(2) << std::setfill(L'0') << (int)info.kid[i]; g_kidHex = ks.str(); }
 
-    // The audio init segment: a separate single-track file under the same key. Its absence is NOT a failure; the
-    // session then plays video only.
+    // The audio init segment: a separate single-track file under the same key. The session plays video only when it cannot
+    // be downloaded, and fails when it describes audio that cannot play.
     cenc::InitInfo audioInfo;
     bool haveAudio = false;
     if (!aInitUrl.empty())
@@ -1040,9 +1048,14 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
         int ast = 0;
         auto aInitSeg = HttpGetBytes(aInitUrl, ast, segHeaders, false, stopFetch);
         if (StopRequested()) return false;
-        if (ast == 200 && !aInitSeg.empty() && cenc::ParseInit(aInitSeg, audioInfo) &&
-            audioInfo.kind == cenc::TrackKind::Audio)
+        if (ast == 200 && !aInitSeg.empty())
         {
+            if (!cenc::ParseInit(aInitSeg, audioInfo) || audioInfo.kind != cenc::TrackKind::Audio || audioInfo.scheme == 1)
+            {
+                LogLine("[cenc] unsupported audio: no usable AAC sample entry, or encrypted with cbcs");
+                SurfaceSessionError(MF_E_UNSUPPORTED_FORMAT);
+                return false;
+            }
             haveAudio = true;
         }
         else
@@ -1089,7 +1102,12 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
         }
         nextSegment = i + 1;
     }
-    if (samples.empty()) { LogLine("[cenc] no video samples demuxed"); return false; }
+    if (samples.empty())
+    {
+        LogLine("[cenc] no video samples demuxed");
+        SurfaceSessionError(st == 200 ? MF_E_UNSUPPORTED_FORMAT : MF_E_NET_READ);
+        return false;
+    }
     bool streaming = nextSegment < segCount;
 
     // ── 2. D3D11 + MF DXGI manager (shared, multithread-protected). ─────────────────────────────────────────────────
