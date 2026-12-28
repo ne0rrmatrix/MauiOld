@@ -41,7 +41,8 @@ namespace
             Check(sample.iv.size() <= 16 || !info.encrypted, "an IV has at most 16 bytes");
         }
 
-        Check(info.kind == cenc::TrackKind::Audio || totalBytes <= segmentSize + cenc::kMaxParameterSetBytesPerSegment, "video samples stay within the segment and its parameter sets");
+        const size_t copiedBytes = info.kind == cenc::TrackKind::Audio ? 0 : cenc::kMaxParameterSetBytesPerSegment;
+        Check(totalBytes <= segmentSize + copiedBytes, "the samples stay within the segment and the parameter sets of video");
     }
 
     cenc::InitInfo CreateTrack(uint8_t options)
@@ -94,6 +95,8 @@ namespace
         auto cbcsVideo = CreateFragment(CreateTfhd(defaultBaseIsMoof | tfhdHasDuration, { 3000 }), trunHasSizes, 1, { 9 }, { 0, 0, 0, 5, 0x65, 0xAA, 0xBB, 0xCC, 0xDD }, cbcsSenc);
         auto withOffsets = CreateFragment(CreateTfhd(tfhdHasBaseDataOffset | tfhdHasDuration | tfhdHasSize | tfhdHasFlags, { 0, 0, 1024, 1, sampleIsNotSync }),
             trunHasDurations | trunHasSizes, 2, { 500, 1, 700, 1 }, { 7, 8 });
+        auto withSeveralRuns = CreateFragment(CreateTfhd(defaultBaseIsMoof | tfhdHasDuration, { 1024 }), trunHasSizes, 1, { 3 }, { 1, 2, 3, 4, 5, 6 },
+            CreateBox("trun", CreateUInt32s({ trunHasSizes, 2, 1, 2 })));
         auto elst = CreateBox("elst", CreateUInt32s({ 0, 2, 1000, 0xFFFFFFFF, 0x00010000, 1000, 1024, 0x00010000 }));
         auto init = CreateInit(CreateTkhdVersion1(7), CreateBox("edts", elst), CreateBox("mvex", Join({ CreateTrex(3, 100, 10, 1), CreateTrex(7, 200, 20, 0) })));
         return {
@@ -103,6 +106,8 @@ namespace
             CreateInput(isEncryptedOption, CreateEncryptedVideoInit(), video),
             CreateInput(isEncryptedOption, CreateCbcsVideoInit(), cbcsVideo),
             CreateInput(0, init, withOffsets),
+            CreateInput(isEncryptedOption, CreateEncryptedVideoInit(), Join({ video, video })),
+            CreateInput(isAudioOption, {}, withSeveralRuns),
         };
     }
 }

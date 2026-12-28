@@ -61,10 +61,10 @@ sealed partial class MultiPeriodTestVector : TestVector
 
 	public override byte[] ManifestOverride { get; }
 
-	public override Uri GetUpstreamUrl(string name)
+	public override IReadOnlyList<Uri> GetUpstreamUrls(string name)
 	{
 		var separator = name.IndexOf('/', StringComparison.Ordinal);
-		return new(Periods[int.Parse(name.AsSpan(0, separator), CultureInfo.InvariantCulture)].Source.ManifestUrl, name[(separator + 1)..]);
+		return [new(Periods[int.Parse(name.AsSpan(0, separator), CultureInfo.InvariantCulture)].Source.ManifestUrl, name[(separator + 1)..])];
 	}
 
 	// Numbered from 1 through all Periods

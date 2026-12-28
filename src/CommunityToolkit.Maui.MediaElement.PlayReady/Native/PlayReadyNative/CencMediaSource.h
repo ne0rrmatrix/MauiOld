@@ -446,19 +446,53 @@ static bool ConvertAvccToAnnexBInPlace(Sample& sample, uint8_t nalLenSize)
     return off == sample.data.size();
 }
 
-// Parse one media segment (moof + mdat) and append its samples. runningDecodeTicks tracks decode time across segments.
-static int ParseSegment(const std::vector<uint8_t>& seg, const InitInfo& info, std::vector<Sample>& out, uint64_t& runningDecodeTicks)
+// What the fragments of one segment have used of its limits
+struct SegmentUsage
 {
-    // Locate moof + mdat at the top level (record moof's absolute start for trun data_offset base).
-    Box moof{}, mdat{}; bool haveMoof = false, haveMdat = false; size_t moofAbs = 0;
-    ForEachBox(seg.data(), seg.size(), [&](const Box& b) {
-        if (b.type == fourcc("moof") && !haveMoof) { moof = b; haveMoof = true; moofAbs = (size_t)(b.boxStart - seg.data()); }
-        else if (b.type == fourcc("mdat") && !haveMdat) { mdat = b; haveMdat = true; }
-    });
-    if (!haveMoof || !haveMdat) return 0;
+    size_t samples = 0;
+    size_t sampleBytes = 0;
+    size_t parameterSetBytes = 0;
+};
 
+// One trun box: samples whose data follows each other
+struct TrackRun
+{
+    uint32_t flags = 0;
+    uint32_t sampleCount = 0;
+    const uint8_t* records = nullptr;          // the fields of each sample that the flags announce
+    bool haveDataOffset = false;
+    int32_t dataOffset = 0;
+    bool haveFirstSampleFlags = false;
+    uint32_t firstSampleFlags = 0;
+};
+
+// Returns false when a field that the trun announces is not inside the box.
+static bool TryReadTrackRun(const Box& trun, TrackRun& run)
+{
+    if (trun.payloadLen < 8) return false;
+    run.flags = rd32(trun.payload) & 0x00FFFFFF;
+    run.sampleCount = rd32(trun.payload + 4);
+    run.haveDataOffset = (run.flags & 0x000001) != 0;
+    run.haveFirstSampleFlags = (run.flags & 0x000004) != 0;
+    const size_t header = 8 + (run.haveDataOffset ? 4 : 0) + (run.haveFirstSampleFlags ? 4 : 0);
+    const size_t recordSize = ((run.flags & 0x000100) ? 4 : 0) + ((run.flags & 0x000200) ? 4 : 0) +
+                              ((run.flags & 0x000400) ? 4 : 0) + ((run.flags & 0x000800) ? 4 : 0);
+    if (trun.payloadLen < header || (uint64_t)run.sampleCount * recordSize > trun.payloadLen - header) return false;
+    const uint8_t* p = trun.payload + 8;
+    if (run.haveDataOffset) { run.dataOffset = (int32_t)rd32(p); p += 4; }
+    if (run.haveFirstSampleFlags) { run.firstSampleFlags = rd32(p); p += 4; }
+    run.records = p;
+    return true;
+}
+
+// Append the samples of one fragment, given its moof. Returns false when it cannot be read to its end: the segment ends there,
+// because what follows a gap could play at the wrong time.
+static bool TryParseFragment(const std::vector<uint8_t>& seg, const Box& moof, const InitInfo& info, std::vector<Sample>& out,
+                             uint64_t& runningDecodeTicks, SegmentUsage& usage)
+{
+    const size_t moofAbs = (size_t)(moof.boxStart - seg.data());
     Box traf;
-    if (!FindBox(moof.payload, moof.payloadLen, fourcc("traf"), traf)) return 0;
+    if (!FindBox(moof.payload, moof.payloadLen, fourcc("traf"), traf)) return false;
 
     // tfhd — defaults + base offset flags.
     uint32_t defSampleDur = info.defaultSampleDuration, defSampleSize = info.defaultSampleSize, defSampleFlags = info.defaultSampleFlags;
@@ -470,7 +504,7 @@ static int ParseSegment(const std::vector<uint8_t>& seg, const InitInfo& info, s
         // Every optional field the flags announce must be inside the box: segments come from the network
         size_t need = 8 + ((flags & 0x000001) ? 8 : 0) + ((flags & 0x000002) ? 4 : 0) + ((flags & 0x000008) ? 4 : 0) +
                       ((flags & 0x000010) ? 4 : 0) + ((flags & 0x000020) ? 4 : 0);
-        if (tfhd.payloadLen < need) return 0;
+        if (tfhd.payloadLen < need) return false;
         const uint8_t* p = tfhd.payload + 8; // skip version/flags(4) + track_ID(4)
         if (flags & 0x000001) { baseDataOffset = rd64(p); haveBaseDataOffset = true; p += 8; }
         if (flags & 0x000002) { p += 4; } // sample_description_index
@@ -488,30 +522,28 @@ static int ParseSegment(const std::vector<uint8_t>& seg, const InitInfo& info, s
         else if (tfdt.payloadLen >= 12)
         {
             const uint64_t decodeTime = rd64(tfdt.payload + 4);
-            if (decodeTime > kMaxMediaTicks) return 0;
+            if (decodeTime > kMaxMediaTicks) return false;
             runningDecodeTicks = decodeTime;
         }
     }
 
     // trun — per-sample sizes/durations/flags/composition offsets.
-    Box trun;
-    if (!FindBox(traf.payload, traf.payloadLen, fourcc("trun"), trun) || trun.payloadLen < 8) return 0;
-    uint32_t trFlags = rd32(trun.payload) & 0x00FFFFFF;
-    uint32_t sampleCount = rd32(trun.payload + 4);
-    // The optional header fields and sampleCount per-sample records must fit in the box
-    size_t trunHeader = 8 + ((trFlags & 0x000001) ? 4 : 0) + ((trFlags & 0x000004) ? 4 : 0);
-    size_t recordSize = ((trFlags & 0x000100) ? 4 : 0) + ((trFlags & 0x000200) ? 4 : 0) +
-                        ((trFlags & 0x000400) ? 4 : 0) + ((trFlags & 0x000800) ? 4 : 0);
-    if (trun.payloadLen < trunHeader || (uint64_t)sampleCount * recordSize > trun.payloadLen - trunHeader) return 0;
-    // Without per-sample fields nothing above limits the count; the sample loop stops at an empty sample, so each one has at least one byte
-    if (sampleCount > seg.size() || sampleCount > kMaxSamplesPerSegment) return 0;
-    const uint8_t* tp = trun.payload + 8;
-    int32_t dataOffset = 0; bool haveDataOffset = false;
-    if (trFlags & 0x000001) { dataOffset = (int32_t)rd32(tp); tp += 4; haveDataOffset = true; }
-    uint32_t firstSampleFlags = 0; bool haveFirstFlags = false;
-    if (trFlags & 0x000004) { firstSampleFlags = rd32(tp); tp += 4; haveFirstFlags = true; }
+    std::vector<TrackRun> runs;
+    bool areRunsReadable = true;
+    size_t sampleCount = 0;
+    ForEachBox(traf.payload, traf.payloadLen, [&](const Box& b) {
+        if (b.type != fourcc("trun") || !areRunsReadable) return;
+        TrackRun run;
+        // Without per-sample fields nothing in the box limits the count. Each sample has at least one byte: the sample loop stops at an empty one
+        areRunsReadable = TryReadTrackRun(b, run) && run.sampleCount <= (std::min)(seg.size(), (size_t)kMaxSamplesPerSegment) - usage.samples;
+        if (!areRunsReadable) return;
+        usage.samples += run.sampleCount;
+        sampleCount += run.sampleCount;
+        runs.push_back(run);
+    });
+    if (!areRunsReadable) return false;
 
-    // senc — per-sample IVs + subsample mapping (inline aux info).
+    // senc — per-sample IVs + subsample mapping (inline aux info), one list for the samples of all runs.
     struct SencEntry { std::vector<uint8_t> iv; std::vector<Subsample> subs; };
     std::vector<SencEntry> senc;
     Box sencBox;
@@ -543,126 +575,155 @@ static int ParseSegment(const std::vector<uint8_t>& seg, const InitInfo& info, s
 
     // Sample data base: default-base-is-moof => moof start; else explicit base-data-offset; else 0 (segment-relative).
     // Both offsets come from the network: a base past the segment, or a negative data offset before it, must not wrap
-    if (!defaultBaseIsMoof && haveBaseDataOffset && baseDataOffset > seg.size()) return 0;
+    if (!defaultBaseIsMoof && haveBaseDataOffset && baseDataOffset > seg.size()) return false;
     size_t base = defaultBaseIsMoof ? moofAbs : (haveBaseDataOffset ? (size_t)baseDataOffset : moofAbs);
-    int64_t start = (int64_t)base + (haveDataOffset ? (int64_t)dataOffset : 0);
-    if (start < 0 || (uint64_t)start > seg.size()) return 0;
-    size_t cursor = (size_t)start;
-
-    int produced = 0;
-    size_t parameterSetBytes = 0;
-    for (uint32_t i = 0; i < sampleCount; i++)
+    size_t cursor = base;
+    size_t sampleIndex = 0;                    // in the fragment, as senc counts them
+    for (const TrackRun& run : runs)
     {
-        uint32_t sz = defSampleSize, dur = defSampleDur, flags = defSampleFlags;
-        // Per-sample fields in order: duration, size, flags, composition-offset.
-        if (trFlags & 0x000100) { dur = rd32(tp); tp += 4; }
-        if (trFlags & 0x000200) { sz = rd32(tp); tp += 4; }
-        if (trFlags & 0x000400) { flags = rd32(tp); tp += 4; }
-        int64_t cto = 0;
-        if (trFlags & 0x000800) { cto = (int32_t)rd32(tp); tp += 4; }
-        if (i == 0 && haveFirstFlags) flags = firstSampleFlags;
-
-        // An empty sample carries nothing to decode, and allowing it would let the count above outgrow the segment
-        if (sz == 0 || sz > seg.size() - cursor) break;
-        Sample s;
-        s.data.assign(seg.data() + cursor, seg.data() + cursor + sz);
-        s.durTicks = dur;
-        s.decodeTicks = runningDecodeTicks;
-        int64_t t = (int64_t)s.decodeTicks + cto - info.editMediaTime;
-        // An audio sample that ends before 0 is priming that the edit list cuts: presenting it at 0 would put the sound
-        // ahead of the picture. Video is never dropped, since later frames are decoded from it.
-        if (info.kind == TrackKind::Audio && t + (int64_t)dur <= 0)
+        // Without an offset, the data of a run follows that of the run before it
+        if (run.haveDataOffset)
         {
-            cursor += sz;
-            runningDecodeTicks += dur;
-            continue;
-        }
-        s.timeTicks = t < 0 ? 0 : (uint64_t)t;
-        // Every AAC access unit is independently decodable, so an audio track is all sync samples regardless of what the
-        // trun flags happen to say (some muxers set the non-sync bit on audio, which would leave a seek with no
-        // reposition target and — worse — make the first delivered sample look like a non-clean point).
-        s.keyframe = info.kind == TrackKind::Audio || (flags & 0x00010000) == 0;
-        s.encrypted = info.encrypted;
-
-        // IV: per-sample from senc, else constant IV (cbcs). Preserve the declared byte length exactly.
-        // MFSampleExtension_Encryption_SampleID expects m_bIVSize bytes; padding an 8-byte CENC IV to 16 changes
-        // the counter block interpreted by the PlayReady decryptor and leaves the decoder with ciphertext.
-        std::vector<uint8_t> iv;
-        const std::vector<uint8_t>* src = nullptr;
-        if (i < senc.size() && !senc[i].iv.empty()) src = &senc[i].iv;
-        else if (!info.constIv.empty()) src = &info.constIv;
-        if (src) iv = *src;
-        s.iv = std::move(iv);
-        if (i < senc.size()) s.subsamples = senc[i].subs;
-
-        // Windows' decryptor is given this map as it is: it must not describe bytes past the sample
-        uint64_t mappedBytes = 0;
-        for (auto const& ss : s.subsamples) mappedBytes += (uint64_t)ss.clearBytes + ss.encBytes;
-        if (mappedBytes > sz)
-        {
-            LogLine("[cenc] the encryption map of sample " + std::to_string(i) + " describes " + std::to_string(mappedBytes) +
-                    " of " + std::to_string(sz) + " bytes");
-            break;
+            const int64_t start = (int64_t)base + run.dataOffset;
+            if (start < 0 || (uint64_t)start > seg.size()) return false;
+            cursor = (size_t)start;
         }
 
-        // ── AVC-ONLY transforms. An AAC access unit is already exactly what the decoder wants: no length prefixes to
-        // rewrite and no parameter sets to prepend (its configuration travels out-of-band in the media type's
-        // AudioSpecificConfig). Running either transform over audio would corrupt the payload AND desynchronise the CENC
-        // subsample mapping, so both are gated on the track kind rather than on "did it happen to parse".
-        if (info.kind == TrackKind::Audio)
+        const uint8_t* tp = run.records;
+        for (uint32_t i = 0; i < run.sampleCount; i++, sampleIndex++)
         {
+            uint32_t sz = defSampleSize, dur = defSampleDur, flags = defSampleFlags;
+            // Per-sample fields in order: duration, size, flags, composition-offset.
+            if (run.flags & 0x000100) { dur = rd32(tp); tp += 4; }
+            if (run.flags & 0x000200) { sz = rd32(tp); tp += 4; }
+            if (run.flags & 0x000400) { flags = rd32(tp); tp += 4; }
+            int64_t cto = 0;
+            if (run.flags & 0x000800) { cto = (int32_t)rd32(tp); tp += 4; }
+            if (i == 0 && run.haveFirstSampleFlags) flags = run.firstSampleFlags;
+
+            // An empty sample carries nothing to decode, and allowing it would let the count above outgrow the segment
+            if (sz == 0 || sz > seg.size() - cursor) return false;
+            // Runs whose data overlaps would make many copies of the same bytes
+            if (sz > seg.size() - usage.sampleBytes) return false;
+            usage.sampleBytes += sz;
+            Sample s;
+            s.data.assign(seg.data() + cursor, seg.data() + cursor + sz);
+            s.durTicks = dur;
+            s.decodeTicks = runningDecodeTicks;
+            int64_t t = (int64_t)s.decodeTicks + cto - info.editMediaTime;
+            // An audio sample that ends before 0 is priming that the edit list cuts: presenting it at 0 would put the sound
+            // ahead of the picture. Video is never dropped, since later frames are decoded from it.
+            if (info.kind == TrackKind::Audio && t + (int64_t)dur <= 0)
+            {
+                cursor += sz;
+                runningDecodeTicks += dur;
+                continue;
+            }
+            s.timeTicks = t < 0 ? 0 : (uint64_t)t;
+            // Every AAC access unit is independently decodable, so an audio track is all sync samples regardless of what the
+            // trun flags happen to say (some muxers set the non-sync bit on audio, which would leave a seek with no
+            // reposition target and — worse — make the first delivered sample look like a non-clean point).
+            s.keyframe = info.kind == TrackKind::Audio || (flags & 0x00010000) == 0;
+            s.encrypted = info.encrypted;
+
+            // IV: per-sample from senc, else constant IV (cbcs). Preserve the declared byte length exactly.
+            // MFSampleExtension_Encryption_SampleID expects m_bIVSize bytes; padding an 8-byte CENC IV to 16 changes
+            // the counter block interpreted by the PlayReady decryptor and leaves the decoder with ciphertext.
+            std::vector<uint8_t> iv;
+            const std::vector<uint8_t>* src = nullptr;
+            if (sampleIndex < senc.size() && !senc[sampleIndex].iv.empty()) src = &senc[sampleIndex].iv;
+            else if (!info.constIv.empty()) src = &info.constIv;
+            if (src) iv = *src;
+            s.iv = std::move(iv);
+            if (sampleIndex < senc.size()) s.subsamples = senc[sampleIndex].subs;
+
+            // Windows' decryptor is given this map as it is: it must not describe bytes past the sample
+            uint64_t mappedBytes = 0;
+            for (auto const& ss : s.subsamples) mappedBytes += (uint64_t)ss.clearBytes + ss.encBytes;
+            if (mappedBytes > sz)
+            {
+                LogLine("[cenc] the encryption map of sample " + std::to_string(sampleIndex) + " describes " + std::to_string(mappedBytes) +
+                        " of " + std::to_string(sz) + " bytes");
+                return false;
+            }
+
+            // ── AVC-ONLY transforms. An AAC access unit is already exactly what the decoder wants: no length prefixes to
+            // rewrite and no parameter sets to prepend (its configuration travels out-of-band in the media type's
+            // AudioSpecificConfig). Running either transform over audio would corrupt the payload AND desynchronise the CENC
+            // subsample mapping, so both are gated on the track kind rather than on "did it happen to parse".
+            if (info.kind == TrackKind::Audio)
+            {
+                out.push_back(std::move(s));
+                cursor += sz;
+                runningDecodeTicks += dur;
+                continue;
+            }
+
+            // The decoder accepts Annex-B, not the MP4/AVCC payload stored in mdat. Four-byte replacement preserves every
+            // CENC byte offset. Refuse malformed/unsupported samples rather than delivering a packet the decoder can only
+            // report later as the opaque MF_E_INVALIDREQUEST (0xC00D36B2).
+            if (!ConvertAvccToAnnexBInPlace(s, info.nalLenSize))
+            {
+                LogLine("[cenc] AVCC->AnnexB failed sample=" + std::to_string(sampleIndex) +
+                        " nalLenSize=" + std::to_string(info.nalLenSize) +
+                        " bytes=" + std::to_string(s.data.size()) +
+                        " subs=" + std::to_string(s.subsamples.size()));
+                return false;
+            }
+
+            // Annex-B keyframes must carry their parameter sets IN-BAND: avc1 samples reference SPS/PPS only via the
+            // container's avcC, and after the byte-stream conversion the decoder never sees them (the first NAL here is
+            // typically an SEI) — MF_MT_MPEG_SEQUENCE_HEADER alone does not save the protected pipeline, which fails the
+            // very first sample with MF_E_INVALIDREQUEST. Firefox's proven desktop MFCDM path prepends the Annex-B
+            // SPS/PPS to every keyframe and widens the FIRST CLEAR subsample by the prepended length so the CENC byte
+            // mapping still describes the same ciphertext (gecko AnnexB::ConvertAVCCSampleToAnnexB, aAddSPS).
+            if (s.keyframe && !info.spspps.empty())
+            {
+                usage.parameterSetBytes += info.spspps.size();
+                if (usage.parameterSetBytes > kMaxParameterSetBytesPerSegment) return false;
+                s.data.insert(s.data.begin(), info.spspps.begin(), info.spspps.end());
+                if (s.encrypted)
+                {
+                    if (s.subsamples.empty())
+                    {
+                        Subsample ss;
+                        ss.clearBytes = (uint32_t)info.spspps.size();
+                        ss.encBytes = (uint32_t)(s.data.size() - info.spspps.size());
+                        s.subsamples.push_back(ss);
+                    }
+                    else
+                    {
+                        s.subsamples[0].clearBytes += (uint32_t)info.spspps.size();
+                    }
+                }
+            }
+
             out.push_back(std::move(s));
             cursor += sz;
             runningDecodeTicks += dur;
-            produced++;
-            continue;
         }
-
-        // The decoder accepts Annex-B, not the MP4/AVCC payload stored in mdat. Four-byte replacement preserves every
-        // CENC byte offset. Refuse malformed/unsupported samples rather than delivering a packet the decoder can only
-        // report later as the opaque MF_E_INVALIDREQUEST (0xC00D36B2).
-        if (!ConvertAvccToAnnexBInPlace(s, info.nalLenSize))
-        {
-            LogLine("[cenc] AVCC->AnnexB failed sample=" + std::to_string(i) +
-                    " nalLenSize=" + std::to_string(info.nalLenSize) +
-                    " bytes=" + std::to_string(s.data.size()) +
-                    " subs=" + std::to_string(s.subsamples.size()));
-            break;
-        }
-
-        // Annex-B keyframes must carry their parameter sets IN-BAND: avc1 samples reference SPS/PPS only via the
-        // container's avcC, and after the byte-stream conversion the decoder never sees them (the first NAL here is
-        // typically an SEI) — MF_MT_MPEG_SEQUENCE_HEADER alone does not save the protected pipeline, which fails the
-        // very first sample with MF_E_INVALIDREQUEST. Firefox's proven desktop MFCDM path prepends the Annex-B
-        // SPS/PPS to every keyframe and widens the FIRST CLEAR subsample by the prepended length so the CENC byte
-        // mapping still describes the same ciphertext (gecko AnnexB::ConvertAVCCSampleToAnnexB, aAddSPS).
-        if (s.keyframe && !info.spspps.empty())
-        {
-            parameterSetBytes += info.spspps.size();
-            if (parameterSetBytes > kMaxParameterSetBytesPerSegment) break;
-            s.data.insert(s.data.begin(), info.spspps.begin(), info.spspps.end());
-            if (s.encrypted)
-            {
-                if (s.subsamples.empty())
-                {
-                    Subsample ss;
-                    ss.clearBytes = (uint32_t)info.spspps.size();
-                    ss.encBytes = (uint32_t)(s.data.size() - info.spspps.size());
-                    s.subsamples.push_back(ss);
-                }
-                else
-                {
-                    s.subsamples[0].clearBytes += (uint32_t)info.spspps.size();
-                }
-            }
-        }
-
-        out.push_back(std::move(s));
-        cursor += sz;
-        runningDecodeTicks += dur;
-        produced++;
     }
-    return produced;
+    return true;
+}
+
+// Parse one media segment and append its samples; returns how many. A segment has one fragment (moof + mdat) or several, as low-latency
+// encoders write them. runningDecodeTicks tracks decode time across fragments and segments.
+static int ParseSegment(const std::vector<uint8_t>& seg, const InitInfo& info, std::vector<Sample>& out, uint64_t& runningDecodeTicks)
+{
+    const size_t countBefore = out.size();
+    SegmentUsage usage;
+    Box moof{};
+    bool haveMoof = false, isReadable = true;
+    ForEachBox(seg.data(), seg.size(), [&](const Box& b) {
+        if (b.type == fourcc("moof")) { moof = b; haveMoof = true; }
+        // The mdat of a segment that was cut off is not inside it, and then its moof is not used either
+        else if (b.type == fourcc("mdat") && haveMoof && isReadable)
+        {
+            isReadable = TryParseFragment(seg, moof, info, out, runningDecodeTicks, usage);
+            haveMoof = false;
+        }
+    });
+    return (int)(out.size() - countBefore);
 }
 
 // `ticks` of the media timescale in units of 100 ns, at most kMaxMediaTicks: the time comes from the network, and it must not wrap

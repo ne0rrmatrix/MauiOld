@@ -301,7 +301,101 @@ namespace
         ExpectTrue(audio.samples.at(0).keyframe, "every audio sample is a keyframe");
     }
 
+    // ── Several fragments and runs ───────────────────────────────────────────────────────────────────────────────────
+
+    void EveryFragmentOfASegmentIsRead()
+    {
+        // Arrange
+        auto tfhd = CreateTfhd(defaultBaseIsMoof | tfhdHasDuration, { 1024 });
+        auto firstFragment = CreateFragment(Join({ tfhd, CreateBox("tfdt", CreateUInt32s({ 0, 96000 })) }), trunHasSizes, 2, { 1, 2 }, { 1, 2, 3 });
+        auto fragmentWithoutATime = CreateFragment(tfhd, trunHasSizes, 1, { 2 }, { 4, 5 });
+        auto lastFragment = CreateFragment(Join({ tfhd, CreateBox("tfdt", CreateUInt32s({ 0, 100000 })) }), trunHasSizes, 1, { 1 }, { 6 });
+        auto segment = Join({ firstFragment, CreateBox("prft", Bytes(16, 0)), fragmentWithoutATime, lastFragment });
+
+        // Act
+        auto parsed = ParseSegment(segment, CreateAudioTrack());
+
+        // Assert
+        ExpectEqual(4, parsed.sampleCount, "samples");
+        ExpectBytes({ 2, 3 }, parsed.samples.at(1).data, "last sample of the first fragment");
+        ExpectBytes({ 4, 5 }, parsed.samples.at(2).data, "sample of the fragment without a time");
+        ExpectEqual(98048, parsed.samples.at(2).decodeTicks, "decode time in the fragment without a time");
+        ExpectBytes({ 6 }, parsed.samples.at(3).data, "sample of the last fragment");
+        ExpectEqual(100000, parsed.samples.at(3).decodeTicks, "decode time in the last fragment");
+        ExpectEqual(101024, parsed.nextDecodeTicks, "next segment's decode time");
+    }
+
+    void EveryRunOfAFragmentIsReadWithItsIvs()
+    {
+        // Arrange
+        auto info = CreateAudioTrack();
+        info.encrypted = true;
+        info.perSampleIvSize = 8;
+        // Has no data offset: its data follows that of the first run
+        auto secondRun = CreateBox("trun", CreateUInt32s({ trunHasSizes, 2, 1, 2 }));
+        auto senc = CreateBox("senc", Join({ CreateUInt32s({ 0, 3 }), Bytes(8, 1), Bytes(8, 2), Bytes(8, 3) }));
+        auto segment = CreateFragment(CreateTfhd(defaultBaseIsMoof | tfhdHasDuration, { 1024 }), trunHasSizes, 1, { 3 }, { 1, 2, 3, 4, 5, 6 }, Join({ secondRun, senc }));
+
+        // Act
+        auto parsed = ParseSegment(segment, info);
+
+        // Assert
+        ExpectEqual(3, parsed.sampleCount, "samples");
+        ExpectBytes({ 1, 2, 3 }, parsed.samples.at(0).data, "sample of the first run");
+        ExpectBytes({ 4 }, parsed.samples.at(1).data, "first sample of the second run");
+        ExpectBytes({ 5, 6 }, parsed.samples.at(2).data, "second sample of the second run");
+        ExpectEqual(1024, parsed.samples.at(1).decodeTicks, "decode time of the second run");
+        ExpectBytes(Bytes(8, 1), parsed.samples.at(0).iv, "IV in the first run");
+        ExpectBytes(Bytes(8, 3), parsed.samples.at(2).iv, "IV of the last sample");
+    }
+
+    void AFragmentThatCannotBeReadEndsTheSegmentBeforeIt()
+    {
+        // Arrange
+        auto tfhd = CreateTfhd(defaultBaseIsMoof | tfhdHasDuration, { 1024 });
+        auto readableFragment = CreateFragment(tfhd, trunHasSizes, 1, { 1 }, { 9 });
+        auto fragmentWithMissingRecords = CreateFragment(tfhd, trunHasSizes, 10, { 1, 1 }, { 9, 9 });
+
+        // Act
+        auto parsed = ParseSegment(Join({ readableFragment, fragmentWithMissingRecords, readableFragment }), CreateAudioTrack());
+
+        // Assert
+        ExpectEqual(1, parsed.samples.size(), "samples");
+    }
+
     // ── Segments from the network that would read past their bytes or exhaust memory ─────────────────────────────────
+
+    void RunsThatRepeatTheSameBytesAreNotCopiedAgainAndAgain()
+    {
+        // Arrange
+        constexpr uint32_t sampleSize = 2000;
+        Bytes runs;
+        for (int i = 0; i < 100; i++)
+        {
+            auto run = CreateBox("trun", CreateUInt32s({ trunHasSizes | 0x000001, 1, 0, sampleSize }));
+            runs.insert(runs.end(), run.begin(), run.end());
+        }
+        auto segment = CreateFragment(CreateTfhd(defaultBaseIsMoof | tfhdHasDuration, { 1024 }), trunHasSizes, 1, { sampleSize }, Bytes(sampleSize, 0x55), runs, 0);
+
+        // Act
+        auto parsed = ParseSegment(segment, CreateAudioTrack());
+
+        // Assert
+        ExpectTrue(parsed.samples.size() * sampleSize <= segment.size(), "the samples are not larger than the segment");
+    }
+
+    void TheSampleLimitCountsTheFragmentsOfASegmentTogether()
+    {
+        // Arrange
+        const uint32_t sampleCount = cenc::kMaxSamplesPerSegment / 2 + 1;
+        auto fragment = CreateFragment(CreateTfhd(defaultBaseIsMoof | tfhdHasDuration | tfhdHasSize, { 1024, 1 }), 0, sampleCount, {}, Bytes(sampleCount, 0x55));
+
+        // Act
+        auto parsed = ParseSegment(Join({ fragment, fragment }), CreateAudioTrack());
+
+        // Assert
+        ExpectEqual(sampleCount, parsed.samples.size(), "samples");
+    }
 
     void ATfhdThatAnnouncesFieldsPastItsEndRejectsTheSegment()
     {
@@ -821,6 +915,11 @@ namespace
         { "AnEncryptedKeyframeCarriesItsParameterSetsInItsFirstClearRange", AnEncryptedKeyframeCarriesItsParameterSetsInItsFirstClearRange },
         { "ATrackWithoutPerSampleIvsUsesItsConstantIv", ATrackWithoutPerSampleIvsUsesItsConstantIv },
         { "OnlyVideoTakesTheNonSyncFlag", OnlyVideoTakesTheNonSyncFlag },
+        { "EveryFragmentOfASegmentIsRead", EveryFragmentOfASegmentIsRead },
+        { "EveryRunOfAFragmentIsReadWithItsIvs", EveryRunOfAFragmentIsReadWithItsIvs },
+        { "AFragmentThatCannotBeReadEndsTheSegmentBeforeIt", AFragmentThatCannotBeReadEndsTheSegmentBeforeIt },
+        { "RunsThatRepeatTheSameBytesAreNotCopiedAgainAndAgain", RunsThatRepeatTheSameBytesAreNotCopiedAgainAndAgain },
+        { "TheSampleLimitCountsTheFragmentsOfASegmentTogether", TheSampleLimitCountsTheFragmentsOfASegmentTogether },
         { "ATfhdThatAnnouncesFieldsPastItsEndRejectsTheSegment", ATfhdThatAnnouncesFieldsPastItsEndRejectsTheSegment },
         { "ATrunWhoseRecordsDoNotFitRejectsTheSegment", ATrunWhoseRecordsDoNotFitRejectsTheSegment },
         { "ASampleCountPastTheSegmentsBytesRejectsTheSegment", ASampleCountPastTheSegmentsBytesRejectsTheSegment },

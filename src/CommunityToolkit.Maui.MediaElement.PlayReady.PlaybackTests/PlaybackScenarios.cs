@@ -71,6 +71,7 @@ static class PlaybackScenarios
 		new("periodsaudio", "Periods whose audio and video are encoded differently play one after the other", SeveralPeriods_PlayOneAfterTheOther) { Vector = new MultiPeriodTestVector(new(PeriodSource.Protected, 0, 10), new(PeriodSource.ClearWithOtherAudio, 100, 10), new(PeriodSource.Protected, 10, 10)) },
 		new("periodsseek", "seeks into another Period and back play on from there", SeekIntoAnotherPeriodAndBack_PlaysOnFromThere) { Vector = movieWithAdvertisement },
 		new("periodsquality", "the video of media with several Periods becomes 1080p without standing still", FastConnection_PlaysTheBestQuality) { Vector = movieWithAdvertisement },
+		new("fragments", "segments with several fragments: a seek into the last fragment of a segment plays on from there, and the media ends", SeekIntoTheLastFragmentOfASegment_PlaysOnFromThere) { Vector = new SeveralFragmentsTestVector() },
 		new("expired", "a license that has expired fails with a message that says so", ExpiredLicense_FailsWithAMessageThatSaysSo) { Vector = new MicrosoftTestVector("begindate:20170101,expiration:20170201") },
 		new("expiring", "a license that expires during playback plays on or fails with a message that says so", LicenseThatExpiresDuringPlayback_PlaysOnOrFailsWithAMessageThatSaysSo) { Vector = new MicrosoftTestVector($"expiration:{DateTime.UtcNow + timeUntilExpiration:yyyyMMddHHmmss},realtime:true,{allowUnknownOutputs}") },
 		new("revoked", "a license server that refuses a revoked device fails the media with the server's reason", session => RefusedLicense_FailsWithTheReasonOfTheServer(session, "Device Certificate Revoked. (0x8004c065)")) { Vector = new MicrosoftTestVector("revoked:true") },
@@ -245,6 +246,23 @@ static class PlaybackScenarios
 		session.AssertLastSegmentsWereFetched();
 		var repeatedCount = session.Proxy.GetSegmentEvents().Where(e => e.Kind is SegmentEventKind.Started).GroupBy(e => (e.Track, e.Number)).Count(g => g.Count() > 1);
 		PlaybackSession.AssertTrue(repeatedCount is 0, $"{repeatedCount} segments were fetched more than once");
+	}
+
+	static async Task SeekIntoTheLastFragmentOfASegment_PlaysOnFromThere(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+		await session.WaitForPositionAsync(2_000, "playback never reached 2 s");
+
+		// Act
+		var target = TimeSpan.FromSeconds(SeveralFragmentsTestVector.SegmentSeconds * 4 + SeveralFragmentsTestVector.FragmentSeconds + 1);
+		await session.SeekAndWaitAsync(target);
+
+		// Assert
+		await session.WaitUntilAsync(s => s.State is (int)PlayReadyNativeState.Playing && s.PositionMs > target.TotalMilliseconds + 2_000, TimeSpan.FromSeconds(10), "it did not play on after the seek");
+		PlaybackSession.AssertTrue(session.Position < target + TimeSpan.FromSeconds(4), $"it plays at {session.Position.TotalSeconds:F1} s after the seek to {target.TotalSeconds} s");
+		await session.WaitForEndAsync(session.Duration - session.Position + TimeSpan.FromSeconds(4));
+		session.AssertLastSegmentsWereFetched();
 	}
 
 	static async Task SeekIntoAnotherPeriodAndBack_PlaysOnFromThere(PlaybackSession session)

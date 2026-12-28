@@ -190,13 +190,19 @@ sealed class SegmentProxy : IAsyncDisposable
 			return manifest;
 		}
 
-		using var response = await GetFromUpstreamAsync(name is manifestName ? Vector.ManifestUrl : Vector.GetUpstreamUrl(name));
-		if (!response.IsSuccessStatusCode)
+		var body = new MemoryStream();
+		foreach (var url in name is manifestName ? [Vector.ManifestUrl] : Vector.GetUpstreamUrls(name))
 		{
-			return null;
+			using var response = await GetFromUpstreamAsync(url);
+			if (!response.IsSuccessStatusCode)
+			{
+				return null;
+			}
+
+			await response.Content.CopyToAsync(body, stopping.Token);
 		}
 
-		var bytes = await response.Content.ReadAsByteArrayAsync(stopping.Token);
+		var bytes = body.ToArray();
 		cache[name] = bytes;
 		return bytes;
 	}

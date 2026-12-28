@@ -21,8 +21,8 @@ abstract class TestVector
 	/// <summary>The manifest that the player reads, when it is not the one at <see cref="ManifestUrl"/>.</summary>
 	public virtual byte[]? ManifestOverride => null;
 
-	/// <summary>Where the file is that the player requests as <paramref name="name"/>.</summary>
-	public virtual Uri GetUpstreamUrl(string name) => new(ManifestUrl, name);
+	/// <summary>Where the file is that the player requests as <paramref name="name"/>, or the files that are joined to make it.</summary>
+	public virtual IReadOnlyList<Uri> GetUpstreamUrls(string name) => [new(ManifestUrl, name)];
 
 	/// <summary>The track and the number of the media segment that the player requests as <paramref name="name"/>, counted from the
 	/// track's start number, or <see langword="null"/> for any other file.</summary>
