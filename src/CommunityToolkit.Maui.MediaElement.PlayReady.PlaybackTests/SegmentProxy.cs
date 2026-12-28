@@ -12,31 +12,34 @@ enum SegmentEventKind { Started, Done, Aborted }
 sealed record SegmentEvent(long Ms, string Track, int Number, SegmentEventKind Kind, long RequestId);
 
 /// <summary>
-/// A localhost reverse proxy for the test vector: the manifest is served unchanged, so its relative segment URLs come back here.
+/// A localhost reverse proxy for the test vector: its manifest has relative segment URLs, which come back here.
 /// Logs every media segment request (start, done, aborted by the client) and can hold audio segments back, which widens the
 /// window in which a seek cancels an audio request after the video segment of the same number was appended.
 /// </summary>
 sealed partial class SegmentProxy : IAsyncDisposable
 {
+	const string manifestName = "manifest.mpd";
+
 	readonly HttpListener listener = new();
 	readonly HttpClient upstream = new() { Timeout = TimeSpan.FromSeconds(60) };
 	readonly ConcurrentDictionary<string, byte[]> cache = new(StringComparer.Ordinal);
 	readonly ConcurrentQueue<SegmentEvent> events = new();
 	readonly Stopwatch clock = Stopwatch.StartNew();
-	readonly string upstreamBase;
 	readonly CancellationTokenSource stopping = new();
 	readonly Task acceptLoopTask;
 	long lastRequestId;
 
-	public SegmentProxy(string upstreamBase)
+	public SegmentProxy(TestVector vector)
 	{
-		this.upstreamBase = upstreamBase;
+		Vector = vector;
 		var port = GetFreePort();
 		BaseUrl = $"http://localhost:{port}/";
 		listener.Prefixes.Add(BaseUrl);
 		listener.Start();
 		acceptLoopTask = AcceptLoopAsync();
 	}
+
+	public TestVector Vector { get; }
 
 	public string BaseUrl { get; }
 
@@ -161,7 +164,12 @@ sealed partial class SegmentProxy : IAsyncDisposable
 			return cached;
 		}
 
-		using var response = await upstream.GetAsync(upstreamBase + name, stopping.Token);
+		if (name is manifestName && Vector.ManifestOverride is byte[] manifest)
+		{
+			return manifest;
+		}
+
+		using var response = await upstream.GetAsync(name is manifestName ? Vector.ManifestUrl : Vector.GetUpstreamUrl(name), stopping.Token);
 		if (!response.IsSuccessStatusCode)
 		{
 			return null;

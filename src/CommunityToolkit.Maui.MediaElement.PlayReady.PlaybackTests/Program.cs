@@ -54,16 +54,26 @@ static class Program
 	// A single scenario runs in this process, which is how each of those processes runs its own.
 	static async Task<int> RunEachScenarioInItsOwnProcessAsync(IReadOnlyList<PlaybackScenario> scenarios)
 	{
-		if (!await CanReachAxinomAsync())
+		// A test server that is down says nothing about this code, so it must not fail the build
+		var unreachableVectors = new HashSet<string>(StringComparer.Ordinal);
+		foreach (var vector in scenarios.Select(s => s.Vector).DistinctBy(v => v.Name))
 		{
-			// A test server that is down says nothing about this code, so it must not fail the build
-			WriteWarning("Axinom's test vector or license server could not be reached, so the PlayReady playback tests were skipped.");
-			return (int)ScenarioExitCode.Passed;
+			if (!await CanReachAsync(vector))
+			{
+				unreachableVectors.Add(vector.Name);
+				WriteWarning($"The {vector.Name} test vector or license server could not be reached, so its PlayReady playback tests were skipped.");
+			}
 		}
 
 		var results = new List<(string Name, string Result, bool HasFailed)>();
 		foreach (var scenario in scenarios)
 		{
+			if (unreachableVectors.Contains(scenario.Vector.Name))
+			{
+				results.Add((scenario.Name, "SKIPPED", false));
+				continue;
+			}
+
 			var startInfo = new ProcessStartInfo(Environment.ProcessPath ?? throw new InvalidOperationException("The test process has no path."))
 			{
 				UseShellExecute = false,
@@ -114,7 +124,7 @@ static class Program
 	static async Task<ScenarioExitCode> RunScenarioAsync(PlaybackScenario scenario)
 	{
 		Console.WriteLine($"== {scenario.Name}: {scenario.Description}");
-		await using var proxy = new SegmentProxy(AxinomTestVector.ManifestBaseUrl);
+		await using var proxy = new SegmentProxy(scenario.Vector);
 		using var session = await PlaybackSession.OpenAsync(proxy, scenario.SegmentLimit);
 		try
 		{
@@ -137,27 +147,27 @@ static class Program
 		}
 	}
 
-	static async Task<bool> CanReachAxinomAsync()
+	static async Task<bool> CanReachAsync(TestVector vector)
 	{
 		try
 		{
 			using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
-			using var manifestResponse = await http.GetAsync(AxinomTestVector.ManifestBaseUrl + "manifest.mpd");
+			using var manifestResponse = await http.GetAsync(vector.ManifestUrl);
 			if (!manifestResponse.IsSuccessStatusCode)
 			{
-				Console.WriteLine($"The test vector's manifest returned HTTP {(int)manifestResponse.StatusCode}.");
+				Console.WriteLine($"The manifest of the {vector.Name} test vector returned HTTP {(int)manifestResponse.StatusCode}.");
 				return false;
 			}
 
 			// The license server only answers license requests, so a connection is all that can be checked before a test asks for one
 			using var licenseServerConnection = new TcpClient();
 			using var connectTimeoutSource = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-			await licenseServerConnection.ConnectAsync(AxinomTestVector.LicenseServerUrl.Host, 443, connectTimeoutSource.Token);
+			await licenseServerConnection.ConnectAsync(vector.LicenseServerUrl.Host, 443, connectTimeoutSource.Token);
 			return true;
 		}
 		catch (Exception ex) when (ex is HttpRequestException or SocketException or OperationCanceledException)
 		{
-			Console.WriteLine($"Axinom could not be reached: {ex.Message}");
+			Console.WriteLine($"The {vector.Name} test vector could not be reached: {ex.Message}");
 			return false;
 		}
 	}
@@ -172,17 +182,6 @@ enum ScenarioExitCode
 	Failed = 1,
 	UnknownScenario = 2,
 	Inconclusive = 3,
-}
-
-/// <summary>Axinom's public "DASH H.264 Single Key" vector (https://github.com/Axinom/public-test-vectors), which the Sample plays on Windows.</summary>
-static class AxinomTestVector
-{
-	public const string ManifestBaseUrl = "https://media.axprod.net/TestVectors/Dash/protected_dash_1080p_h264_singlekey/";
-
-	public static readonly Uri LicenseServerUrl = new("https://drm-playready-licensing.axprod.net/AcquireLicense");
-
-	// Axinom publishes this token with the vector; it only unlocks the vector's test key
-	public const string LicenseToken = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.ewogICJ2ZXJzaW9uIjogMSwKICAiY29tX2tleV9pZCI6ICI2OWU1NDA4OC1lOWUwLTQ1MzAtOGMxYS0xZWI2ZGNkMGQxNGUiLAogICJtZXNzYWdlIjogewogICAgInR5cGUiOiAiZW50aXRsZW1lbnRfbWVzc2FnZSIsCiAgICAidmVyc2lvbiI6IDIsCiAgICAibGljZW5zZSI6IHsKICAgICAgImFsbG93X3BlcnNpc3RlbmNlIjogdHJ1ZQogICAgfSwKICAgICJjb250ZW50X2tleXNfc291cmNlIjogewogICAgICAiaW5saW5lIjogWwogICAgICAgIHsKICAgICAgICAgICJpZCI6ICI0MDYwYTg2NS04ODc4LTQyNjctOWNiZi05MWFlNWJhZTFlNzIiLAogICAgICAgICAgImVuY3J5cHRlZF9rZXkiOiAid3QzRW51dVI1UkFybjZBRGYxNkNCQT09IiwKICAgICAgICAgICJ1c2FnZV9wb2xpY3kiOiAiUG9saWN5IEEiCiAgICAgICAgfQogICAgICBdCiAgICB9LAogICAgImNvbnRlbnRfa2V5X3VzYWdlX3BvbGljaWVzIjogWwogICAgICB7CiAgICAgICAgIm5hbWUiOiAiUG9saWN5IEEiLAogICAgICAgICJwbGF5cmVhZHkiOiB7CiAgICAgICAgICAibWluX2RldmljZV9zZWN1cml0eV9sZXZlbCI6IDE1MCwKICAgICAgICAgICJwbGF5X2VuYWJsZXJzIjogWwogICAgICAgICAgICAiNzg2NjI3RDgtQzJBNi00NEJFLThGODgtMDhBRTI1NUIwMUE3IgogICAgICAgICAgXQogICAgICAgIH0KICAgICAgfQogICAgXQogIH0KfQ.l8PnZznspJ6lnNmfAE9UQV532Ypzt1JXQkvrk8gFSRw";
 }
 
 /// <summary>Thrown when a scenario could not create the condition it checks, so it says nothing about the code.</summary>

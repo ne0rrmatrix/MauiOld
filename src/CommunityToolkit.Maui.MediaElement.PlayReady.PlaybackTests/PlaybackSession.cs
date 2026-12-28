@@ -49,8 +49,8 @@ sealed partial class PlaybackSession : IDisposable
 			StartNumber = manifest.Video.StartNumber,
 			SegmentCount = segmentCount,
 			Duration = duration,
-			LicenseServerUrl = AxinomTestVector.LicenseServerUrl,
-			LicenseRequestHeaders = new Dictionary<string, string> { ["X-AxDRM-Message"] = AxinomTestVector.LicenseToken },
+			LicenseServerUrl = proxy.Vector.LicenseServerUrl,
+			LicenseRequestHeaders = proxy.Vector.LicenseRequestHeaders.ToDictionary(),
 		};
 
 		Console.WriteLine($"  manifest: {duration.TotalSeconds:F2} s, {segmentCount} segments, video {manifest.Video.SegmentPrefix}*, audio {string.Join(", ", manifest.AudioTracks.Select(t => t.SegmentPrefix + "*"))}");

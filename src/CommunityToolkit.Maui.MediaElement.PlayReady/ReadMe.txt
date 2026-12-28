@@ -79,8 +79,8 @@ As for other media, the transport controls have a captions button when the media
 - Only DASH manifests whose SegmentTemplate uses `$Number$` (with a SegmentTimeline or a duration) are supported, and only their first Period. `$RepresentationID$`, `$Bandwidth$` and BaseURL elements are resolved; `$Time$` and number formats such as `$Number%05d$` are not. The video Representation with the lowest bandwidth plays, with the first Representation of the selected audio AdaptationSet; there is no adaptive bitrate switching. HLS and Smooth Streaming are not supported.
 - Captions must be WebVTT in fragmented MP4 segments (`wvtt`), not encrypted. TTML (`stpp`) and captions in a single `.vtt` file are not offered in the menu. Their text is shown without the position and the styles of the WebVTT cue.
 - ShouldShowPlaybackControls and ShouldLoopPlayback have no effect on protected media: its transport controls are always shown, and it does not loop. They have no Cast button.
-- Licenses are requested as persistent licenses, and kept in %LOCALAPPDATA%\CommunityToolkit.Maui\PlayReady.
-- It has been tested on x64 with the PlayReady test vectors of Axinom. On ARM64 the native player is tested with the same vectors (the license, playback, seeks and the end of the media), but not yet inside MediaElement.
+- A license that the server marks as persistent is requested twice each time the media opens, because the player only learns this from the first license. The PlayReady data of the app is kept in %LOCALAPPDATA%\CommunityToolkit.Maui\PlayReady.
+- It has been tested on x64 with public PlayReady test vectors of Axinom (persistent licenses) and Microsoft (persistent and non-persistent licenses). On ARM64 the native player is tested with the Axinom vectors (the license, playback, seeks and the end of the media), but not yet inside MediaElement.
 
 ## Third-party notice
 

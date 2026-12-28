@@ -169,9 +169,8 @@ struct CtmPlayReadyOpenDesc
     const wchar_t* audioSegmentBaseUrl;
     const wchar_t* audioSegmentPrefix;
     const wchar_t* audioSegmentSuffix;
-    // ABI-appended: the CDM session type. 0 = MF_MEDIAKEYSESSION_TYPE_TEMPORARY (non-persistable streaming licenses),
-    // 1 = MF_MEDIAKEYSESSION_TYPE_PERSISTENT_LICENSE (licenses issued with allow_persistence=true; Update() rejects a
-    // mismatched session type with TypeError 0x80704005).
+    // ABI-appended: the CDM session type that is tried first (the other one follows when the server issues a license of
+    // the other type). 0 = MF_MEDIAKEYSESSION_TYPE_TEMPORARY, 1 = MF_MEDIAKEYSESSION_TYPE_PERSISTENT_LICENSE.
     int32_t        persistentLicense;
     // ABI-appended: the presentation duration from the manifest, in milliseconds (0 => extrapolated from the first
     // segments), and the caller's session id (CtmPlayReadyStopSession, CtmPlayReadyGetSessionId; 0 => none).
@@ -400,6 +399,12 @@ static std::mutex        g_cdmSessionMx;
 static IMFContentDecryptionModuleSession* g_cdmSession = nullptr;
 static std::string       g_cdmKeyStatus = "<none>";
 
+// What Update() returns for a license whose persistence does not match its session's type (the TypeError of EME)
+static constexpr HRESULT kLicenseTypeError = (HRESULT)0x80704005;
+// Set while the other session type can still be tried: a type error then sets g_isLicenseTypeRejected instead of failing the session
+static std::atomic<bool> g_canTryOtherLicenseType{false};
+static std::atomic<bool> g_isLicenseTypeRejected{false};
+
 // The license callback calls into the managed player, whose callback context is freed once CtmPlayReadyRunEx returns,
 // and its HTTP request can outlast the session. CtmPlayReadyRunEx closes the session to license requests and waits for
 // those in flight before it returns, so a license can neither reach a freed context nor fail the next session.
@@ -497,7 +502,7 @@ static void HandleCdmKeyMessage(const BYTE* msg, DWORD cb)
         if (!licenseCallback)
         {
             LogLine("[cdm] no license callback; the key cannot become usable");
-            SurfaceLicenseError((HRESULT)0x80704005);
+            SurfaceLicenseError(kLicenseTypeError);
             return;
         }
 
@@ -528,13 +533,14 @@ static void HandleCdmKeyMessage(const BYTE* msg, DWORD cb)
             // Surface an error only when Update() itself failed: a rejected license would otherwise leave every layer
             // above waiting in Loading. Do not gate on g_cdmUsable here: the key status settles asynchronously
             // (KeyStatusChanged fires a moment later), so right after a successful Update() it is still false.
-            if (FAILED(hu)) SurfaceLicenseError(hu);
+            if (hu == kLicenseTypeError && g_canTryOtherLicenseType.load()) g_isLicenseTypeRejected.store(true);
+            else if (FAILED(hu)) SurfaceLicenseError(hu);
         }
         else
         {
             LogLine("[cdm] license callback failed rc=" + HrText((HRESULT)rc) + " (" + std::to_string(license.size()) +
                     " bytes); the key cannot become usable");
-            SurfaceLicenseError((HRESULT)0x80704005);   // MF_TYPE_ERR sentinel
+            SurfaceLicenseError(kLicenseTypeError);
         }
     }
     catch (winrt::hresult_error const& e) { LogLine("[cdm] KeyMessage failed hr=" + HrText(e.code().value)); }
@@ -923,20 +929,12 @@ struct CustomSourceEngineExtension : public IMFMediaEngineExtension
 // ════════════════════════════════════════════════════════════════════════════════════════════════════════════════
 #include "CencMediaSource.h"
 
-// Acquires the license into the CDM before playback (the custom source does not surface a PSSH for the engine's NeedKey,
-// so the session is driven directly with the content's init data). Leaves g_cdmSession alive so the key stays usable
-// during decode. Returns true once the key reaches USABLE.
-static bool DriveCdmLicenseProactive(const std::vector<uint8_t>& initData)
+// Requests a license in a session of `sessionType` and waits until its key is usable, the license is rejected or the
+// session stops. The session is kept in g_cdmSession, so that the key stays usable during decode.
+static void RequestLicense(MF_MEDIAKEYSESSION_TYPE sessionType, const std::vector<uint8_t>& initData)
 {
-    if (!g_emeCdm) return false;
-    if (initData.empty()) { LogLine("[cdm] no PSSH init data for GenerateRequest"); return false; }
     CdmSessionCallbacks* cb = new CdmSessionCallbacks();
     IMFContentDecryptionModuleSession* session = nullptr;
-    // The session type MUST match the license's persistence or Update() rejects it with TypeError (MF_TYPE_ERR,
-    // 0x80704005): non-persistable streaming licenses need TEMPORARY, a license issued with allow_persistence=true needs
-    // PERSISTENT_LICENSE. The caller states which in the open descriptor's persistentLicense field.
-    MF_MEDIAKEYSESSION_TYPE sessionType = g_openPersistentLicense
-        ? MF_MEDIAKEYSESSION_TYPE_PERSISTENT_LICENSE : MF_MEDIAKEYSESSION_TYPE_TEMPORARY;
     HRESULT hr = g_emeCdm->CreateSession(sessionType, cb, &session);
     if (FAILED(hr)) LogLine("[cdm] CreateSession failed hr=" + HrText(hr));
     if (SUCCEEDED(hr) && session)
@@ -946,10 +944,37 @@ static bool DriveCdmLicenseProactive(const std::vector<uint8_t>& initData)
         if (FAILED(hrg)) LogLine("[cdm] GenerateRequest failed hr=" + HrText(hrg));
         auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(30);
         while (!g_cdmUsable && !StopRequested() && !g_sessionFailed.load(std::memory_order_acquire) &&
-               std::chrono::steady_clock::now() < dl)
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+               !g_isLicenseTypeRejected.load() && std::chrono::steady_clock::now() < dl)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     cb->Release();
+}
+
+// Acquires the license into the CDM before playback (the custom source does not surface a PSSH for the engine's NeedKey,
+// so the session is driven directly with the content's init data). Returns true once the key reaches USABLE.
+static bool DriveCdmLicenseProactive(const std::vector<uint8_t>& initData)
+{
+    if (!g_emeCdm) return false;
+    if (initData.empty()) { LogLine("[cdm] no PSSH init data for GenerateRequest"); return false; }
+
+    // The session type must match the license's persistence, which only the license server knows: Update() rejects a
+    // persistent license in a TEMPORARY session and the other way round. Browsers always use temporary sessions, so a
+    // service that also plays in a browser issues non-persistent licenses.
+    const MF_MEDIAKEYSESSION_TYPE firstType = g_openPersistentLicense
+        ? MF_MEDIAKEYSESSION_TYPE_PERSISTENT_LICENSE : MF_MEDIAKEYSESSION_TYPE_TEMPORARY;
+    const MF_MEDIAKEYSESSION_TYPE otherType = g_openPersistentLicense
+        ? MF_MEDIAKEYSESSION_TYPE_TEMPORARY : MF_MEDIAKEYSESSION_TYPE_PERSISTENT_LICENSE;
+    g_isLicenseTypeRejected.store(false);
+    g_canTryOtherLicenseType.store(true);
+    RequestLicense(firstType, initData);
+    g_canTryOtherLicenseType.store(false);
+    if (g_isLicenseTypeRejected.exchange(false) && !StopRequested())
+    {
+        LogLine("[cdm] the license is of the other type (persistent or temporary); requesting it again in a session of that type");
+        ReleaseCdmSession();
+        RequestLicense(otherType, initData);
+    }
+
     std::string keyStatus = QueryCdmKeyStatus();
     LogLine(std::string("[cdm] key ") + (g_cdmUsable ? "usable" : "NOT usable") + " (status " + keyStatus + ")");
     return g_cdmUsable;

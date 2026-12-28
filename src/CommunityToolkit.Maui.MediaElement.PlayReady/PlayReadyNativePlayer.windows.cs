@@ -39,13 +39,6 @@ sealed record PlayReadyOpenRequest
 	public IDictionary<string, string> LicenseRequestHeaders { get; init; } = new Dictionary<string, string>();
 	public IDictionary<string, string> SegmentRequestHeaders { get; init; } = new Dictionary<string, string>();
 
-	/// <summary>Axinom-issued test licenses (the only license server style this backend has been validated
-	/// against) carry <c>allow_persistence: true</c> and are rejected by a TEMPORARY CDM session with a TypeError
-	/// (0x80704005) — they need <c>MF_MEDIAKEYSESSION_TYPE_PERSISTENT_LICENSE</c>. Defaulted on rather than exposed
-	/// as a <see cref="CommunityToolkit.Maui.Core.DrmConfiguration"/> option because there is only one tested license issuer shape today;
-	/// widen this if a temporary-license server needs supporting.</summary>
-	public bool RequiresPersistentLicense { get; init; } = true;
-
 	/// <summary>The same request with the sound of <paramref name="audioTrack"/>.</summary>
 	public PlayReadyOpenRequest WithAudioTrack(DashTrack audioTrack) => this with
 	{
@@ -203,7 +196,6 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 				AudioSegmentBaseUrl = audioBase,
 				AudioSegmentPrefix = audioPrefix,
 				AudioSegmentSuffix = audioSuffix,
-				PersistentLicense = openRequest.RequiresPersistentLicense ? 1 : 0,
 				DurationMs = (long)openRequest.Duration.TotalMilliseconds,
 				SessionId = sessionId,
 			};
@@ -452,8 +444,8 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 
 	/// <summary>Blittable mirror of the native <c>CtmPlayReadyOpenDesc</c> (pointer fields are hand-marshaled to
 	/// HGlobal so the whole struct stays blittable for <c>LibraryImport</c>). Layout must match the native struct in
-	/// <c>Native/PlayReadyNative/PlayReadyNative.cpp</c> field-for-field; <see cref="PersistentLicense"/> is an
-	/// ABI-appended field the native side only reads when <c>structSize</c> says it is present.</summary>
+	/// <c>Native/PlayReadyNative/PlayReadyNative.cpp</c> field-for-field. <see cref="PersistentLicense"/> is left at 0: the native side then
+	/// requests a temporary license first, and a persistent one when the server issues that.</summary>
 	[StructLayout(LayoutKind.Sequential)]
 	struct NativeOpenDesc
 	{

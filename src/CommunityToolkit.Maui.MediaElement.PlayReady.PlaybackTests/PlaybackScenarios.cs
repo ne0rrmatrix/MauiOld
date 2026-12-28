@@ -4,7 +4,11 @@ namespace CommunityToolkit.Maui.PlayReady.PlaybackTests;
 /// <param name="Description">What it checks.</param>
 /// <param name="RunAsync">Plays the scenario and throws if the player did not behave as expected.</param>
 /// <param name="SegmentLimit">Plays only the first segments of the media, or the whole media when <see langword="null"/>.</param>
-sealed record PlaybackScenario(string Name, string Description, Func<PlaybackSession, Task> RunAsync, int? SegmentLimit = null);
+sealed record PlaybackScenario(string Name, string Description, Func<PlaybackSession, Task> RunAsync, int? SegmentLimit = null)
+{
+	/// <summary>The stream it plays.</summary>
+	public TestVector Vector { get; init; } = new AxinomTestVector();
+}
 
 static class PlaybackScenarios
 {
@@ -30,6 +34,8 @@ static class PlaybackScenarios
 		new("longpast", "the whole media: a seek 15 s past its end is applied and the media ends", session => SeekAndPlayOn_IsAppliedAndTheMediaEnds(session, session.Duration + TimeSpan.FromSeconds(15))),
 		new("audiotrack", "another audio track, selected at 6 s, plays on from there", AnotherAudioTrack_PlaysOnFromTheSamePosition),
 		new("shortreplay", "media of 4 segments: Play at the end plays from the start again", PlayAtTheEnd_PlaysFromTheStartAgain, shortMediaSegmentCount),
+		new("temporary", "a license that may not be stored plays 8 s", ProtectedMedia_GetsALicenseAndPlays) { Vector = new MicrosoftTestVector("persist:false,sl:150") },
+		new("persistent", "a license that may be stored plays 8 s", ProtectedMedia_GetsALicenseAndPlays) { Vector = new MicrosoftTestVector("persist:true,sl:150") },
 	];
 
 	static async Task ProtectedMedia_GetsALicenseAndPlays(PlaybackSession session)
