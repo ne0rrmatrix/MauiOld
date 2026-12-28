@@ -1,3 +1,4 @@
+using System.Text;
 using CommunityToolkit.Maui.PlayReady;
 using CommunityToolkit.Maui.Primitives;
 using AppBarButton = Microsoft.UI.Xaml.Controls.AppBarButton;
@@ -150,6 +151,58 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 
 		// Assert
 		Assert.Equal(TimeSpan.FromSeconds(expectedSeconds), position);
+	}
+
+	[Theory]
+	[InlineData(0x8004C009, "has expired")]
+	[InlineData(0x8004C084, "has expired")]
+	[InlineData(0x8004C006, "does not support")]
+	[InlineData(0xC0262500, "HDCP")]
+	[InlineData(0x8000FFFF, "0x8000FFFF")]
+	public void TheMessageOfAFailureSaysWhy(uint errorCode, string expected)
+	{
+		// Act
+		var message = PlayReadyMediaPlayer.GetErrorMessage(unchecked((int)errorCode));
+
+		// Assert
+		Assert.Contains(expected, message, StringComparison.Ordinal);
+	}
+
+	[Theory]
+	[InlineData("<faultstring>Device Certificate Revoked.</faultstring><faultactor>https://example.com/?token=secret</faultactor><detail><Exception><StatusCode>0x8004c065</StatusCode></Exception></detail>", "Device Certificate Revoked. (0x8004c065)")]
+	[InlineData("<faultstring> No subscription </faultstring>", "No subscription")]
+	[InlineData("<faultstring /><detail><Exception><StatusCode>0x8004c600</StatusCode></Exception></detail>", "0x8004c600")]
+	public void TheReasonOfALicenseServerIsReadFromItsFault(string fault, string expected)
+	{
+		// Arrange
+		using var response = new MemoryStream(Encoding.UTF8.GetBytes($"<soap:Envelope xmlns:soap=\"http://schemas.xmlsoap.org/soap/envelope/\"><soap:Body><soap:Fault>{fault}</soap:Fault></soap:Body></soap:Envelope>"));
+
+		// Act
+		var hasReason = LicenseServerFaultReader.TryReadReason(response, out var reason);
+
+		// Assert
+		Assert.True(hasReason);
+		Assert.Equal(expected, reason);
+	}
+
+	[Theory]
+	[InlineData("")]
+	[InlineData("Forbidden")]
+	[InlineData("{\"error\":\"expired token\"}")]
+	[InlineData("<html><body><p>Forbidden</p></body></html>")]
+	[InlineData("<!DOCTYPE a [<!ENTITY b \"c\">]><Fault><faultstring>&b;</faultstring></Fault>")]
+	[InlineData("<Fault><faultstring>cut off")]
+	public void AnAnswerThatIsNoFaultHasNoReason(string answer)
+	{
+		// Arrange
+		using var response = new MemoryStream(Encoding.UTF8.GetBytes(answer));
+
+		// Act
+		var hasReason = LicenseServerFaultReader.TryReadReason(response, out var reason);
+
+		// Assert
+		Assert.False(hasReason);
+		Assert.Null(reason);
 	}
 
 	[Theory]

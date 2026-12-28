@@ -1,8 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <!--
-    Plays Axinom's public PlayReady test vector with the native player of CommunityToolkit.Maui.MediaElement.PlayReady, with no UI,
-    and checks the license, seeks, Stop and the end of the media. Run it with run.ps1.
+    Plays the public PlayReady test vectors of Axinom and Microsoft with the native player of
+    CommunityToolkit.Maui.MediaElement.PlayReady, with no UI, and checks the license, seeks, Stop and the end of the media. Run it with run.ps1.
     It is not in the solution: it builds only on Windows, and the solution is also built on macOS.
   -->
   <PropertyGroup>

@@ -20,6 +20,9 @@ static class PlaybackScenarios
 	// Few enough that the startup burst loads the whole media: no feeder runs, and only the session tick can apply a seek
 	const int shortMediaSegmentCount = 4;
 
+	// Enough to open the media first, which takes a few seconds
+	static readonly TimeSpan timeUntilExpiration = TimeSpan.FromSeconds(25);
+
 	public static IReadOnlyList<PlaybackScenario> All { get; } =
 	[
 		new("play", "opens, gets a license and plays 8 s", ProtectedMedia_GetsALicenseAndPlays),
@@ -46,6 +49,11 @@ static class PlaybackScenarios
 		new("qualityaudio", "another audio track keeps the 1080p video", AnotherAudioTrack_KeepsTheQuality),
 		new("together", "six processes that open protected media at the same time all play it", SeveralProcesses_AllPlay, shortMediaSegmentCount),
 		new("cbcs", "media encrypted with cbcs fails as an unsupported format, without a license request", MediaEncryptedWithCbcs_FailsAsAnUnsupportedFormat) { Vector = new MicrosoftCbcsTestVector() },
+		new("expired", "a license that has expired fails with a message that says so", ExpiredLicense_FailsWithAMessageThatSaysSo) { Vector = new MicrosoftTestVector("begindate:20170101,expiration:20170201") },
+		new("expiring", "a license that expires during playback plays on or fails with a message that says so", LicenseThatExpiresDuringPlayback_PlaysOnOrFailsWithAMessageThatSaysSo) { Vector = new MicrosoftTestVector($"expiration:{DateTime.UtcNow + timeUntilExpiration:yyyyMMddHHmmss},realtime:true") },
+		new("revoked", "a license server that refuses a revoked device fails the media with the server's reason", session => RefusedLicense_FailsWithTheReasonOfTheServer(session, "Device Certificate Revoked. (0x8004c065)")) { Vector = new MicrosoftTestVector("revoked:true") },
+		new("hardwareonly", "a license for hardware DRM only (SL3000) fails the media with the server's reason", session => RefusedLicense_FailsWithTheReasonOfTheServer(session, "Internal service error (0x8004c600)")) { Vector = new MicrosoftTestVector("sl:3000") },
+		new("output", "a license that requires HDCP plays, or fails with a message that names the display", LicenseThatRequiresHdcp_PlaysOrFailsWithAMessageThatNamesTheDisplay) { Vector = new MicrosoftTestVector("ucvopl:300") },
 	];
 
 	static async Task ProtectedMedia_GetsALicenseAndPlays(PlaybackSession session)
@@ -81,6 +89,63 @@ static class PlaybackScenarios
 		const int unsupportedFormat = unchecked((int)0xC00D3E98);
 		PlaybackSession.AssertTrue(errorCode is unsupportedFormat, $"it failed with 0x{errorCode:X8}");
 		PlaybackSession.AssertTrue(session.Player.LastLicenseError is null, $"a license was requested: {session.Player.LastLicenseError}");
+	}
+
+	static async Task ExpiredLicense_FailsWithAMessageThatSaysSo(PlaybackSession session)
+	{
+		// Act
+		var errorCode = await session.WaitForErrorAsync();
+
+		// Assert
+		AssertMessageContains(errorCode, "expired");
+	}
+
+	// The PlayReady CDM of Windows plays on after the expiration with software DRM and does not report it, also for a license with a
+	// real-time expiration. Another version of Windows may stop it: that is right too, as long as the app is told why
+	static async Task LicenseThatExpiresDuringPlayback_PlaysOnOrFailsWithAMessageThatSaysSo(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+
+		// Act
+		var (errorCode, _) = await session.PlayUntilErrorOrPositionAsync((long)timeUntilExpiration.TotalMilliseconds + 8_000);
+
+		// Assert
+		if (errorCode is not 0)
+		{
+			AssertMessageContains(errorCode, "expired");
+		}
+	}
+
+	static async Task RefusedLicense_FailsWithTheReasonOfTheServer(PlaybackSession session, string reason)
+	{
+		// Act
+		await session.WaitForErrorAsync();
+
+		// Assert
+		var licenseServerUrl = session.Proxy.Vector.LicenseServerUrl;
+		PlaybackSession.AssertTrue(session.Player.LastLicenseError == $"The license request to {licenseServerUrl.Host} failed: {reason}", $"the message is: {session.Player.LastLicenseError}");
+	}
+
+	// Whether Windows can switch HDCP on depends on the display, and a CI runner has none
+	static async Task LicenseThatRequiresHdcp_PlaysOrFailsWithAMessageThatNamesTheDisplay(PlaybackSession session)
+	{
+		// Act
+		session.Player.Play();
+		var (errorCode, positionMs) = await session.PlayUntilErrorOrPositionAsync(5_000);
+
+		// Assert
+		Console.WriteLine(errorCode is 0 ? $"  it played to {positionMs} ms: the display supports HDCP" : $"  it failed with 0x{errorCode:X8}: Windows could not switch HDCP on");
+		if (errorCode is not 0)
+		{
+			AssertMessageContains(errorCode, "HDCP");
+		}
+	}
+
+	static void AssertMessageContains(int errorCode, string expected)
+	{
+		var message = PlayReadyMediaPlayer.GetErrorMessage(errorCode);
+		PlaybackSession.AssertTrue(message.Contains(expected, StringComparison.Ordinal), $"it failed with 0x{errorCode:X8}, whose message is: {message}");
 	}
 
 	static async Task FastConnection_PlaysTheBestQuality(PlaybackSession session)

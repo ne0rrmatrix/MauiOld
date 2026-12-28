@@ -75,12 +75,14 @@ As for other media, the transport controls have a captions button when the media
 ## Limitations
 
 - Video must be H.264 and audio AAC, encrypted with `cenc`. Other codecs, such as HEVC or Dolby Digital Plus, and `cbcs` encryption are not supported. Media that the player cannot play raises MediaFailed with a message that says why.
+- PlayReady runs in software (security level SL2000). A license server refuses a license for hardware DRM only (SL3000), and the media fails with MediaFailed.
+- An expired license, a license that the server refuses (with the reason that the server gives) and a display that cannot be protected as the license requires, for example with HDCP, raise MediaFailed with a message that says so. A license that expires while its media plays does not stop it: Windows does not report the expiration to the player.
 - One protected video plays at a time in a process: the native PlayReady session is process-wide, and protected media that opens stops the protected media that was playing.
 - Only DASH manifests whose SegmentTemplate uses `$Number$` (with a SegmentTimeline or a duration) are supported, with one Period. Live streams are not. `$RepresentationID$`, `$Bandwidth$` and BaseURL elements are resolved; `$Time$` and number formats such as `$Number%05d$` are not. The video opens with the Representation of the lowest bandwidth and then adapts to the speed of the connection, among the Representations of its AdaptationSet that have the same segments and key. The first Representation of the selected audio AdaptationSet plays. HLS and Smooth Streaming are not supported.
 - Captions must be WebVTT in fragmented MP4 segments (`wvtt`), not encrypted. TTML (`stpp`) and captions in a single `.vtt` file are not offered in the menu. Their text is shown without the position and the styles of the WebVTT cue.
 - ShouldShowPlaybackControls and ShouldLoopPlayback have no effect on protected media: its transport controls are always shown, and it does not loop. They have no Cast button.
 - A license that the server marks as persistent is requested twice each time the media opens, because the player only learns this from the first license. The PlayReady data of the app is kept in %LOCALAPPDATA%\CommunityToolkit.Maui\PlayReady.
-- It has been tested on x64 with public PlayReady test vectors of Axinom (persistent licenses) and Microsoft (persistent and non-persistent licenses). On ARM64 the native player is tested with the Axinom vectors (the license, playback, seeks and the end of the media), but not yet inside MediaElement.
+- It has been tested on x64 with public PlayReady test vectors of Axinom (persistent licenses) and Microsoft (persistent and non-persistent licenses, expired and refused ones, and HDCP). On ARM64 the native player is tested with the Axinom vectors (the license, playback, seeks and the end of the media), but not yet inside MediaElement.
 
 ## Third-party notice
 

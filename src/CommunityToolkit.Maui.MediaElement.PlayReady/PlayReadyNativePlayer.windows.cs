@@ -334,9 +334,14 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 			}
 
 			using var response = licenseHttpClient.Send(httpRequest, licenseRequestCancellation.Token);
+			using var responseStream = response.Content.ReadAsStream();
+			if (!response.IsSuccessStatusCode && LicenseServerFaultReader.TryReadReason(responseStream, out var reason))
+			{
+				throw new HttpRequestException(reason, null, response.StatusCode);
+			}
+
 			response.EnsureSuccessStatusCode();
 
-			using var responseStream = response.Content.ReadAsStream();
 			using var buffer = new MemoryStream();
 			responseStream.CopyTo(buffer);
 			return buffer.ToArray();

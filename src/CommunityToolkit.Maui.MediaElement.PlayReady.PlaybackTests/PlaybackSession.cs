@@ -180,6 +180,18 @@ sealed partial class PlaybackSession : IDisposable
 		return errorCode is not 0 ? errorCode : throw new TimeoutException("the session never failed");
 	}
 
+	/// <summary>Waits until the session fails, and returns its error code, or until it has played to <paramref name="positionMs"/>, and returns 0 for the code.</summary>
+	public async Task<(int ErrorCode, long PositionMs)> PlayUntilErrorOrPositionAsync(long positionMs)
+	{
+		var result = default(PlayReadyNativeSnapshot);
+		await WaitUntilOrTimeoutAsync(() => Player.TryGetSnapshot(out result) && (result.State is (int)PlayReadyNativeState.Error || result.PositionMs >= positionMs),
+			TimeSpan.FromMilliseconds(positionMs + 60_000));
+
+		var hasFailed = result.State is (int)PlayReadyNativeState.Error;
+		AssertTrue(hasFailed || result.PositionMs >= positionMs, $"it neither failed nor played to {positionMs} ms, but is at {result.PositionMs} ms");
+		return (hasFailed ? result.ErrorHr : 0, result.PositionMs);
+	}
+
 	/// <summary>Waits until <paramref name="hasHappened"/> returns <see langword="true"/> or the time runs out; the caller checks which.</summary>
 	public async Task WaitUntilOrTimeoutAsync(Func<bool> hasHappened, TimeSpan timeout)
 	{

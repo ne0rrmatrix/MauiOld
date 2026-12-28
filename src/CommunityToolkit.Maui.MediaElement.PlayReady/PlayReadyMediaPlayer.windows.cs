@@ -21,6 +21,16 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 	// MF_TYPE_ERR: the content decryption module did not accept the license
 	const int licenseRejected = unchecked((int)0x80704005);
 
+	// DRM_E_LICENSE_EXPIRED and DRM_E_LICENSE_REALTIME_EXPIRED
+	const int licenseExpired = unchecked((int)0x8004C009);
+	const int licenseExpiredDuringPlayback = unchecked((int)0x8004C084);
+
+	// DRM_E_INVALID_LICENSE: also what a license with an output protection that Windows does not know fails with
+	const int licenseInvalid = unchecked((int)0x8004C006);
+
+	// ERROR_GRAPHICS_OPM_NOT_SUPPORTED: Windows cannot switch on the output protection of the display
+	const int outputProtectionUnavailable = unchecked((int)0xC0262500);
+
 	readonly PlayReadyOpenRequest openRequest;
 	readonly IReadOnlyList<DashTrack> audioTracks;
 	readonly IReadOnlyList<DashTrack> captionTracks;
@@ -283,6 +293,9 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		mediaDownloadFailed => "A part of the media could not be downloaded.",
 		mediaFormatNotSupported => "The PlayReady player for Windows cannot play this media. It plays H.264 video and AAC audio that are encrypted with cenc.",
 		licenseRejected => "Windows did not accept the PlayReady license of the media.",
+		licenseExpired or licenseExpiredDuringPlayback => "The PlayReady license of the media has expired.",
+		licenseInvalid => "The PlayReady license of the media is not valid, or it requires a protection that Windows does not support.",
+		outputProtectionUnavailable => "Windows cannot protect the video on its way to the display, which protected media needs. The display may not support HDCP, or the app may be running in a remote session.",
 		_ => $"The native PlayReady component failed (0x{unchecked((uint)errorCode):X8}). The component writes its diagnostics to the debugger output.",
 	};
 
