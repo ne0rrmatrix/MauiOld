@@ -5,20 +5,27 @@ using System.Xml.Linq;
 
 namespace CommunityToolkit.Maui.PlayReady;
 
-/// <summary>A single AdaptationSet+Representation resolved into the SegmentTemplate parts the native PlayReady
-/// player wants directly (BaseUrl+Prefix+Number+Suffix, no closure) — DASH $Number$-templated SegmentTemplate
-/// only, the style Axinom's v10 DASH vectors use. $RepresentationID$ and $Bandwidth$ are substituted, and BaseURL
-/// elements are resolved.</summary>
-sealed class DashTrack
+/// <summary>
+/// One Representation of a video, audio or caption AdaptationSet, with the URL and the time of each of its segments. Each track has its own
+/// segments: those of the audio often start at other times than those of the video.
+/// </summary>
+sealed record DashTrack
 {
 	public required Uri InitUrl { get; init; }
-	public required string SegmentBaseUrl { get; init; }
-	public required string SegmentPrefix { get; init; }
-	public required string SegmentSuffix { get; init; }
+
+	public required DashUrlTemplate SegmentUrlTemplate { get; init; }
+
+	/// <summary>The <c>$Number$</c> of the first segment.</summary>
 	public required int StartNumber { get; init; }
+
+	/// <summary>The <c>$Time$</c> of each segment, in the units of the manifest's timescale.</summary>
+	public required List<long> SegmentTimes { get; init; }
 
 	/// <summary>When each segment starts, in ascending order.</summary>
 	public required List<TimeSpan> SegmentStarts { get; init; }
+
+	/// <summary>When the last segment ends.</summary>
+	public required TimeSpan SegmentsEnd { get; init; }
 
 	/// <summary>The bits per second that the manifest states, or 0.</summary>
 	public int Bandwidth { get; init; }
@@ -33,8 +40,7 @@ sealed class DashTrack
 
 	public int SegmentCount => SegmentStarts.Count;
 
-	public string GetSegmentUrl(int index) =>
-		string.Create(CultureInfo.InvariantCulture, $"{SegmentBaseUrl}{SegmentPrefix}{StartNumber + index}{SegmentSuffix}");
+	public Uri GetSegmentUrl(int index) => SegmentUrlTemplate.GetUrl((long)StartNumber + index, SegmentTimes[index]);
 
 	/// <summary>The index of the segment that contains <paramref name="position"/>.</summary>
 	public int GetSegmentIndex(TimeSpan position)
@@ -49,7 +55,6 @@ sealed class DashTrack
 /// itself in JS — the native player has no manifest parser of its own, so this is done here in managed code.</summary>
 sealed partial class DashManifest
 {
-	const string numberToken = "$Number$";
 	const string trickModeSchemeUri = "http://dashif.org/guidelines/trickmode";
 
 	/// <summary>The qualities of the video, from the lowest bandwidth to the highest. The first one opens.</summary>
@@ -99,7 +104,7 @@ sealed partial class DashManifest
 			AudioTracks = [.. GetAudioSets(adaptationSets, ns)
 				.Select((a, index) => BuildTrack("audio", a.Set, a.Representation, ns, periodBase, periodDuration, index))],
 			CaptionTracks = [.. GetFirstRepresentations(adaptationSets, ns)
-				.Where(a => HasCodec(a.Set, a.Representation, "wvtt") && !IsEncrypted(a.Set, a.Representation, ns) && HasNumberedSegments(a.Set, a.Representation, ns))
+				.Where(a => HasCodec(a.Set, a.Representation, "wvtt") && !IsEncrypted(a.Set, a.Representation, ns) && HasAddressableSegments(a.Set, a.Representation, ns))
 				.Select((a, index) => BuildTrack("caption", a.Set, a.Representation, ns, periodBase, periodDuration, index))],
 			Duration = periodDuration,
 		};
@@ -155,9 +160,9 @@ sealed partial class DashManifest
 		var first = BuildTrack("video", firstSet, firstRepresentation, ns, periodBase, periodDuration);
 
 		var others = ascending.Skip(1)
-			.Where(v => v.Set == firstSet && HasNumberedSegments(v.Set, v.Representation, ns))
+			.Where(v => v.Set == firstSet && HasAddressableSegments(v.Set, v.Representation, ns))
 			.Select(v => BuildTrack("video", v.Set, v.Representation, ns, periodBase, periodDuration))
-			.Where(t => t.Bandwidth > first.Bandwidth && t.StartNumber == first.StartNumber && t.SegmentStarts.SequenceEqual(first.SegmentStarts));
+			.Where(t => t.Bandwidth > first.Bandwidth && t.SegmentStarts.SequenceEqual(first.SegmentStarts));
 		return [first, .. others];
 	}
 
@@ -192,8 +197,8 @@ sealed partial class DashManifest
 			throw new NotSupportedException("The audio is encrypted with cbcs. Only cenc encryption is supported.");
 		}
 
-		// When none has numbered segments, building the first track throws the exception that says so
-		var playableSets = cencSets.Where(a => HasNumberedSegments(a.Set, a.Representation, ns)).ToList();
+		// When none has segments that it can address, building the first track throws the exception that says so
+		var playableSets = cencSets.Where(a => HasAddressableSegments(a.Set, a.Representation, ns)).ToList();
 		return playableSets.Count > 0 ? playableSets : [.. cencSets.Take(1)];
 	}
 
@@ -213,10 +218,11 @@ sealed partial class DashManifest
 		representation.Element(ns + "SegmentTemplate") ?? adaptationSet.Element(ns + "SegmentTemplate");
 
 	// Whether BuildTrack can address the segments: a track that is only offered in a menu is left out instead of failing the media
-	static bool HasNumberedSegments(XElement adaptationSet, XElement representation, XNamespace ns) =>
+	static bool HasAddressableSegments(XElement adaptationSet, XElement representation, XNamespace ns) =>
 		GetSegmentTemplate(adaptationSet, representation, ns) is XElement template
 		&& template.Attribute("initialization") is not null
-		&& ((string?)template.Attribute("media"))?.Contains(numberToken, StringComparison.Ordinal) is true
+		&& (string?)template.Attribute("media") is string media
+		&& DashUrlTemplate.CanAddressSegments(media)
 		&& (template.Element(ns + "SegmentTimeline") is not null || template.Attribute("duration") is not null);
 
 	static string GetLabel(XElement adaptationSet, XNamespace ns, int trackIndex)
@@ -265,76 +271,97 @@ sealed partial class DashManifest
 	static DashTrack BuildTrack(string kind, XElement adaptationSet, XElement representation, XNamespace ns, Uri periodBase, TimeSpan periodDuration, int trackIndex = 0)
 	{
 		var template = GetSegmentTemplate(adaptationSet, representation, ns)
-			?? throw new NotSupportedException($"The {kind} segments are not addressed by a SegmentTemplate. Only a SegmentTemplate with {numberToken} is supported.");
+			?? throw new NotSupportedException($"The {kind} segments are not addressed by a SegmentTemplate. Only a SegmentTemplate is supported.");
 
-		var initialization = SubstituteRepresentationTokens((string?)template.Attribute("initialization")
-			?? throw new InvalidOperationException($"{kind} SegmentTemplate has no initialization attribute"), representation);
-		var media = SubstituteRepresentationTokens((string?)template.Attribute("media")
-			?? throw new InvalidOperationException($"{kind} SegmentTemplate has no media attribute"), representation);
-		var startNumber = (int?)template.Attribute("startNumber") ?? 1;
+		var initialization = (string?)template.Attribute("initialization")
+			?? throw new InvalidOperationException($"{kind} SegmentTemplate has no initialization attribute");
+		var media = (string?)template.Attribute("media")
+			?? throw new InvalidOperationException($"{kind} SegmentTemplate has no media attribute");
+		if (!DashUrlTemplate.CanAddressSegments(media))
+		{
+			throw new NotSupportedException($"The {kind} segments are addressed by '{media}'. Only a SegmentTemplate with $Number$ or $Time$ is supported.");
+		}
+
 		var timescale = (uint?)template.Attribute("timescale") ?? 1;
-
-		var segmentStarts = new List<TimeSpan>();
-		var timeline = template.Element(ns + "SegmentTimeline");
-		if (timeline is not null)
-		{
-			var startTicks = 0L;
-			foreach (var s in timeline.Elements(ns + "S"))
-			{
-				startTicks = (long?)s.Attribute("t") ?? startTicks;
-				var repeat = (int?)s.Attribute("r") ?? 0;
-				for (var i = 0; i <= repeat; i++)
-				{
-					segmentStarts.Add(TimeSpan.FromSeconds(startTicks / (double)timescale));
-					startTicks += (long?)s.Attribute("d") ?? 0;
-				}
-			}
-		}
-		else
-		{
-			var segDuration = (uint?)template.Attribute("duration")
-				?? throw new InvalidOperationException($"{kind} SegmentTemplate has neither SegmentTimeline nor duration");
-			var totalTicks = periodDuration.TotalSeconds * timescale;
-			var segmentCount = (int)Math.Ceiling(totalTicks / segDuration);
-			var firstStartTicks = (long?)template.Attribute("presentationTimeOffset") ?? 0;
-			segmentStarts.AddRange(Enumerable.Range(0, segmentCount).Select(i => TimeSpan.FromSeconds((firstStartTicks + (long)i * segDuration) / (double)timescale)));
-		}
-
-		if (segmentStarts.Count is 0)
+		var (segmentTimes, endTime) = GetSegmentTimes(kind, template, ns, periodDuration, timescale);
+		if (segmentTimes.Count is 0)
 		{
 			throw new InvalidOperationException($"The number of {kind} segments could not be determined: the MPD states no presentation duration.");
 		}
 
-		var tokenIndex = media.IndexOf(numberToken, StringComparison.Ordinal);
-		if (tokenIndex < 0)
-		{
-			throw new NotSupportedException($"The {kind} segments are addressed by '{media}'. Only {numberToken}, without a number format, is supported.");
-		}
-		var mediaPrefix = media[..tokenIndex];
-		var mediaSuffix = media[(tokenIndex + numberToken.Length)..];
-
 		var trackBase = ResolveBaseUrl(ResolveBaseUrl(periodBase, adaptationSet, ns), representation, ns);
-		Uri baseUri = new(trackBase, ".");
+		var bandwidth = (int?)representation.Attribute("bandwidth") ?? 0;
 		return new DashTrack
 		{
-			InitUrl = new Uri(trackBase, initialization),
-			SegmentBaseUrl = baseUri.ToString(),
-			SegmentPrefix = mediaPrefix,
-			SegmentSuffix = mediaSuffix,
-			StartNumber = startNumber,
-			SegmentStarts = segmentStarts,
-			Bandwidth = (int?)representation.Attribute("bandwidth") ?? 0,
+			InitUrl = NewUrlTemplate(initialization).GetUrl(),
+			SegmentUrlTemplate = NewUrlTemplate(media),
+			StartNumber = (int?)template.Attribute("startNumber") ?? 1,
+			SegmentTimes = segmentTimes,
+			SegmentStarts = segmentTimes.ConvertAll(ToTimeSpan),
+			SegmentsEnd = ToTimeSpan(endTime),
+			Bandwidth = bandwidth,
 			Width = GetSize("width"),
 			Height = GetSize("height"),
 			Label = GetLabel(adaptationSet, ns, trackIndex),
 		};
 
+		DashUrlTemplate NewUrlTemplate(string urlTemplate) => new(trackBase, urlTemplate, (string?)representation.Attribute("id") ?? string.Empty, bandwidth);
+
+		TimeSpan ToTimeSpan(long time) => TimeSpan.FromSeconds(time / (double)timescale);
+
 		int GetSize(string attribute) => (int?)representation.Attribute(attribute) ?? (int?)adaptationSet.Attribute(attribute) ?? 0;
 	}
 
-	static string SubstituteRepresentationTokens(string template, XElement representation) => template
-		.Replace("$RepresentationID$", (string?)representation.Attribute("id") ?? string.Empty, StringComparison.Ordinal)
-		.Replace("$Bandwidth$", (string?)representation.Attribute("bandwidth") ?? string.Empty, StringComparison.Ordinal);
+	// The start of each segment and the end of the last one, in units of the timescale
+	static (List<long> Times, long End) GetSegmentTimes(string kind, XElement template, XNamespace ns, TimeSpan periodDuration, uint timescale)
+	{
+		var periodStart = (long?)template.Attribute("presentationTimeOffset") ?? 0;
+		var periodEnd = periodStart + (long)Math.Round(periodDuration.TotalSeconds * timescale);
+
+		if (template.Element(ns + "SegmentTimeline") is not XElement timeline)
+		{
+			var segmentDuration = (long?)template.Attribute("duration") ?? 0;
+			if (segmentDuration <= 0)
+			{
+				throw new InvalidOperationException($"{kind} SegmentTemplate has neither SegmentTimeline nor duration");
+			}
+
+			return ([.. GetRepeatedTimes(periodStart, segmentDuration, CountUntil(periodEnd, periodStart, segmentDuration))], periodEnd);
+		}
+
+		List<long> timelineTimes = [];
+		var time = 0L;
+		var runs = timeline.Elements(ns + "S").ToList();
+		for (var i = 0; i < runs.Count; i++)
+		{
+			time = (long?)runs[i].Attribute("t") ?? time;
+			var duration = (long?)runs[i].Attribute("d") ?? 0;
+			if (duration <= 0)
+			{
+				throw new InvalidOperationException($"The {kind} SegmentTimeline has a segment without a duration");
+			}
+
+			// A negative repeat count lasts until the next run, or until the end of the period
+			var repeatCount = (int?)runs[i].Attribute("r") ?? 0;
+			var count = repeatCount >= 0
+				? repeatCount + 1L
+				: CountUntil((long?)runs.ElementAtOrDefault(i + 1)?.Attribute("t") ?? periodEnd, time, duration);
+			timelineTimes.AddRange(GetRepeatedTimes(time, duration, count));
+			time += count * duration;
+		}
+
+		return (timelineTimes, time);
+
+		static long CountUntil(long end, long start, long duration) => Math.Max(0, (end - start + duration - 1) / duration);
+
+		static IEnumerable<long> GetRepeatedTimes(long start, long duration, long count)
+		{
+			for (var i = 0L; i < count; i++)
+			{
+				yield return start + (i * duration);
+			}
+		}
+	}
 
 	[GeneratedRegex(@"^P(?:(?<days>\d+)D)?(?:T(?:(?<hours>\d+)H)?(?:(?<minutes>\d+)M)?(?:(?<seconds>[\d.]+)S)?)?$")]
 	private static partial Regex IsoDurationRegex();

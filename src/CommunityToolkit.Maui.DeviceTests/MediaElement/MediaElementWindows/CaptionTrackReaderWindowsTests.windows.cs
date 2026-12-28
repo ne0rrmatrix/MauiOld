@@ -49,11 +49,11 @@ public class CaptionTrackReaderWindowsTests : WinMediaTestBase
 	static DashTrack NewTrack() => new()
 	{
 		InitUrl = new Uri("https://cdn.example/init.mp4"),
-		SegmentBaseUrl = "https://cdn.example/",
-		SegmentPrefix = "sub_",
-		SegmentSuffix = ".m4s",
+		SegmentUrlTemplate = new DashUrlTemplate(new Uri("https://cdn.example/"), "sub_$Number$.m4s", "sub", 0),
 		StartNumber = 1,
+		SegmentTimes = [0, 4, 8],
 		SegmentStarts = [TimeSpan.Zero, TimeSpan.FromSeconds(4), TimeSpan.FromSeconds(8)],
+		SegmentsEnd = TimeSpan.FromSeconds(12),
 		Label = "English",
 	};
 

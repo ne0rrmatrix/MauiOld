@@ -2,7 +2,6 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
-using System.Text.RegularExpressions;
 
 namespace CommunityToolkit.Maui.PlayReady.PlaybackTests;
 
@@ -16,7 +15,7 @@ sealed record SegmentEvent(long Ms, string Track, int Number, SegmentEventKind K
 /// Logs every media segment request (start, done, aborted by the client) and can hold audio segments back, which widens the
 /// window in which a seek cancels an audio request after the video segment of the same number was appended.
 /// </summary>
-sealed partial class SegmentProxy : IAsyncDisposable
+sealed class SegmentProxy : IAsyncDisposable
 {
 	const string manifestName = "manifest.mpd";
 
@@ -100,14 +99,15 @@ sealed partial class SegmentProxy : IAsyncDisposable
 	async Task HandleAsync(HttpListenerContext context)
 	{
 		var name = context.Request.Url?.AbsolutePath.TrimStart('/') ?? string.Empty;
-		var match = SegmentNameRegex().Match(name);
-		if (match.Success && match.Groups["track"].Value.StartsWith("audio", StringComparison.Ordinal))
+		var segment = Vector.FindSegment(name);
+		var isAudio = segment?.Track.StartsWith("audio", StringComparison.Ordinal) is true;
+		if (isAudio)
 		{
-			LastRequestedAudioTrack = match.Groups["track"].Value;
+			LastRequestedAudioTrack = segment?.Track;
 		}
 
-		var track = match.Success ? (match.Groups["track"].Value.StartsWith("audio", StringComparison.Ordinal) ? "audio" : "video") : null;
-		var number = match.Success ? int.Parse(match.Groups["number"].Value, System.Globalization.CultureInfo.InvariantCulture) : -1;
+		var track = segment is null ? null : isAudio ? "audio" : "video";
+		var number = segment?.Number ?? -1;
 		var requestId = Interlocked.Increment(ref lastRequestId);
 
 		if (track is not null)
@@ -221,7 +221,4 @@ sealed partial class SegmentProxy : IAsyncDisposable
 		upstream.Dispose();
 		stopping.Dispose();
 	}
-
-	[GeneratedRegex(@"^(?<track>audio-[a-z]+|video-[^_]+)_(?<number>\d+)\.m4s$")]
-	private static partial Regex SegmentNameRegex();
 }

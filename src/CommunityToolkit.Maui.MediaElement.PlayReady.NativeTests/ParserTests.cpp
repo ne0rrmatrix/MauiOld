@@ -1,5 +1,5 @@
-// Tests of the media parser of CommunityToolkit.Maui.MediaElement.PlayReady's native component (CencMediaSource.h): init and media
-// segments built byte by byte, so they run without the network, a license or a GPU. Exit code: the number of failed tests.
+// Tests of the media parser of CommunityToolkit.Maui.MediaElement.PlayReady's native component (CencMediaSource.h) and of the segment
+// lists that its feeder follows (SegmentTimeline.h). The init and media segments are built byte by byte, so they run without the network, a license or a GPU. Exit code: the number of failed tests.
 // The parser is static code that PlayReadyNative.cpp includes after the helpers and headers it uses, so the tests include that file.
 #include "PlayReadyNative.cpp"
 #include "Mp4Builder.h"
@@ -477,6 +477,94 @@ namespace
         ExpectTrue(!isUsable, "the init segment is not usable");
     }
 
+    constexpr int64_t second = 10'000'000;
+
+    // Video segments of 2 s, and audio ones that are a little longer, as an encoder cuts them on whole audio frames
+    SegmentTimeline NewVideoTimeline() { return { { L"v0", L"v1", L"v2" }, { 0, 2 * second, 4 * second, 5 * second } }; }
+    SegmentTimeline NewAudioTimeline() { return { { L"a0", L"a1", L"a2" }, { 0, 20053333, 40106666, 5 * second } }; }
+
+    void ATimeIsInTheSegmentThatStartsAtOrBeforeIt()
+    {
+        // Arrange
+        const auto audio = NewAudioTimeline();
+
+        // Act & Assert
+        ExpectEqual(0, (uint64_t)audio.IndexAt(0), "the start");
+        ExpectEqual(0, (uint64_t)audio.IndexAt(20053332), "just before the second segment");
+        ExpectEqual(1, (uint64_t)audio.IndexAt(20053333), "the start of the second segment");
+        ExpectEqual(2, (uint64_t)audio.IndexAt(5 * second), "the end of the media");
+        ExpectEqual(2, (uint64_t)audio.IndexAt(60 * second), "past the end of the media");
+        ExpectEqual(0, (uint64_t)audio.IndexAt(-second), "before the media");
+    }
+
+    void TheFirstSegmentFromATimeStartsAtOrAfterIt()
+    {
+        // Arrange
+        const auto video = NewVideoTimeline();
+
+        // Act & Assert
+        ExpectEqual(1, (uint64_t)video.FirstFrom(2 * second), "the start of the second segment");
+        ExpectEqual(2, (uint64_t)video.FirstFrom(2 * second + 1), "just after it");
+        ExpectEqual(3, (uint64_t)video.FirstFrom(4 * second + 1), "in the last segment");
+        ExpectEqual(3, (uint64_t)video.FirstFrom(60 * second), "past the end of the media");
+    }
+
+    void ARunEndBelongsToTheNearestBoundary()
+    {
+        // Arrange
+        const auto video = NewVideoTimeline();
+
+        // Act & Assert
+        ExpectEqual(0, (uint64_t)video.NearestTo(0), "the start");
+        ExpectEqual(1, (uint64_t)video.NearestTo(2 * second - 10'000), "1 ms before the second segment");
+        ExpectEqual(1, (uint64_t)video.NearestTo(2 * second + 10'000), "1 ms after its start");
+        ExpectEqual(3, (uint64_t)video.NearestTo(5 * second - 10'000), "1 ms before the end of the short last segment");
+        ExpectEqual(3, (uint64_t)video.NearestTo(60 * second), "past the end of the media");
+    }
+
+    void AudioFollowsVideoUpToWhereTheVideoEnds()
+    {
+        // Arrange
+        const auto video = NewVideoTimeline();
+        const SegmentTimeline shortAudio{ { L"a0", L"a1", L"a2", L"a3" }, { 0, second, 2 * second, 3 * second, 5 * second } };
+
+        // Act & Assert
+        ExpectTrue(!IsAudioBehindVideo(video, 0, shortAudio, 0), "nothing is fetched before the video");
+        ExpectTrue(IsAudioBehindVideo(video, 1, shortAudio, 0), "the first audio segment belongs to the first video segment");
+        ExpectTrue(IsAudioBehindVideo(video, 1, shortAudio, 1), "so does the second one, which starts at 1 s");
+        ExpectTrue(!IsAudioBehindVideo(video, 1, shortAudio, 2), "the third one starts where the first video segment ends");
+    }
+
+    void AudioIsBehindUntilItsEndOnceTheVideoIsComplete()
+    {
+        // Arrange
+        const auto video = NewVideoTimeline();
+        const SegmentTimeline longAudio{ { L"a0", L"a1" }, { 0, 6 * second, 8 * second } };
+
+        // Act & Assert
+        ExpectTrue(!IsAudioBehindVideo(video, 2, longAudio, 1), "audio that starts after the video so far waits");
+        ExpectTrue(IsAudioBehindVideo(video, 3, longAudio, 1), "audio that starts after the end of the video is still fetched");
+        ExpectTrue(!IsAudioBehindVideo(video, 3, longAudio, 2), "complete audio is not behind");
+    }
+
+    void ATimelineNeedsAUrlForEverySegmentAndAscendingTimes()
+    {
+        // Arrange
+        const int64_t boundaries[]{ 0, second, 2 * second };
+        const int64_t descending[]{ 0, 2 * second, second };
+        SegmentTimeline timeline;
+
+        // Act
+        const bool wasCreated = SegmentTimeline::TryCreate(L"https://cdn/a\nhttps://cdn/b", boundaries, 2, timeline);
+
+        // Assert
+        ExpectTrue(wasCreated && timeline.Count() == 2 && timeline.urls[1] == L"https://cdn/b", "a URL on each line");
+        ExpectTrue(!SegmentTimeline::TryCreate(L"https://cdn/a", boundaries, 2, timeline), "fewer URLs than segments");
+        ExpectTrue(!SegmentTimeline::TryCreate(L"a\nb", descending, 2, timeline), "times that go back");
+        ExpectTrue(!SegmentTimeline::TryCreate(nullptr, boundaries, 2, timeline), "no URLs");
+        ExpectTrue(!SegmentTimeline::TryCreate(L"", boundaries, 0, timeline), "no segments");
+    }
+
     struct Test
     {
         const char* name;
@@ -510,6 +598,12 @@ namespace
         { "ADecodeTimeThatWouldOverflowRejectsTheSegment", ADecodeTimeThatWouldOverflowRejectsTheSegment },
         { "ParseInitAcceptsAnEncryptedTrackWithAnIvSizeOfCenc", ParseInitAcceptsAnEncryptedTrackWithAnIvSizeOfCenc },
         { "ParseInitRejectsAnEncryptedTrackWithAnotherIvSize", ParseInitRejectsAnEncryptedTrackWithAnotherIvSize },
+        { "ATimeIsInTheSegmentThatStartsAtOrBeforeIt", ATimeIsInTheSegmentThatStartsAtOrBeforeIt },
+        { "TheFirstSegmentFromATimeStartsAtOrAfterIt", TheFirstSegmentFromATimeStartsAtOrAfterIt },
+        { "ARunEndBelongsToTheNearestBoundary", ARunEndBelongsToTheNearestBoundary },
+        { "AudioFollowsVideoUpToWhereTheVideoEnds", AudioFollowsVideoUpToWhereTheVideoEnds },
+        { "AudioIsBehindUntilItsEndOnceTheVideoIsComplete", AudioIsBehindUntilItsEndOnceTheVideoIsComplete },
+        { "ATimelineNeedsAUrlForEverySegmentAndAscendingTimes", ATimelineNeedsAUrlForEverySegmentAndAscendingTimes },
     };
 }
 
@@ -537,6 +631,6 @@ int main()
         failedTests += failures.empty() ? 0 : 1;
     }
 
-    std::cout << std::size(tests) - failedTests << " of " << std::size(tests) << " parser tests passed" << std::endl;
+    std::cout << std::size(tests) - failedTests << " of " << std::size(tests) << " native tests passed" << std::endl;
     return failedTests;
 }

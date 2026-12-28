@@ -9,7 +9,7 @@ the .NET MAUI workload, Visual Studio 2022 or later with the C++ tools that buil
 servers of Axinom and Microsoft. The tests of a server that cannot be reached are skipped with a warning and do not fail the script.
 
 Each scenario runs in its own process and is stopped after 4 minutes. To see a test fail without a fix, set
-CTM_PLAYREADY_NATIVE_DLL to a native DLL built before the fix.
+CTM_PLAYREADY_NATIVE_DLL to a native DLL built before the fix, but with the same CtmPlayReadyOpenDesc.
 
 .PARAMETER Scenarios
 The scenarios to run, or all of them. 'list' prints them.

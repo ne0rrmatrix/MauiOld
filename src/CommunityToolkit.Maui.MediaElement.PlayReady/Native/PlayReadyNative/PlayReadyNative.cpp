@@ -33,7 +33,7 @@
 #include <chrono>
 #include <thread>
 #include <cstdint>
-#include <cstddef>      // offsetof: the per-field ABI guards (CTM_DESC_HAS, CTM_SNAPSHOT_HAS)
+#include <cstddef>      // offsetof: the per-field ABI guard (CTM_SNAPSHOT_HAS)
 #include <cmath>
 #include <cstdio>
 #include <atomic>
@@ -49,6 +49,8 @@
 #include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.Web.Http.h>
 #include <winrt/Windows.Web.Http.Headers.h>
+
+#include "SegmentTimeline.h"
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "mfplat.lib")
@@ -131,7 +133,8 @@ struct CtmPlayReadySnapshotV2
 struct CtmVideoSwitchRequest
 {
     int32_t index = -1;
-    std::wstring initUrl, segmentBaseUrl, segmentPrefix, segmentSuffix;
+    std::wstring initUrl;
+    std::vector<std::wstring> segmentUrls;
     bool keepsBuffer = false;
 };
 static std::mutex            g_videoSwitchMx;
@@ -140,8 +143,8 @@ static std::atomic<uint64_t> g_videoSwitchRequestSeq{0}, g_videoSwitchAppliedSeq
 static std::atomic<bool>     g_videoSwitchKeepsBuffer{false};   // of the newest request
 
 // ── Open ABI ───────────────────────────────────────────────────────────────────────────────────────────────────────
-// The managed side hands native a SOURCE DESCRIPTOR (a DASH init + numbered-segment URL template for video and,
-// optionally, audio) plus a LICENSE CALLBACK. When the CDM produces a license challenge, native invokes the callback
+// The managed side hands native a SOURCE DESCRIPTOR (the URL of the DASH init segment and of every media segment, for video
+// and, optionally, audio) plus a LICENSE CALLBACK. When the CDM produces a license challenge, native invokes the callback
 // with the challenge bytes and gives the returned license to the CDM session. Native never holds a token or a header.
 //
 // Native calls the callback to receive the license for a challenge; managed calls `deliver` to hand the bytes back
@@ -152,52 +155,41 @@ typedef void    (__stdcall *CtmLicenseDeliver)(void* deliverCtx, const uint8_t* 
 typedef int32_t (__stdcall *CtmLicenseCallback)(void* ctx, const uint8_t* challenge, int32_t challengeLen,
                                                const wchar_t* keyIdHex, CtmLicenseDeliver deliver, void* deliverCtx);
 
+// One track. The managed side reads the manifest and expands its URL templates, so native needs no knowledge of either.
+struct CtmPlayReadyTrack
+{
+    const wchar_t* initUrl;             // init-segment URL
+    const wchar_t* segmentUrls;         // the URL of every media segment, one on each line
+    const int64_t* segmentBoundaries;   // the start of every segment, and the end of the last one, in units of 100 ns
+    int32_t        segmentCount;
+};
+
+// The managed side and this DLL ship together, so a descriptor of any other size is refused.
 struct CtmPlayReadyOpenDesc
 {
-    uint32_t       structSize;      // sizeof(CtmPlayReadyOpenDesc) as the caller knows it (per-field ABI guard)
+    uint32_t       structSize;      // sizeof(CtmPlayReadyOpenDesc) as the caller knows it
     int32_t        mode;            // must be 0 (protected CENC source); other values are rejected
-    const wchar_t* initUrl;         // video init-segment URL (required)
-    const wchar_t* segmentBaseUrl;  // base URL for numbered media segments
-    const wchar_t* segmentPrefix;   // segment name prefix
-    const wchar_t* segmentSuffix;   // segment name suffix (e.g. ".m4s")
-    int32_t        startNumber;     // first segment number
-    int32_t        segmentCount;    // segment count to fetch
+    CtmPlayReadyTrack video;
+    CtmPlayReadyTrack audio;        // under the SAME content key as the video, so it needs no separate license. No initUrl => video only.
     const uint8_t* pssh;            // optional explicit PlayReady PSSH init data (null => parse from init)
     int32_t        psshLen;
     const wchar_t* httpHeaders;     // optional "Name: Value\n" lines applied to segment fetches (null => none)
     const wchar_t* licenseServerUrl;// license server; only used as LA_URL when a PSSH has to be synthesized
-    int32_t        segmentStride;   // ABI-appended: segment-number step (1 = consecutive $Number$). Guarded on structSize.
-    // ABI-appended: the audio representation. It sits on the SAME segment grid as the video (startNumber /
-    // segmentCount / segmentStride are shared) under the SAME content key, so it needs no separate license. All null =>
-    // video only.
-    const wchar_t* audioInitUrl;
-    const wchar_t* audioSegmentBaseUrl;
-    const wchar_t* audioSegmentPrefix;
-    const wchar_t* audioSegmentSuffix;
-    // ABI-appended: the CDM session type that is tried first (the other one follows when the server issues a license of
-    // the other type). 0 = MF_MEDIAKEYSESSION_TYPE_TEMPORARY, 1 = MF_MEDIAKEYSESSION_TYPE_PERSISTENT_LICENSE.
+    // The CDM session type that is tried first (the other one follows when the server issues a license of the other type).
+    // 0 = MF_MEDIAKEYSESSION_TYPE_TEMPORARY, 1 = MF_MEDIAKEYSESSION_TYPE_PERSISTENT_LICENSE.
     int32_t        persistentLicense;
-    // ABI-appended: the presentation duration from the manifest, in milliseconds (0 => extrapolated from the first
-    // segments), and the caller's session id (CtmPlayReadyStopSession, CtmPlayReadyGetSessionId; 0 => none).
-    int64_t        durationMs;
-    uint64_t       sessionId;
-    // ABI-appended: which of the caller's video representations opens, and the size of the surface: the size of the best
-    // representation, because the surface keeps its size when the video switches (0 => the size of the one that opens).
+    int64_t        durationMs;      // the presentation duration from the manifest (0 => where the last video segment ends)
+    uint64_t       sessionId;       // the caller's session id (CtmPlayReadyStopSession, CtmPlayReadyGetSessionId; 0 => none)
+    // Which of the caller's video representations opens, and the size of the surface: the size of the best representation,
+    // because the surface keeps its size when the video switches (0 => the size of the one that opens).
     int32_t        videoRepresentation;
     int32_t        surfaceWidth;
     int32_t        surfaceHeight;
 };
 
-// An ABI-appended field is present iff the caller's struct is large enough to CONTAIN it. A `structSize >= sizeof(whole
-// struct)` test breaks the moment another field is appended (every older but still valid caller would fail the check
-// for fields it does send), so the fields are versioned individually.
-#define CTM_DESC_HAS(desc, field) \
-    ((desc)->structSize >= (uint32_t)(offsetof(CtmPlayReadyOpenDesc, field) + sizeof((desc)->field)))
-
 // The active open descriptor (deep-copied by CtmPlayReadyRunEx) + the managed license callback.
-static std::wstring       g_openInitUrl, g_openSegBase, g_openSegPrefix, g_openSegSuffix, g_openHeaders, g_openLicenseUrl;
-static std::wstring       g_openAudioInitUrl, g_openAudioSegBase, g_openAudioSegPrefix, g_openAudioSegSuffix;
-static int                g_openStartNumber = 1, g_openSegCount = 6, g_openSegStride = 1;
+static std::wstring       g_openInitUrl, g_openAudioInitUrl, g_openHeaders, g_openLicenseUrl;
+static SegmentTimeline    g_openVideoSegments, g_openAudioSegments;
 static std::vector<uint8_t> g_openPssh;
 static bool                g_openPersistentLicense = false;
 static int64_t             g_openDurationMs = 0;
@@ -1057,19 +1049,11 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
     // ── 1. Demux: fetch the init segment(s) and a short burst of media segments, parse CENC. ───────────────────────
     if (g_openInitUrl.empty()) { LogLine("[cenc] the open descriptor has no init URL"); return false; }
     std::wstring initUrl    = g_openInitUrl;
-    std::wstring segBase    = g_openSegBase;
-    std::wstring segPrefix  = g_openSegPrefix;
-    std::wstring segSuffix  = g_openSegSuffix.empty() ? L".m4s" : g_openSegSuffix;
-    int startNumber         = g_openStartNumber >= 0 ? g_openStartNumber : 1;   // DASH $Number$ may start at 0
-    int segCount            = g_openSegCount   > 0 ? g_openSegCount   : 1;
-    int segStride           = g_openSegStride  > 0 ? g_openSegStride   : 1;     // 1 = consecutive segment numbers
+    SegmentTimeline videoSegments = g_openVideoSegments;
     std::wstring segHeaders = g_openHeaders;
-    // The audio representation rides the SAME segment grid (same start number, count and stride); only the
-    // representation in its URL differs, so one loop drives both tracks. Empty => video only.
+    // Empty => video only
     std::wstring aInitUrl   = g_openAudioInitUrl;
-    std::wstring aSegBase   = g_openAudioSegBase;
-    std::wstring aSegPrefix = g_openAudioSegPrefix;
-    std::wstring aSegSuffix = g_openAudioSegSuffix;
+    const SegmentTimeline audioSegments = g_openAudioSegments;
 
     // A player disposed while its session opens (the app sets another source, or leaves the page) stops the session: the
     // next one cannot start before this one has ended
@@ -1131,33 +1115,31 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
 
     std::vector<cenc::Sample> samples, audioSamples;
     uint64_t decodeTicks = 0, audioDecodeTicks = 0;
-    int burst = segCount < kInitialBurstSegments ? segCount : kInitialBurstSegments;
-    int nextSegment = 0;   // index of the first segment the background feeder must fetch
-    for (int i = 0; i < burst; i++)
+    // The first segment of each track that the background feeder must fetch
+    int nextVideoSegment = 0, nextAudioSegment = 0;
+    while (nextVideoSegment < (std::min)(videoSegments.Count(), kInitialBurstSegments))
     {
-        int num = startNumber + i * segStride;
-        std::wstring url = segBase + segPrefix + std::to_wstring(num) + segSuffix;
-        auto seg = HttpGetBytes(url, st, segHeaders, true, stopFetch);
+        auto seg = HttpGetBytes(videoSegments.urls[(size_t)nextVideoSegment], st, segHeaders, true, stopFetch);
         if (StopRequested()) return false;
-        if (st != 200 || seg.empty()) { LogLine("[cenc] video segment " + std::to_string(num) + " failed (HTTP " + std::to_string(st) + ")"); break; }
+        if (st != 200 || seg.empty()) { LogLine("[cenc] video segment " + std::to_string(nextVideoSegment) + " failed (HTTP " + std::to_string(st) + ")"); break; }
         cenc::ParseSegment(seg, info, samples, decodeTicks);
-        if (haveAudio)
+        nextVideoSegment++;
+        while (haveAudio && IsAudioBehindVideo(videoSegments, nextVideoSegment, audioSegments, nextAudioSegment))
         {
             int ast = 0;
-            std::wstring aUrl = aSegBase + aSegPrefix + std::to_wstring(num) + aSegSuffix;
-            auto aSeg = HttpGetBytes(aUrl, ast, segHeaders, true, stopFetch);
+            auto aSeg = HttpGetBytes(audioSegments.urls[(size_t)nextAudioSegment], ast, segHeaders, true, stopFetch);
             if (StopRequested()) return false;
             if (ast == 200 && !aSeg.empty())
             {
                 cenc::ParseSegment(aSeg, audioInfo, audioSamples, audioDecodeTicks);
+                nextAudioSegment++;
             }
             else
             {
-                LogLine("[cenc] audio segment " + std::to_string(num) + " failed (HTTP " + std::to_string(ast) + "); playing video only");
+                LogLine("[cenc] audio segment " + std::to_string(nextAudioSegment) + " failed (HTTP " + std::to_string(ast) + "); playing video only");
                 haveAudio = false; audioSamples.clear();
             }
         }
-        nextSegment = i + 1;
     }
     if (samples.empty())
     {
@@ -1165,7 +1147,7 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
         SurfaceSessionError(st == 200 ? MF_E_UNSUPPORTED_FORMAT : MF_E_NET_READ);
         return false;
     }
-    bool streaming = nextSegment < segCount;
+    bool streaming = nextVideoSegment < videoSegments.Count();
 
     // ── 2. D3D11 + MF DXGI manager (shared, multithread-protected). ─────────────────────────────────────────────────
     HRESULT hr;
@@ -1209,22 +1191,17 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
     // ── 4. Build the custom source and wire it to the media engine through MF_MEDIA_ENGINE_EXTENSION. ─────────────
     CencAudioFeed audioFeed;
     if (haveAudio) { audioFeed.info = audioInfo; audioFeed.samples = std::move(audioSamples); }
-    // The WHOLE track's duration: the manifest's, when the descriptor carries it. Without it, it is extrapolated from the
-    // burst (the media time covered by `nextSegment` segments scaled to `segCount`), which runs long when the last segment
-    // is shorter, so the end of the media would never be reached. Without either the presentation would claim to be only
-    // as long as the burst.
-    uint64_t burstEnd100ns = info.timescale ? MFllMulDiv((LONGLONG)decodeTicks, 10000000LL, (LONGLONG)info.timescale, 0) : 0;
+    // The WHOLE track's duration: the manifest's, or where the last segment ends. Without either the presentation would claim
+    // to be only as long as the burst.
     uint64_t total100ns = g_openDurationMs > 0
         ? (uint64_t)g_openDurationMs * 10000ULL
-        : (streaming && nextSegment > 0)
-            ? burstEnd100ns * (uint64_t)segCount / (uint64_t)nextSegment
-            : 0;
+        : streaming ? (uint64_t)videoSegments.boundaries.back() : 0;
     {
         char cc[5] = { (char)(info.codec4cc >> 24), (char)(info.codec4cc >> 16), (char)(info.codec4cc >> 8), (char)info.codec4cc, 0 };
         LogLine("[playready] opened: video " + std::to_string(info.width) + "x" + std::to_string(info.height) + " " + cc +
                 " " + (info.scheme == 1 ? "cbcs" : "cenc") + ", audio " +
                 (haveAudio ? std::to_string(audioInfo.channels) + "ch/" + std::to_string(audioInfo.sampleRate) + "Hz" : std::string("none")) +
-                ", " + std::to_string(segCount) + " segments" +
+                ", " + std::to_string(videoSegments.Count()) + " segments" +
                 (total100ns ? ", ~" + std::to_string(total100ns / 10000000ULL) + "s" : std::string()));
     }
     winrt::com_ptr<CencMediaSource> source =
@@ -1252,11 +1229,12 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
         {
             int hrInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
             uint64_t vTicks = decodeTicks, aTicks = audioDecodeTicks;
-            int i = nextSegment;
-            int audioNextSegment = nextSegment;
+            // The next segment to fetch, per track
+            int nextVideo = nextVideoSegment;
+            int nextAudio = nextAudioSegment;
             // The segment whose samples were appended last, per track: vTicks and aTicks hold where it ends
-            int lastFedVideoSegment = nextSegment - 1;
-            int lastFedAudioSegment = nextSegment - 1;
+            int lastFedVideoSegment = nextVideoSegment - 1;
+            int lastFedAudioSegment = nextAudioSegment - 1;
             auto aborting = [&]() -> bool
             {
                 return feedStop.load(std::memory_order_acquire) || StopRequested() || videoStream->IsShutdown();
@@ -1264,15 +1242,17 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
             uint64_t seenSwitch = g_videoSwitchAppliedSeq.load(std::memory_order_acquire);
             uint64_t seenSeek = g_desktopSeekAppliedSeq.load(std::memory_order_acquire);
             uint64_t servingSeek = seenSeek;   // the newest seek this iteration has already retargeted for
-            uint64_t segmentDurationMs = nextSegment > 0 && info.timescale > 0
-                ? ((decodeTicks * 1000ULL) / info.timescale) / (uint64_t)nextSegment
-                : (uint64_t)(segStride > 1 ? segStride : 1) * 1000ULL;
-            if (segmentDurationMs == 0) segmentDurationMs = 1000;
             // Polled WHILE an HTTP request is in flight, so a seek or a teardown does not wait out the in-flight segment.
-            auto cancelFetch = [&]() -> bool
+            auto hasNewerSeek = [&]() -> bool
             {
-                return aborting() || g_desktopSeekRequestSeq.load(std::memory_order_acquire) > servingSeek;
+                return g_desktopSeekRequestSeq.load(std::memory_order_acquire) > servingSeek;
             };
+            auto cancelFetch = [&]() -> bool { return aborting() || hasNewerSeek(); };
+            auto isAudioBehind = [&]() -> bool
+            {
+                return audioStream && IsAudioBehindVideo(videoSegments, nextVideo, audioSegments, nextAudio);
+            };
+            auto areAllSegmentsFed = [&]() -> bool { return nextVideo >= videoSegments.Count() && !isAudioBehind(); };
             // The connection became too slow for the current representation. Finishing its segment could take longer than the
             // buffer lasts, so the smaller one replaces it.
             auto isDownSwitchPending = [&]() -> bool
@@ -1303,15 +1283,9 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
                     audioStream = audioTrack;
                 }
             };
-            // The segment that starts nearest to `ms`: a run ends on a segment boundary, and the nearest one absorbs the error
-            // of the average segment duration either way
-            auto segmentNearest = [&](int64_t ms) -> int
-            {
-                return std::clamp((int)(((uint64_t)(ms > 0 ? ms : 0) + segmentDurationMs / 2) / segmentDurationMs), 0, segCount);
-            };
             while (true)
             {
-                if (i >= segCount)
+                if (areAllSegmentsFed())
                 {
                     // Every segment is fed. The streams end when they run dry, and the feeder waits for a seek: ended is
                     // a state, not the end of the session, so a seek back into the media must still get its segments.
@@ -1328,7 +1302,6 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
                 }
                 bool switching = false;
                 bool seeking = false;
-                int feederIndex = i;
                 uint64_t requestedSeek = g_desktopSeekRequestSeq.load(std::memory_order_acquire);
                 servingSeek = requestedSeek;
                 if (requestedSeek > seenSeek)
@@ -1350,48 +1323,43 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
                         if (videoRunEndMs >= 0 && audioRunEndMs >= 0)
                         {
                             // A run that reaches the end of the last segment fed for its track continues right after that
-                            // segment. The average segment duration is only an estimate for a run that ends earlier: used
-                            // for every run, it maps the end of a short last segment back to its start, so a seek near
-                            // the end would fetch the last segment again.
-                            auto segmentAfterRun = [&](int64_t runEndMs, int lastFedSegment, uint64_t fedTicks, uint64_t timescale) -> int
+                            // segment, also when the manifest gives the segment another duration than it has.
+                            auto segmentAfterRun = [](const SegmentTimeline& segments, int64_t runEndMs, int lastFedSegment,
+                                                      uint64_t fedTicks, uint64_t timescale) -> int
                             {
                                 const int64_t fedEndMs = timescale > 0 ? (int64_t)((fedTicks * 1000ULL) / timescale) : -1;
                                 return lastFedSegment >= 0 && fedEndMs >= 0 && runEndMs >= fedEndMs
                                     ? lastFedSegment + 1
-                                    : segmentNearest(runEndMs);
+                                    : segments.NearestTo(runEndMs * 10000);
                             };
-                            int videoRunEnd = segmentAfterRun(videoRunEndMs, lastFedVideoSegment, vTicks, info.timescale);
-                            const int audioRunEnd = audioTrack
-                                ? segmentAfterRun(audioRunEndMs, lastFedAudioSegment, aTicks, audioInfo.timescale)
-                                : videoRunEnd;
-                            // Video never continues ahead of a feeding audio track. A newer seek can cancel the audio request
-                            // after the video segment of the same number was appended; video would then stay a segment ahead
-                            // for the rest of the media, and the end of the media, which waits for video only, would end the
-                            // audio without its last segment. The video segment fetched again replaces itself in the buffer.
-                            if (audioStream) videoRunEnd = (std::min)(videoRunEnd, audioRunEnd);
-                            if (videoRunEnd != i || audioRunEnd != audioNextSegment)
+                            const int videoAfterRun = segmentAfterRun(videoSegments, videoRunEndMs, lastFedVideoSegment, vTicks, info.timescale);
+                            const int audioAfterRun = audioTrack
+                                ? segmentAfterRun(audioSegments, audioRunEndMs, lastFedAudioSegment, aTicks, audioInfo.timescale)
+                                : nextAudio;
+                            if (videoAfterRun != nextVideo || audioAfterRun != nextAudio)
                             {
-                                i = videoRunEnd;
-                                audioNextSegment = audioRunEnd;
-                                if (i < segCount) reopenFeeds();
+                                nextVideo = videoAfterRun;
+                                nextAudio = audioAfterRun;
+                                if (nextVideo < videoSegments.Count() || nextAudio < audioSegments.Count()) reopenFeeds();
                             }
                         }
                     }
                     else
                     {
-                        int boundary = (int)((uint64_t)(targetMs > 0 ? targetMs : 0) / segmentDurationMs);
-                        i = std::clamp(boundary, 0, segCount - 1);
-                        audioNextSegment = i;
+                        nextVideo = videoSegments.IndexAt(targetMs * 10000);
+                        if (audioTrack) nextAudio = audioSegments.IndexAt(targetMs * 10000);
                         seeking = true;
                         reopenFeeds();
                     }
                 }
                 // A seek that was already buffered changes nothing at the end of the media: wait for the next one
-                if (i >= segCount) continue;
+                if (areAllSegmentsFed()) continue;
                 uint64_t requestedSwitch = g_videoSwitchRequestSeq.load(std::memory_order_acquire);
                 CtmVideoSwitchRequest requestedRepresentation;
                 cenc::InitInfo requestedInfo;
-                if (!seeking && requestedSwitch > seenSwitch)
+                const int feederIndex = nextVideo;
+                const bool hasMoreVideo = nextVideo < videoSegments.Count();
+                if (!seeking && hasMoreVideo && requestedSwitch > seenSwitch)
                 {
                     {
                         std::lock_guard<std::mutex> lock(g_videoSwitchMx);
@@ -1401,20 +1369,18 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
                     auto nextInitBytes = HttpGetBytes(requestedRepresentation.initUrl, initStatus, segHeaders,
                                                       false, cancelFetch);
                     cenc::InitInfo nextInfo;
-                    if (initStatus == 200 && cenc::ParseInit(nextInitBytes, nextInfo) &&
+                    if (initStatus == 200 && requestedRepresentation.segmentUrls.size() == videoSegments.urls.size() &&
+                        cenc::ParseInit(nextInitBytes, nextInfo) &&
                         nextInfo.kind == cenc::TrackKind::Video && nextInfo.timescale == info.timescale &&
                         memcmp(nextInfo.kid, info.kid, sizeof(info.kid)) == 0)
                     {
                         // THE SWITCH BOUNDARY. A switch that keeps the buffer continues at the feeder's own cursor, where
                         // the buffer ends. Any other one replaces what is buffered, so that the better video shows soon, but
                         // only from a segment some seconds after the next undelivered sample: the video in between plays
-                        // while the replacement downloads. CEIL, not floor, so that at least that much stays.
-                        constexpr uint64_t kKeptMs = 8000;
-                        const int64_t nextTimeMs = videoStream->NextSampleTimeMs();
-                        int boundary = requestedRepresentation.keepsBuffer || videoStream->Ahead() == 0
-                            ? i
-                            : (int)(((uint64_t)std::max<int64_t>(nextTimeMs, 0) + kKeptMs + segmentDurationMs - 1) / segmentDurationMs);
-                        i = std::clamp(boundary, 0, i);
+                        // while the replacement downloads.
+                        constexpr int64_t kKeptMs = 8000;
+                        if (!requestedRepresentation.keepsBuffer && videoStream->Ahead() > 0)
+                            nextVideo = (std::min)(nextVideo, videoSegments.FirstFrom((videoStream->NextSampleTimeMs() + kKeptMs) * 10000));
                         requestedInfo = std::move(nextInfo);
                         switching = true;
                     }
@@ -1427,126 +1393,113 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
                     else
                     {
                         LogLine("[cenc-feed] representation switch rejected: init segment HTTP " +
-                                std::to_string(initStatus) + " or incompatible KID/timescale");
+                                std::to_string(initStatus) + " or incompatible segments/KID/timescale");
                         seenSwitch = requestedSwitch;
                         g_videoSwitchAppliedSeq.store(requestedSwitch, std::memory_order_release);
                     }
                 }
-                // Backpressure: stay a bounded distance ahead of the playhead. While paused the playhead stops, so this
-                // stops fetching too instead of racing to download the rest of the track.
-                while (!switching && !seeking && !aborting() && videoStream->Ahead() > kMaxSamplesAhead
-                       && g_desktopSeekRequestSeq.load(std::memory_order_acquire) <= seenSeek
-                       && g_videoSwitchRequestSeq.load(std::memory_order_acquire) <= seenSwitch)
-                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                if (aborting()) break;
-                // A seek or a representation switch arrived while backpressure was sleeping. Re-enter the top of the loop
-                // so it is handled before the next sequential segment is fetched.
-                if (!seeking && !switching &&
-                    (g_desktopSeekRequestSeq.load(std::memory_order_acquire) > seenSeek ||
-                     g_videoSwitchRequestSeq.load(std::memory_order_acquire) > seenSwitch))
-                    continue;
-
-                int num = startNumber + i * segStride;
-                int status = 0;
-                std::wstring videoUrl = switching
-                    ? requestedRepresentation.segmentBaseUrl + requestedRepresentation.segmentPrefix +
-                        std::to_wstring(num) + requestedRepresentation.segmentSuffix
-                    : segBase + segPrefix + std::to_wstring(num) + segSuffix;
-                const std::function<bool()> cancelVideoFetch = [&]() -> bool
+                // A newer seek can cancel the audio after its video was appended: only the audio is then still to be fetched
+                if (seeking || switching || !isAudioBehind())
                 {
-                    return cancelFetch() || (!switching && !seeking && isDownSwitchPending());
-                };
-                auto seg = HttpGetBytes(videoUrl, status, segHeaders, true, cancelVideoFetch);
-                // A network blip or a busy CDN fails one request: retry it, after a growing pause, before giving up
-                for (int attempt = 1; !switching && (status != 200 || seg.empty()) && attempt <= kSegmentRetries &&
-                                      !cancelVideoFetch(); attempt++)
-                {
-                    for (int waited = 0; waited < attempt * 1000 && !cancelVideoFetch(); waited += 50)
+                    // Backpressure: stay a bounded distance ahead of the playhead. While paused the playhead stops, so this
+                    // stops fetching too instead of racing to download the rest of the track.
+                    while (!switching && !seeking && !aborting() && videoStream->Ahead() > kMaxSamplesAhead
+                           && g_desktopSeekRequestSeq.load(std::memory_order_acquire) <= seenSeek
+                           && g_videoSwitchRequestSeq.load(std::memory_order_acquire) <= seenSwitch)
                         std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                    if (cancelVideoFetch()) break;
-                    seg = HttpGetBytes(videoUrl, status, segHeaders, true, cancelVideoFetch);
-                }
-                if (aborting()) break;
-                // Cancelled mid-flight because a NEWER seek landed: drop this segment and let the loop top retarget.
-                if (g_desktopSeekRequestSeq.load(std::memory_order_acquire) > servingSeek) continue;
-                // Cancelled for a smaller representation, which the loop top now fetches instead
-                if (!switching && !seeking && (status != 200 || seg.empty()) && isDownSwitchPending()) continue;
-                if (switching && (status != 200 || seg.empty()))
-                {
-                    LogLine("[cenc-feed] representation switch rejected: segment " + std::to_string(num) +
-                            " HTTP " + std::to_string(status));
-                    i = feederIndex;
-                    num = startNumber + i * segStride;
-                    seg = HttpGetBytes(segBase + segPrefix + std::to_wstring(num) + segSuffix, status, segHeaders,
-                                       true, cancelFetch);
-                    switching = false;
-                    seenSwitch = requestedSwitch;
-                    g_videoSwitchAppliedSeq.store(requestedSwitch, std::memory_order_release);
-                }
-                // The rest of the media cannot be played: a failure, not its end (ending the streams would report it as
-                // played to the end)
-                if (status != 200 || seg.empty())
-                {
-                    LogLine("[cenc-feed] video segment " + std::to_string(num) + " failed (HTTP " + std::to_string(status) + "); the session fails");
-                    SurfaceSessionError(MF_E_NET_READ);
-                    break;
-                }
-                std::vector<cenc::Sample> more;
-                cenc::ParseSegment(seg, switching ? requestedInfo : info, more, vTicks);
-                if (switching && !more.empty() && more[0].keyframe)
-                {
-                    initUrl = requestedRepresentation.initUrl;
-                    segBase = requestedRepresentation.segmentBaseUrl;
-                    segPrefix = requestedRepresentation.segmentPrefix;
-                    segSuffix = requestedRepresentation.segmentSuffix;
-                    info = std::move(requestedInfo);
-                    videoStream->SwitchVideoRepresentation(info, std::move(more));
-                    lastFedVideoSegment = i;
-                    seenSwitch = requestedSwitch;
-                    g_desktopActiveVideoRepresentation.store(requestedRepresentation.index, std::memory_order_release);
-                    g_videoSwitchAppliedSeq.store(requestedSwitch, std::memory_order_release);
-                }
-                else
-                {
-                    if (switching)
+                    if (aborting()) break;
+                    // A seek or a representation switch arrived while backpressure was sleeping. Re-enter the top of the loop
+                    // so it is handled before the next sequential segment is fetched.
+                    if (!seeking && !switching &&
+                        (g_desktopSeekRequestSeq.load(std::memory_order_acquire) > seenSeek ||
+                         g_videoSwitchRequestSeq.load(std::memory_order_acquire) > seenSwitch))
+                        continue;
+
+                    int status = 0;
+                    const std::wstring& videoUrl = (switching ? requestedRepresentation.segmentUrls : videoSegments.urls)[(size_t)nextVideo];
+                    const std::function<bool()> cancelVideoFetch = [&]() -> bool
                     {
-                        LogLine("[cenc-feed] representation switch rejected: segment " + std::to_string(num) +
-                                " does not start with a keyframe");
-                        // Keep the current representation continuous. The target boundary may be behind the feeder's
-                        // cursor, so fetch the original cursor rather than appending target samples or skipping an
-                        // old-representation segment.
-                        i = feederIndex;
-                        num = startNumber + i * segStride;
-                        int fallbackStatus = 0;
-                        auto fallback = HttpGetBytes(segBase + segPrefix + std::to_wstring(num) + segSuffix,
-                                                     fallbackStatus, segHeaders, true, cancelFetch);
-                        more.clear();
-                        if (fallbackStatus != 200 || fallback.empty())
-                        {
-                            LogLine("[cenc-feed] video segment " + std::to_string(num) + " failed (HTTP " +
-                                    std::to_string(fallbackStatus) + "); the session fails");
-                            SurfaceSessionError(MF_E_NET_READ);
-                            break;
-                        }
-                        cenc::ParseSegment(fallback, info, more, vTicks);
+                        return cancelFetch() || (!switching && !seeking && isDownSwitchPending());
+                    };
+                    auto seg = HttpGetBytes(videoUrl, status, segHeaders, true, cancelVideoFetch);
+                    // A network blip or a busy CDN fails one request: retry it, after a growing pause, before giving up
+                    for (int attempt = 1; !switching && (status != 200 || seg.empty()) && attempt <= kSegmentRetries &&
+                                          !cancelVideoFetch(); attempt++)
+                    {
+                        for (int waited = 0; waited < attempt * 1000 && !cancelVideoFetch(); waited += 50)
+                            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                        if (cancelVideoFetch()) break;
+                        seg = HttpGetBytes(videoUrl, status, segHeaders, true, cancelVideoFetch);
+                    }
+                    if (aborting()) break;
+                    // Cancelled mid-flight because a NEWER seek landed: drop this segment and let the loop top retarget.
+                    if (hasNewerSeek()) continue;
+                    // Cancelled for a smaller representation, which the loop top now fetches instead
+                    if (!switching && !seeking && (status != 200 || seg.empty()) && isDownSwitchPending()) continue;
+                    if (switching && (status != 200 || seg.empty()))
+                    {
+                        LogLine("[cenc-feed] representation switch rejected: segment " + std::to_string(nextVideo) +
+                                " HTTP " + std::to_string(status));
+                        nextVideo = feederIndex;
+                        seg = HttpGetBytes(videoSegments.urls[(size_t)nextVideo], status, segHeaders, true, cancelFetch);
+                        switching = false;
                         seenSwitch = requestedSwitch;
                         g_videoSwitchAppliedSeq.store(requestedSwitch, std::memory_order_release);
                     }
-                    videoStream->AppendSamples(std::move(more));
-                    lastFedVideoSegment = i;
+                    // The rest of the media cannot be played: a failure, not its end (ending the streams would report it as
+                    // played to the end)
+                    if (status != 200 || seg.empty())
+                    {
+                        LogLine("[cenc-feed] video segment " + std::to_string(nextVideo) + " failed (HTTP " + std::to_string(status) + "); the session fails");
+                        SurfaceSessionError(MF_E_NET_READ);
+                        break;
+                    }
+                    std::vector<cenc::Sample> more;
+                    cenc::ParseSegment(seg, switching ? requestedInfo : info, more, vTicks);
+                    if (switching && !more.empty() && more[0].keyframe)
+                    {
+                        initUrl = requestedRepresentation.initUrl;
+                        videoSegments.urls = std::move(requestedRepresentation.segmentUrls);
+                        info = std::move(requestedInfo);
+                        videoStream->SwitchVideoRepresentation(info, std::move(more));
+                        seenSwitch = requestedSwitch;
+                        g_desktopActiveVideoRepresentation.store(requestedRepresentation.index, std::memory_order_release);
+                        g_videoSwitchAppliedSeq.store(requestedSwitch, std::memory_order_release);
+                    }
+                    else
+                    {
+                        if (switching)
+                        {
+                            LogLine("[cenc-feed] representation switch rejected: segment " + std::to_string(nextVideo) +
+                                    " does not start with a keyframe");
+                            // Keep the current representation continuous. The target boundary may be behind the feeder's
+                            // cursor, so fetch the original cursor rather than appending target samples or skipping an
+                            // old-representation segment.
+                            nextVideo = feederIndex;
+                            int fallbackStatus = 0;
+                            auto fallback = HttpGetBytes(videoSegments.urls[(size_t)nextVideo], fallbackStatus, segHeaders, true, cancelFetch);
+                            more.clear();
+                            if (fallbackStatus != 200 || fallback.empty())
+                            {
+                                LogLine("[cenc-feed] video segment " + std::to_string(nextVideo) + " failed (HTTP " +
+                                        std::to_string(fallbackStatus) + "); the session fails");
+                                SurfaceSessionError(MF_E_NET_READ);
+                                break;
+                            }
+                            cenc::ParseSegment(fallback, info, more, vTicks);
+                            seenSwitch = requestedSwitch;
+                            g_videoSwitchAppliedSeq.store(requestedSwitch, std::memory_order_release);
+                        }
+                        videoStream->AppendSamples(std::move(more));
+                    }
+                    lastFedVideoSegment = nextVideo++;
                 }
                 g_desktopForwardBufferedMs.store(videoStream->AheadDurationMs(), std::memory_order_release);
 
-                if (audioStream && audioNextSegment >= segCount)
+                while (isAudioBehind() && !cancelFetch())
                 {
-                    audioStream->MarkComplete();
-                    audioStream = nullptr;
-                }
-                else if (audioStream)
-                {
-                    int audioNum = startNumber + audioNextSegment * segStride;
                     int aStatus = 0;
-                    std::wstring audioUrl = aSegBase + aSegPrefix + std::to_wstring(audioNum) + aSegSuffix;
+                    const std::wstring& audioUrl = audioSegments.urls[(size_t)nextAudio];
                     auto aSeg = HttpGetBytes(audioUrl, aStatus, segHeaders, true, cancelFetch);
                     // Retried like a video segment: one failed request would otherwise silence the rest of the media
                     for (int attempt = 1; (aStatus != 200 || aSeg.empty()) && attempt <= kSegmentRetries && !cancelFetch();
@@ -1557,37 +1510,37 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
                         if (cancelFetch()) break;
                         aSeg = HttpGetBytes(audioUrl, aStatus, segHeaders, true, cancelFetch);
                     }
-                    if (aborting()) break;
                     if (aStatus == 200 && !aSeg.empty())
                     {
                         std::vector<cenc::Sample> aMore;
                         cenc::ParseSegment(aSeg, audioInfo, aMore, aTicks);
                         audioStream->AppendSamples(std::move(aMore));
-                        lastFedAudioSegment = audioNextSegment;
-                        audioNextSegment++;
+                        lastFedAudioSegment = nextAudio++;
                     }
-                    else if (g_desktopSeekRequestSeq.load(std::memory_order_acquire) > servingSeek)
-                    {
-                        // Cancelled by a newer seek, not a real failure: retarget instead of ending the audio track.
-                        continue;
-                    }
-                    else
+                    else if (!cancelFetch())
                     {
                         // Audio ran out (or kept failing) but video has not: end the audio stream cleanly so the
                         // presentation still ends on the video, rather than leaving a stream that can never satisfy
                         // another request. A later seek that needs audio fetches it again.
-                        LogLine("[cenc-feed] audio segment " + std::to_string(audioNum) + " failed (HTTP " +
+                        LogLine("[cenc-feed] audio segment " + std::to_string(nextAudio) + " failed (HTTP " +
                                 std::to_string(aStatus) + "); ending the audio feed");
                         audioStream->MarkComplete();
                         audioStream = nullptr;
                     }
+                }
+                if (aborting()) break;
+                // The newer seek decides what comes next, for both tracks
+                if (hasNewerSeek()) continue;
+                if (audioStream && nextAudio >= audioSegments.Count())
+                {
+                    audioStream->MarkComplete();
+                    audioStream = nullptr;
                 }
                 if (seeking)
                 {
                     seenSeek = requestedSeek;
                     g_desktopSeekBufferedSeq.store(requestedSeek, std::memory_order_release);
                 }
-                i++;
             }
             // Whatever the reason the feed stopped, both streams must be told: a stream left incomplete would park
             // requests forever instead of reporting end-of-stream.
@@ -1796,9 +1749,10 @@ extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyRunEx(const wchar_t* 
     bool expected = false;
     if (!g_desktopRunning.compare_exchange_strong(expected, true)) return HRESULT_FROM_WIN32(ERROR_BUSY);
 
+    const bool isKnownDesc = desc && desc->structSize == sizeof(CtmPlayReadyOpenDesc);
     // A session whose player was disposed before it got here does not start: its state would replace the state of the
     // player that is current
-    uint64_t sessionId = desc && CTM_DESC_HAS(desc, sessionId) ? desc->sessionId : 0;
+    uint64_t sessionId = isKnownDesc ? desc->sessionId : 0;
     if (sessionId != 0 && sessionId <= g_stopThroughSessionId.load(std::memory_order_acquire))
     {
         g_desktopRunning.store(false, std::memory_order_release);
@@ -1823,7 +1777,7 @@ extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyRunEx(const wchar_t* 
     g_desktopWidth.store(0); g_desktopHeight.store(0);
     g_desktopPositionMs.store(0); g_desktopDurationMs.store(0);
     g_desktopBytesDownloaded.store(0); g_desktopDownloadElapsedMs.store(0); g_desktopForwardBufferedMs.store(0);
-    g_desktopActiveVideoRepresentation.store(desc && CTM_DESC_HAS(desc, videoRepresentation) ? desc->videoRepresentation : -1);
+    g_desktopActiveVideoRepresentation.store(isKnownDesc ? desc->videoRepresentation : -1);
     g_desktopDecodedWidth.store(0); g_desktopDecodedHeight.store(0);
     // A switch that the previous session did not get to is not for this one
     g_videoSwitchAppliedSeq.store(g_videoSwitchRequestSeq.load(std::memory_order_acquire), std::memory_order_release);
@@ -1831,46 +1785,29 @@ extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyRunEx(const wchar_t* 
     // Published after the reset above: a snapshot with this id never shows the previous session's values
     g_activeSessionId.store(sessionId, std::memory_order_release);
 
-    if (!desc || desc->mode != 0)
+    g_openInitUrl.clear(); g_openAudioInitUrl.clear();
+    g_openHeaders.clear(); g_openLicenseUrl.clear(); g_openPssh.clear(); g_kidHex.clear();
+    g_openVideoSegments = {}; g_openAudioSegments = {};
+    const bool hasAudio = isKnownDesc && desc->audio.initUrl;
+    if (!isKnownDesc || desc->mode != 0 || !desc->video.initUrl ||
+        !SegmentTimeline::TryCreate(desc->video.segmentUrls, desc->video.segmentBoundaries, desc->video.segmentCount, g_openVideoSegments) ||
+        (hasAudio && !SegmentTimeline::TryCreate(desc->audio.segmentUrls, desc->audio.segmentBoundaries, desc->audio.segmentCount, g_openAudioSegments)))
     {
-        LogLine("[playready] invalid open descriptor (null or unsupported mode)");
+        LogLine("[playready] invalid open descriptor (null, of another version, unsupported mode, or without segments)");
         g_desktopErrorHr.store(E_INVALIDARG); g_desktopState.store(5); g_desktopRunning.store(false);
         return E_INVALIDARG;
     }
 
     // Deep-copy the descriptor into the active-open globals (the caller's pointers may not outlive this call).
-    g_openInitUrl.clear(); g_openSegBase.clear(); g_openSegPrefix.clear(); g_openSegSuffix.clear();
-    g_openHeaders.clear(); g_openLicenseUrl.clear(); g_openPssh.clear(); g_kidHex.clear();
-    g_openAudioInitUrl.clear(); g_openAudioSegBase.clear(); g_openAudioSegPrefix.clear(); g_openAudioSegSuffix.clear();
-    g_openStartNumber = 1; g_openSegCount = 6; g_openSegStride = 1;
-    g_openPersistentLicense = false;
-    g_openDurationMs = 0;
-    g_openSurfaceWidth = g_openSurfaceHeight = 0;
-    if (CTM_DESC_HAS(desc, surfaceHeight))
-    {
-        g_openSurfaceWidth = desc->surfaceWidth;
-        g_openSurfaceHeight = desc->surfaceHeight;
-    }
-    if (CTM_DESC_HAS(desc, durationMs) && desc->durationMs > 0) g_openDurationMs = desc->durationMs;
-    if (desc->initUrl)          g_openInitUrl     = desc->initUrl;
-    if (desc->segmentBaseUrl)   g_openSegBase     = desc->segmentBaseUrl;
-    if (desc->segmentPrefix)    g_openSegPrefix   = desc->segmentPrefix;
-    if (desc->segmentSuffix)    g_openSegSuffix   = desc->segmentSuffix;
-    if (desc->startNumber >= 0) g_openStartNumber = desc->startNumber;   // DASH $Number$ may start at 0
-    if (desc->segmentCount > 0) g_openSegCount    = desc->segmentCount;
-    // ABI-appended fields: each read only when the caller's struct is large enough to carry it.
-    if (CTM_DESC_HAS(desc, segmentStride) && desc->segmentStride > 0) g_openSegStride = desc->segmentStride;
+    g_openInitUrl = desc->video.initUrl;
+    if (hasAudio) g_openAudioInitUrl = desc->audio.initUrl;
+    g_openDurationMs = (std::max)(desc->durationMs, (int64_t)0);
+    g_openSurfaceWidth = desc->surfaceWidth;
+    g_openSurfaceHeight = desc->surfaceHeight;
+    g_openPersistentLicense = desc->persistentLicense != 0;
     if (desc->httpHeaders)      g_openHeaders     = desc->httpHeaders;
     if (desc->licenseServerUrl) g_openLicenseUrl  = desc->licenseServerUrl;
     if (desc->pssh && desc->psshLen > 0) g_openPssh.assign(desc->pssh, desc->pssh + desc->psshLen);
-    if (CTM_DESC_HAS(desc, audioSegmentSuffix))
-    {
-        if (desc->audioInitUrl)        g_openAudioInitUrl   = desc->audioInitUrl;
-        if (desc->audioSegmentBaseUrl) g_openAudioSegBase   = desc->audioSegmentBaseUrl;
-        if (desc->audioSegmentPrefix)  g_openAudioSegPrefix = desc->audioSegmentPrefix;
-        if (desc->audioSegmentSuffix)  g_openAudioSegSuffix = desc->audioSegmentSuffix;
-    }
-    if (CTM_DESC_HAS(desc, persistentLicense)) g_openPersistentLicense = desc->persistentLicense != 0;
     g_licenseCallback = licenseCallback;
     g_licenseCtx = licenseCtx;
     g_isLicenseRelayOpen.store(true);
@@ -1982,21 +1919,19 @@ extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyGetSnapshotV2(CtmPlay
     return S_OK;
 }
 
-// Asks for another representation of the video, with the same segments and key. `keepsBuffer` plays what is buffered first
+// Asks for another representation of the video, with as many segments that start at the same times, and the same key. `keepsBuffer` plays what is buffered first
 // (the connection became too slow); otherwise the new representation replaces it from a few seconds ahead. The returned
 // sequence appears in representationAppliedSeq when the switch was made or refused: activeVideoRepresentation tells which.
 extern "C" __declspec(dllexport) uint64_t __stdcall CtmPlayReadySelectVideoRepresentation(
-    int32_t index, const wchar_t* initUrl, const wchar_t* segmentBaseUrl,
-    const wchar_t* segmentPrefix, const wchar_t* segmentSuffix, int32_t keepsBuffer)
+    int32_t index, const wchar_t* initUrl, const wchar_t* segmentUrls, int32_t keepsBuffer)
 {
-    if (index < 0 || !initUrl || !*initUrl || !segmentBaseUrl || !segmentPrefix || !segmentSuffix) return 0;
+    if (index < 0 || !initUrl || !*initUrl || !segmentUrls) return 0;
+    std::vector<std::wstring> urls = SegmentTimeline::SplitUrls(segmentUrls);
     {
         std::lock_guard<std::mutex> lock(g_videoSwitchMx);
         g_videoSwitch.index = index;
         g_videoSwitch.initUrl = initUrl;
-        g_videoSwitch.segmentBaseUrl = segmentBaseUrl;
-        g_videoSwitch.segmentPrefix = segmentPrefix;
-        g_videoSwitch.segmentSuffix = segmentSuffix;
+        g_videoSwitch.segmentUrls = std::move(urls);
         g_videoSwitch.keepsBuffer = keepsBuffer != 0;
         g_videoSwitchKeepsBuffer.store(keepsBuffer != 0, std::memory_order_release);
     }

@@ -7,7 +7,7 @@ sealed partial class PlaybackSession : IDisposable
 	readonly IReadOnlyList<DashTrack> audioTracks;
 	readonly AdaptiveVideoQuality videoQuality;
 
-	PlaybackSession(SegmentProxy proxy, PlayReadyOpenRequest openRequest, IReadOnlyList<DashTrack> audioTracks, TimeSpan duration, int firstNumber, int lastNumber)
+	PlaybackSession(SegmentProxy proxy, PlayReadyOpenRequest openRequest, IReadOnlyList<DashTrack> audioTracks, TimeSpan duration)
 	{
 		Proxy = proxy;
 		this.openRequest = openRequest;
@@ -15,8 +15,6 @@ sealed partial class PlaybackSession : IDisposable
 		videoQuality = new AdaptiveVideoQuality(openRequest.VideoTracks);
 		Player = Open(openRequest with { AudioTrack = audioTracks.FirstOrDefault() });
 		Duration = duration;
-		FirstNumber = firstNumber;
-		LastNumber = lastNumber;
 	}
 
 	public SegmentProxy Proxy { get; }
@@ -25,11 +23,11 @@ sealed partial class PlaybackSession : IDisposable
 
 	public TimeSpan Duration { get; }
 
-	public int FirstNumber { get; }
+	public DashTrack Video => openRequest.VideoTracks[0];
 
-	public int LastNumber { get; }
+	public DashTrack Audio => audioTracks[0];
 
-	public double SegmentDurationMs => Duration.TotalMilliseconds / (LastNumber - FirstNumber + 1);
+	public double SegmentDurationMs => Duration.TotalMilliseconds / Video.SegmentCount;
 
 	public TimeSpan Position => Player.TryGetSnapshot(out var snapshot) ? TimeSpan.FromMilliseconds(snapshot.PositionMs) : TimeSpan.Zero;
 
@@ -37,23 +35,36 @@ sealed partial class PlaybackSession : IDisposable
 	{
 		using var http = new HttpClient();
 		var manifest = await DashManifest.LoadAsync(new Uri(proxy.BaseUrl + "manifest.mpd"), http, CancellationToken.None);
-		var segmentCount = segmentLimit ?? manifest.VideoTracks[0].SegmentCount;
+		var videoTracks = manifest.VideoTracks;
+		var audioTracks = manifest.AudioTracks;
+		if (segmentLimit is int count)
+		{
+			var end = videoTracks[0].SegmentStarts[count];
+			videoTracks = [.. videoTracks.Select(t => TakeSegmentsBefore(t, end))];
+			audioTracks = [.. audioTracks.Select(t => TakeSegmentsBefore(t, end))];
+		}
+
 		var duration = segmentLimit is int limit
 			? TimeSpan.FromMilliseconds(manifest.Duration.TotalMilliseconds / manifest.VideoTracks[0].SegmentCount * limit)
 			: manifest.Duration;
 
 		var openRequest = new PlayReadyOpenRequest
 		{
-			VideoTracks = manifest.VideoTracks,
-			VideoTrackIndex = opensBestQuality ? manifest.VideoTracks.Count - 1 : 0,
-			SegmentCount = segmentCount,
+			VideoTracks = videoTracks,
+			VideoTrackIndex = opensBestQuality ? videoTracks.Count - 1 : 0,
 			Duration = duration,
 			LicenseServerUrl = proxy.Vector.LicenseServerUrl,
 			LicenseRequestHeaders = proxy.Vector.LicenseRequestHeaders.ToDictionary(),
 		};
 
-		Console.WriteLine($"  manifest: {duration.TotalSeconds:F2} s, {segmentCount} segments, video {manifest.VideoTracks[0].SegmentPrefix}*, audio {string.Join(", ", manifest.AudioTracks.Select(t => t.SegmentPrefix + "*"))}");
-		return new PlaybackSession(proxy, openRequest, manifest.AudioTracks, duration, manifest.VideoTracks[0].StartNumber, manifest.VideoTracks[0].StartNumber + segmentCount - 1);
+		Console.WriteLine($"  manifest: {duration.TotalSeconds:F2} s, {videoTracks.Count} qualities of {videoTracks[0].SegmentCount} segments, audio {string.Join(", ", audioTracks.Select(t => $"{t.Label} of {t.SegmentCount}"))}");
+		return new PlaybackSession(proxy, openRequest, audioTracks, duration);
+	}
+
+	static DashTrack TakeSegmentsBefore(DashTrack track, TimeSpan end)
+	{
+		var count = track.SegmentStarts.Count(start => start < end);
+		return track with { SegmentTimes = track.SegmentTimes[..count], SegmentStarts = track.SegmentStarts[..count], SegmentsEnd = end };
 	}
 
 	static PlayReadyNativePlayer Open(PlayReadyOpenRequest openRequest)
@@ -220,11 +231,15 @@ sealed partial class PlaybackSession : IDisposable
 	public int GetHighestFetchedNumber(string track) =>
 		Proxy.GetSegmentEvents().Where(e => e.Track == track && e.Kind is SegmentEventKind.Done).Select(e => e.Number).DefaultIfEmpty(-1).Max();
 
+	public static int GetLastNumber(DashTrack track) => track.StartNumber + track.SegmentCount - 1;
+
 	public void AssertLastSegmentsWereFetched()
 	{
 		var fetched = Proxy.GetSegmentEvents().Where(e => e.Kind is SegmentEventKind.Done).ToList();
-		AssertTrue(fetched.Any(e => e.Track is "video" && e.Number == LastNumber), $"the last video segment ({LastNumber}) was never fetched");
-		AssertTrue(fetched.Any(e => e.Track is "audio" && e.Number == LastNumber), $"the last audio segment ({LastNumber}) was never fetched: the end of the media played without audio");
+		var lastVideoNumber = GetLastNumber(Video);
+		var lastAudioNumber = GetLastNumber(Audio);
+		AssertTrue(fetched.Any(e => e.Track is "video" && e.Number == lastVideoNumber), $"the last video segment ({lastVideoNumber}) was never fetched");
+		AssertTrue(fetched.Any(e => e.Track is "audio" && e.Number == lastAudioNumber), $"the last audio segment ({lastAudioNumber}) was never fetched: the end of the media played without audio");
 	}
 
 	public void PrintState()

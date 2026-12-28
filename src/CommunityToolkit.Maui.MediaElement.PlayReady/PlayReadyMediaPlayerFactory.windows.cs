@@ -56,7 +56,6 @@ sealed class PlayReadyMediaPlayerFactory : IProtectedMediaPlayerFactory
 		var openRequest = new PlayReadyOpenRequest
 		{
 			VideoTracks = manifest.VideoTracks,
-			SegmentCount = manifest.VideoTracks[0].SegmentCount,
 			Duration = manifest.Duration,
 			LicenseServerUrl = licenseServerUrl,
 			// A copy: the license is requested on a native thread while the app may change its configuration

@@ -20,14 +20,11 @@ enum PlayReadyNativeState
 /// segment addressing (see <see cref="DashManifest"/>) plus the license server the license challenge is POSTed to.</summary>
 sealed record PlayReadyOpenRequest
 {
-	/// <summary>The qualities of the video, in ascending order, with the same segments.</summary>
+	/// <summary>The qualities of the video, in ascending order, whose segments start at the same times.</summary>
 	public required IReadOnlyList<DashTrack> VideoTracks { get; init; }
 
 	/// <summary>Which of <see cref="VideoTracks"/> opens.</summary>
 	public int VideoTrackIndex { get; init; }
-
-	/// <summary>The number of segments to play: all of them, unless a test plays less.</summary>
-	public required int SegmentCount { get; init; }
 
 	/// <summary>The presentation duration from the manifest, <see cref="TimeSpan.Zero"/> when it has none.</summary>
 	public TimeSpan Duration { get; init; }
@@ -169,18 +166,11 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 	{
 		var openRequest = request ?? throw new InvalidOperationException($"{nameof(RunNative)} started without a request.");
 
-		var video = openRequest.VideoTracks[openRequest.VideoTrackIndex];
 		var bestVideo = openRequest.VideoTracks[^1];
-		var initUrl = Marshal.StringToHGlobalUni(video.InitUrl.ToString());
-		var segBase = Marshal.StringToHGlobalUni(video.SegmentBaseUrl);
-		var segPrefix = Marshal.StringToHGlobalUni(video.SegmentPrefix);
-		var segSuffix = Marshal.StringToHGlobalUni(video.SegmentSuffix);
+		var videoTrack = AllocateNativeTrack(openRequest.VideoTracks[openRequest.VideoTrackIndex]);
+		var audioTrack = AllocateNativeTrack(openRequest.AudioTrack);
 		var licUrl = Marshal.StringToHGlobalUni(openRequest.LicenseServerUrl.AbsoluteUri);
 		var headers = Marshal.StringToHGlobalUni(FormatHeaderLines(openRequest.SegmentRequestHeaders));
-		var audioInit = Marshal.StringToHGlobalUni(openRequest.AudioTrack?.InitUrl.ToString());
-		var audioBase = Marshal.StringToHGlobalUni(openRequest.AudioTrack?.SegmentBaseUrl);
-		var audioPrefix = Marshal.StringToHGlobalUni(openRequest.AudioTrack?.SegmentPrefix);
-		var audioSuffix = Marshal.StringToHGlobalUni(openRequest.AudioTrack?.SegmentSuffix);
 
 		var self = GCHandle.Alloc(this);
 		try
@@ -189,21 +179,12 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 			{
 				StructSize = (uint)sizeof(NativeOpenDesc),
 				Mode = 0,
-				InitUrl = initUrl,
-				SegmentBaseUrl = segBase,
-				SegmentPrefix = segPrefix,
-				SegmentSuffix = segSuffix,
-				StartNumber = video.StartNumber,
-				SegmentCount = openRequest.SegmentCount,
+				VideoTrack = videoTrack,
+				AudioTrack = audioTrack,
 				Pssh = 0,
 				PsshLen = 0,
 				HttpHeaders = headers,
 				LicenseServerUrl = licUrl,
-				SegmentStride = 1,
-				AudioInitUrl = audioInit,
-				AudioSegmentBaseUrl = audioBase,
-				AudioSegmentPrefix = audioPrefix,
-				AudioSegmentSuffix = audioSuffix,
 				DurationMs = (long)openRequest.Duration.TotalMilliseconds,
 				SessionId = sessionId,
 				VideoTrackIndex = openRequest.VideoTrackIndex,
@@ -247,18 +228,41 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 				self.Free();
 			}
 
-			Marshal.FreeHGlobal(initUrl);
-			Marshal.FreeHGlobal(segBase);
-			Marshal.FreeHGlobal(segPrefix);
-			Marshal.FreeHGlobal(segSuffix);
+			FreeNativeTrack(videoTrack);
+			FreeNativeTrack(audioTrack);
 			Marshal.FreeHGlobal(licUrl);
 			Marshal.FreeHGlobal(headers);
-			Marshal.FreeHGlobal(audioInit);
-			Marshal.FreeHGlobal(audioBase);
-			Marshal.FreeHGlobal(audioPrefix);
-			Marshal.FreeHGlobal(audioSuffix);
 		}
 	}
+
+	static NativeTrack AllocateNativeTrack(DashTrack? track)
+	{
+		if (track is null)
+		{
+			return default;
+		}
+
+		long[] segmentBoundaries = [.. track.SegmentStarts.Select(start => start.Ticks), track.SegmentsEnd.Ticks];
+		var nativeBoundaries = Marshal.AllocHGlobal(segmentBoundaries.Length * sizeof(long));
+		Marshal.Copy(segmentBoundaries, 0, nativeBoundaries, segmentBoundaries.Length);
+		return new NativeTrack
+		{
+			InitUrl = Marshal.StringToHGlobalUni(track.InitUrl.AbsoluteUri),
+			SegmentUrls = Marshal.StringToHGlobalUni(FormatSegmentUrlLines(track)),
+			SegmentBoundaries = nativeBoundaries,
+			SegmentCount = track.SegmentCount,
+		};
+	}
+
+	static void FreeNativeTrack(NativeTrack track)
+	{
+		Marshal.FreeHGlobal(track.InitUrl);
+		Marshal.FreeHGlobal(track.SegmentUrls);
+		Marshal.FreeHGlobal(track.SegmentBoundaries);
+	}
+
+	static string FormatSegmentUrlLines(DashTrack track) =>
+		string.Join('\n', Enumerable.Range(0, track.SegmentCount).Select(index => track.GetSegmentUrl(index).AbsoluteUri));
 
 	/// <summary>Native→managed license bridge. Invoked by the CDM on an MF worker thread with the challenge; POSTs it
 	/// to the license server and hands the response back through <paramref name="deliver"/>. Returns 0 on success, a
@@ -421,7 +425,7 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 	{
 		var openRequest = request ?? throw new InvalidOperationException("The player has not started.");
 		var track = openRequest.VideoTracks[index];
-		return Native.CtmPlayReadySelectVideoRepresentation(index, track.InitUrl.ToString(), track.SegmentBaseUrl, track.SegmentPrefix, track.SegmentSuffix, keepsBuffer ? 1 : 0);
+		return Native.CtmPlayReadySelectVideoRepresentation(index, track.InitUrl.AbsoluteUri, FormatSegmentUrlLines(track), keepsBuffer ? 1 : 0);
 	}
 
 	/// <summary>Reads what <see cref="VideoQualitySelector"/> needs, under the same conditions as <see cref="TryGetSnapshot"/>.</summary>
@@ -487,6 +491,17 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 		}
 	}
 
+	/// <summary>Blittable mirror of the native <c>CtmPlayReadyTrack</c>: the URLs in one string, one on each line, and the start of each segment
+	/// followed by the end of the last one, in units of 100 ns.</summary>
+	[StructLayout(LayoutKind.Sequential)]
+	struct NativeTrack
+	{
+		public nint InitUrl;
+		public nint SegmentUrls;
+		public nint SegmentBoundaries;
+		public int SegmentCount;
+	}
+
 	/// <summary>Blittable mirror of the native <c>CtmPlayReadyOpenDesc</c> (pointer fields are hand-marshaled to
 	/// HGlobal so the whole struct stays blittable for <c>LibraryImport</c>). Layout must match the native struct in
 	/// <c>Native/PlayReadyNative/PlayReadyNative.cpp</c> field-for-field. <see cref="PersistentLicense"/> is left at 0: the native side then
@@ -496,21 +511,12 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 	{
 		public uint StructSize;
 		public int Mode;
-		public nint InitUrl;
-		public nint SegmentBaseUrl;
-		public nint SegmentPrefix;
-		public nint SegmentSuffix;
-		public int StartNumber;
-		public int SegmentCount;
+		public NativeTrack VideoTrack;
+		public NativeTrack AudioTrack;
 		public nint Pssh;
 		public int PsshLen;
 		public nint HttpHeaders;
 		public nint LicenseServerUrl;
-		public int SegmentStride;
-		public nint AudioInitUrl;
-		public nint AudioSegmentBaseUrl;
-		public nint AudioSegmentPrefix;
-		public nint AudioSegmentSuffix;
 		public int PersistentLicense;
 		public long DurationMs;
 		public ulong SessionId;
@@ -531,7 +537,7 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 		internal static partial int CtmPlayReadyGetSnapshotV2(out PlayReadyNativeQualitySnapshot value, uint size);
 
 		[LibraryImport(nativeLibraryName, StringMarshalling = StringMarshalling.Utf16)]
-		internal static partial ulong CtmPlayReadySelectVideoRepresentation(int index, string initUrl, string segmentBaseUrl, string segmentPrefix, string segmentSuffix, int keepsBuffer);
+		internal static partial ulong CtmPlayReadySelectVideoRepresentation(int index, string initUrl, string segmentUrls, int keepsBuffer);
 
 		[LibraryImport(nativeLibraryName)]
 		internal static partial ulong CtmPlayReadyPlay();
