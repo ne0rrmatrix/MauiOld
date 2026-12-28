@@ -244,6 +244,10 @@ jobs:
                 if: ${{ runner.os == 'Windows' }}
                 run: pwsh ./src/CommunityToolkit.Maui.MediaElement.PlayReady.NativeTests/run.ps1
 
+            -   name: Fuzz the PlayReady native parser
+                if: ${{ runner.os == 'Windows' && runner.arch == 'X64' }}
+                run: pwsh ./src/CommunityToolkit.Maui.MediaElement.PlayReady.NativeTests/run.ps1 -FuzzSeconds 60
+
             # Servicing releases change behavior: dotnet/maui#38063 (11.0.10) broke three TouchBehavior unit tests that passed on 11.0.0,
             # and only the device tests caught it. Tag builds skip this run, as they skip the device tests: a new .NET MAUI release must not block one.
             -   name: Run the UnitTests against the latest .NET MAUI release

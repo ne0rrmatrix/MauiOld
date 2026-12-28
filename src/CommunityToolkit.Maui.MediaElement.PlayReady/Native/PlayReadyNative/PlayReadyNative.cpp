@@ -816,6 +816,9 @@ static WWH::HttpClient& SessionHttpClient()
     return *client;
 }
 
+// Far above a segment of 4K video: a response without an end must not exhaust the app's memory
+static constexpr uint64_t kMaxDownloadBytes = 256ULL * 1024 * 1024;
+
 // Synchronous HTTP GET -> bytes. `mediaSegment` counts the transfer in the adaptive-bitrate telemetry (body bytes and
 // body transfer time only: connect, TLS and time-to-first-byte are round-trip time, not throughput). `cancel`, when
 // supplied, is polled while the request is in flight so a seek or a shutdown does not wait out a whole segment.
@@ -855,14 +858,21 @@ static std::vector<uint8_t> HttpGetBytes(const std::wstring& url, int& status, c
         status = (int)resp.StatusCode();
 
         const uint64_t bodyStartMs = GetTickCount64();
+        // Shared: a cancelled read can still report its progress after this function has returned
+        auto receivedBytes = std::make_shared<std::atomic<uint64_t>>(0);
         auto readOp = resp.Content().ReadAsBufferAsync();
-        if (cancel)
+        readOp.Progress([receivedBytes](auto&&, uint64_t bytes) { receivedBytes->store(bytes, std::memory_order_relaxed); });
+        while (readOp.Status() == winrt::Windows::Foundation::AsyncStatus::Started)
         {
-            while (readOp.Status() == winrt::Windows::Foundation::AsyncStatus::Started)
+            if (cancel && cancel()) { readOp.Cancel(); status = -1; return {}; }
+            if (receivedBytes->load(std::memory_order_relaxed) > kMaxDownloadBytes)
             {
-                if (cancel()) { readOp.Cancel(); status = -1; return {}; }
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                readOp.Cancel();
+                LogLine("[http] a download was stopped at " + std::to_string(kMaxDownloadBytes >> 20) + " MB");
+                status = -(int)ERROR_FILE_TOO_LARGE;
+                return {};
             }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         auto buf = readOp.get();
         const uint64_t transferMs = GetTickCount64() - bodyStartMs;
@@ -1160,7 +1170,7 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
         // The audio stream, and the one the feeder still feeds: null once the audio ended or failed
         auto audioTrack = source->m_streams.size() > 1 ? source->m_streams[1] : nullptr;
         auto audioStream = audioTrack;
-        feeder = std::thread([=, &feedStop]() mutable
+        auto feed = [=, &feedStop]() mutable
         {
             int hrInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
             uint64_t vTicks = decodeTicks, aTicks = audioDecodeTicks;
@@ -1493,6 +1503,16 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
             videoStream->MarkComplete();
             if (audioStream) audioStream->MarkComplete();
             if (SUCCEEDED(hrInit)) CoUninitialize();
+        };
+        feeder = std::thread([feed]() mutable
+        {
+            // An exception that leaves a thread ends the app's process
+            try { feed(); }
+            catch (std::exception const& e)
+            {
+                LogLine(std::string("[cenc-feed] failed: ") + e.what());
+                SurfaceSessionError(E_OUTOFMEMORY);
+            }
         });
     }
 
@@ -1770,7 +1790,11 @@ extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyRunEx(const wchar_t* 
     // The CDM keeps its PlayReady state under the caller's data directory.
     std::wstring storePath = root + L"\\PRStore";
     CreateDirectoryW(storePath.c_str(), nullptr);
-    bool ok = RunCustomSourceAttempt(storePath);
+    bool ok = false;
+    // An exception must not leave this export: its caller is managed code, and the app would end
+    try { ok = RunCustomSourceAttempt(storePath); }
+    catch (winrt::hresult_error const& e) { LogLine("[playready] failed hr=" + HrText(e.code().value)); SurfaceSessionError(e.code().value); }
+    catch (std::exception const& e) { LogLine(std::string("[playready] failed: ") + e.what()); SurfaceSessionError(E_OUTOFMEMORY); }
 
     // The managed callback must not be invoked after this call returns (the managed context is freed then): no license
     // request starts from here on, and the ones in flight are waited for. The player cancels its request when it stops

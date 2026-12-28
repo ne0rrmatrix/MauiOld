@@ -32,6 +32,13 @@
 // ════════════════════════════════════════════════════════════════════════════════════════════════════════════════
 namespace cenc {
 
+// Media from the network must not exhaust the app's memory: a sample costs far more memory than the one byte it can have in
+// a segment, and a keyframe gets a copy of the parameter sets. Real segments stay far below these limits.
+static constexpr uint32_t kMaxSamplesPerSegment = 100'000;
+static constexpr size_t kMaxParameterSetBytesPerSegment = 16 * 1024 * 1024;
+// Times are added, compared and scaled as signed and unsigned 64-bit numbers
+static constexpr uint64_t kMaxMediaTicks = 1ULL << 62;
+
 static inline uint32_t rd32(const uint8_t* p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
 static inline uint16_t rd16(const uint8_t* p) { return (uint16_t)(((uint16_t)p[0] << 8) | p[1]); }
 static inline uint64_t rd64(const uint8_t* p) { return ((uint64_t)rd32(p) << 32) | rd32(p + 4); }
@@ -323,7 +330,7 @@ static bool ParseInit(const std::vector<uint8_t>& data, InitInfo& info)
             for (uint32_t e = 0; e < entries && (size_t)(entry - elst.payload) + entrySize <= elst.payloadLen; e++, entry += entrySize)
             {
                 const int64_t mediaTime = v == 1 ? (int64_t)rd64(entry + 8) : (int64_t)(int32_t)rd32(entry + 4);
-                if (mediaTime < 0) continue;
+                if (mediaTime < 0 || (uint64_t)mediaTime > kMaxMediaTicks) continue;
                 info.editMediaTime = mediaTime;
                 break;
             }
@@ -365,6 +372,13 @@ static bool ParseInit(const std::vector<uint8_t>& data, InitInfo& info)
         LogLine(std::string("[cenc] ") + (info.kind == TrackKind::Video ? "video" : "audio") + " edit list starts at media time " +
                 std::to_string(info.editMediaTime) + "/" + std::to_string(info.timescale));
     if (ok && info.kind == TrackKind::Video) ExtractSpsPps(info.avcC, info);
+    // Windows' decryptor is given the IVs as they are, and CENC has IVs of 8 and 16 bytes only (ISO/IEC 23001-7)
+    const size_t ivSize = info.perSampleIvSize != 0 ? info.perSampleIvSize : info.constIv.size();
+    if (ok && info.encrypted && ivSize != 8 && ivSize != 16)
+    {
+        LogLine("[cenc] unusable IV size " + std::to_string(ivSize));
+        ok = false;
+    }
     if (info.timescale == 0) info.timescale = info.kind == TrackKind::Audio ? 48000 : 90000;
     return ok;
 }
@@ -458,8 +472,13 @@ static int ParseSegment(const std::vector<uint8_t>& seg, const InitInfo& info, s
     Box tfdt;
     if (FindBox(traf.payload, traf.payloadLen, fourcc("tfdt"), tfdt) && tfdt.payloadLen >= 8)
     {
-        if (tfdt.payload[0] == 1) { if (tfdt.payloadLen >= 12) runningDecodeTicks = rd64(tfdt.payload + 4); }
-        else runningDecodeTicks = rd32(tfdt.payload + 4);
+        if (tfdt.payload[0] != 1) runningDecodeTicks = rd32(tfdt.payload + 4);
+        else if (tfdt.payloadLen >= 12)
+        {
+            const uint64_t decodeTime = rd64(tfdt.payload + 4);
+            if (decodeTime > kMaxMediaTicks) return 0;
+            runningDecodeTicks = decodeTime;
+        }
     }
 
     // trun — per-sample sizes/durations/flags/composition offsets.
@@ -473,7 +492,7 @@ static int ParseSegment(const std::vector<uint8_t>& seg, const InitInfo& info, s
                         ((trFlags & 0x000400) ? 4 : 0) + ((trFlags & 0x000800) ? 4 : 0);
     if (trun.payloadLen < trunHeader || (uint64_t)sampleCount * recordSize > trun.payloadLen - trunHeader) return 0;
     // Without per-sample fields nothing above limits the count; the sample loop stops at an empty sample, so each one has at least one byte
-    if (sampleCount > seg.size()) return 0;
+    if (sampleCount > seg.size() || sampleCount > kMaxSamplesPerSegment) return 0;
     const uint8_t* tp = trun.payload + 8;
     int32_t dataOffset = 0; bool haveDataOffset = false;
     if (trFlags & 0x000001) { dataOffset = (int32_t)rd32(tp); tp += 4; haveDataOffset = true; }
@@ -519,6 +538,7 @@ static int ParseSegment(const std::vector<uint8_t>& seg, const InitInfo& info, s
     size_t cursor = (size_t)start;
 
     int produced = 0;
+    size_t parameterSetBytes = 0;
     for (uint32_t i = 0; i < sampleCount; i++)
     {
         uint32_t sz = defSampleSize, dur = defSampleDur, flags = defSampleFlags;
@@ -563,6 +583,16 @@ static int ParseSegment(const std::vector<uint8_t>& seg, const InitInfo& info, s
         s.iv = std::move(iv);
         if (i < senc.size()) s.subsamples = senc[i].subs;
 
+        // Windows' decryptor is given this map as it is: it must not describe bytes past the sample
+        uint64_t mappedBytes = 0;
+        for (auto const& ss : s.subsamples) mappedBytes += (uint64_t)ss.clearBytes + ss.encBytes;
+        if (mappedBytes > sz)
+        {
+            LogLine("[cenc] the encryption map of sample " + std::to_string(i) + " describes " + std::to_string(mappedBytes) +
+                    " of " + std::to_string(sz) + " bytes");
+            break;
+        }
+
         // ── AVC-ONLY transforms. An AAC access unit is already exactly what the decoder wants: no length prefixes to
         // rewrite and no parameter sets to prepend (its configuration travels out-of-band in the media type's
         // AudioSpecificConfig). Running either transform over audio would corrupt the payload AND desynchronise the CENC
@@ -596,6 +626,8 @@ static int ParseSegment(const std::vector<uint8_t>& seg, const InitInfo& info, s
         // mapping still describes the same ciphertext (gecko AnnexB::ConvertAVCCSampleToAnnexB, aAddSPS).
         if (s.keyframe && !info.spspps.empty())
         {
+            parameterSetBytes += info.spspps.size();
+            if (parameterSetBytes > kMaxParameterSetBytesPerSegment) break;
             s.data.insert(s.data.begin(), info.spspps.begin(), info.spspps.end());
             if (s.encrypted)
             {

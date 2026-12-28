@@ -2,128 +2,13 @@
 // segments built byte by byte, so they run without the network, a license or a GPU. Exit code: the number of failed tests.
 // The parser is static code that PlayReadyNative.cpp includes after the helpers and headers it uses, so the tests include that file.
 #include "PlayReadyNative.cpp"
+#include "Mp4Builder.h"
 
 #include <psapi.h>
 #include <iostream>
-#include <optional>
 
 namespace
 {
-    using Bytes = std::vector<uint8_t>;
-
-    void AppendUInt32(Bytes& bytes, uint32_t value)
-    {
-        for (int shift = 24; shift >= 0; shift -= 8)
-        {
-            bytes.push_back((uint8_t)(value >> shift));
-        }
-    }
-
-    Bytes CreateBox(const char* type, const Bytes& payload)
-    {
-        Bytes bytes;
-        AppendUInt32(bytes, (uint32_t)payload.size() + 8);
-        bytes.insert(bytes.end(), type, type + 4);
-        bytes.insert(bytes.end(), payload.begin(), payload.end());
-        return bytes;
-    }
-
-    Bytes Join(std::initializer_list<Bytes> parts)
-    {
-        Bytes bytes;
-        for (auto& part : parts)
-        {
-            bytes.insert(bytes.end(), part.begin(), part.end());
-        }
-        return bytes;
-    }
-
-    Bytes CreateUInt32s(std::initializer_list<uint32_t> values, size_t paddedSize = 0)
-    {
-        Bytes bytes;
-        for (auto value : values)
-        {
-            AppendUInt32(bytes, value);
-        }
-        if (bytes.size() < paddedSize)
-        {
-            bytes.resize(paddedSize, 0);
-        }
-        return bytes;
-    }
-
-    constexpr uint32_t defaultBaseIsMoof = 0x020000;
-    constexpr uint32_t tfhdHasBaseDataOffset = 0x000001;
-    constexpr uint32_t tfhdHasDuration = 0x000008;
-    constexpr uint32_t tfhdHasSize = 0x000010;
-    constexpr uint32_t tfhdHasFlags = 0x000020;
-    constexpr uint32_t trunHasDurations = 0x000100;
-    constexpr uint32_t trunHasSizes = 0x000200;
-    constexpr uint32_t trunHasFlags = 0x000400;
-    constexpr uint32_t trunHasCompositionOffsets = 0x000800;
-    constexpr uint32_t sampleIsNotSync = 0x00010000;
-    constexpr uint32_t sencHasSubsamples = 0x000002;
-
-    Bytes CreateTfhd(uint32_t flags, std::initializer_list<uint32_t> fields = {})
-    {
-        auto payload = CreateUInt32s({ flags, 1 });
-        auto fieldBytes = CreateUInt32s(fields);
-        payload.insert(payload.end(), fieldBytes.begin(), fieldBytes.end());
-        return CreateBox("tfhd", payload);
-    }
-
-    // A moof with one traf, then the mdat. The trun's data offset points at the mdat's payload unless dataOffset gives another.
-    // sampleFields are the trun's fields after its data offset, for each sample in turn.
-    Bytes CreateFragment(const Bytes& boxesBeforeTrun, uint32_t trunFlags, uint32_t sampleCount, std::initializer_list<uint32_t> sampleFields,
-        const Bytes& mdatPayload, const Bytes& boxesAfterTrun = {}, std::optional<int32_t> dataOffset = std::nullopt)
-    {
-        auto createMoof = [&](uint32_t offset) {
-            auto trun = CreateUInt32s({ trunFlags | 0x000001, sampleCount, offset });
-            auto fields = CreateUInt32s(sampleFields);
-            trun.insert(trun.end(), fields.begin(), fields.end());
-            return CreateBox("moof", CreateBox("traf", Join({ boxesBeforeTrun, CreateBox("trun", trun), boxesAfterTrun })));
-        };
-        auto mdatPayloadOffset = (uint32_t)createMoof(0).size() + 8;
-        auto offset = dataOffset.has_value() ? (uint32_t)*dataOffset : mdatPayloadOffset;
-        return Join({ createMoof(offset), CreateBox("mdat", mdatPayload) });
-    }
-
-    // An init segment with one track: its tkhd, an empty mdia and the trak's other boxes, then the moov's other boxes
-    Bytes CreateInit(const Bytes& tkhd, const Bytes& trakBoxes, const Bytes& moovBoxes)
-    {
-        auto trak = CreateBox("trak", Join({ tkhd, CreateBox("mdia", {}), trakBoxes }));
-        return CreateBox("moov", Join({ trak, moovBoxes }));
-    }
-
-    // version 0: version/flags, creation time, modification time, track_ID, then fields the parser does not read
-    Bytes CreateTkhdVersion0(uint32_t trackId) { return CreateBox("tkhd", CreateUInt32s({ 0, 0, 0, trackId }, 84)); }
-
-    // version 1: 64-bit creation and modification times before the track_ID
-    Bytes CreateTkhdVersion1(uint32_t trackId) { return CreateBox("tkhd", CreateUInt32s({ 0x01000000, 0, 0, 0, 0, trackId }, 96)); }
-
-    Bytes CreateTrex(uint32_t trackId, uint32_t duration, uint32_t size, uint32_t flags)
-    {
-        return CreateBox("trex", CreateUInt32s({ 0, trackId, 1, duration, size, flags }));
-    }
-
-    cenc::InitInfo CreateAudioTrack()
-    {
-        cenc::InitInfo info;
-        info.kind = cenc::TrackKind::Audio;
-        info.timescale = 48000;
-        info.perSampleIvSize = 0;
-        return info;
-    }
-
-    cenc::InitInfo CreateVideoTrack()
-    {
-        cenc::InitInfo info;
-        info.kind = cenc::TrackKind::Video;
-        info.timescale = 90000;
-        info.perSampleIvSize = 0;
-        return info;
-    }
-
     struct ParsedSegment
     {
         int sampleCount = 0;
@@ -499,6 +384,99 @@ namespace
         ExpectEqual(0, parsed.samples.size(), "samples");
     }
 
+    void MoreSamplesThanARealSegmentHasRejectsTheSegment()
+    {
+        // Arrange
+        const uint32_t sampleCount = cenc::kMaxSamplesPerSegment + 1;
+        auto segment = CreateFragment(CreateTfhd(defaultBaseIsMoof | tfhdHasDuration | tfhdHasSize, { 1024, 1 }), 0, sampleCount, {}, Bytes(sampleCount, 0x55));
+
+        // Act
+        auto parsed = ParseSegment(segment, CreateAudioTrack());
+
+        // Assert
+        ExpectEqual(0, parsed.samples.size(), "samples");
+    }
+
+    void ParameterSetsCopiedIntoEveryKeyframeStayWithinTheirLimit()
+    {
+        // Arrange
+        constexpr uint32_t sampleCount = 1000;
+        auto info = CreateVideoTrack();
+        info.spspps = Bytes(1024 * 1024, 0x67);
+        Bytes nals;
+        for (uint32_t i = 0; i < sampleCount; i++)
+        {
+            nals.insert(nals.end(), { 0, 0, 0, 1, 0x65 });
+        }
+        auto segment = CreateFragment(CreateTfhd(defaultBaseIsMoof | tfhdHasDuration | tfhdHasSize, { 1, 5 }), 0, sampleCount, {}, nals);
+
+        // Act
+        auto parsed = ParseSegment(segment, info);
+
+        // Assert
+        ExpectEqual(cenc::kMaxParameterSetBytesPerSegment / info.spspps.size(), parsed.samples.size(), "samples");
+    }
+
+    void AnEncryptionMapPastTheSampleEndsTheSegmentBeforeIt()
+    {
+        // Arrange
+        auto info = CreateAudioTrack();
+        info.encrypted = true;
+        info.perSampleIvSize = 8;
+        // Two entries, each an 8-byte IV and one subsample: 0 clear and 4 encrypted bytes, then 0 clear and 5 encrypted ones
+        Bytes firstEntry = { 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 0, 0, 0, 0, 0, 4 };
+        Bytes secondEntry = { 1, 2, 3, 4, 5, 6, 7, 9, 0, 1, 0, 0, 0, 0, 0, 5 };
+        auto senc = CreateBox("senc", Join({ CreateUInt32s({ sencHasSubsamples, 2 }), firstEntry, secondEntry }));
+        auto segment = CreateFragment(CreateTfhd(defaultBaseIsMoof | tfhdHasDuration, { 1024 }), trunHasSizes, 2, { 4, 4 }, Bytes(8, 0x55), senc);
+
+        // Act
+        auto parsed = ParseSegment(segment, info);
+
+        // Assert
+        ExpectEqual(1, parsed.samples.size(), "samples");
+    }
+
+    void ADecodeTimeThatWouldOverflowRejectsTheSegment()
+    {
+        // Arrange
+        auto tfdt = CreateBox("tfdt", CreateUInt32s({ 0x01000000, 0xFFFFFFFF, 0xFFFFFFFF }));
+        auto segment = CreateFragment(Join({ CreateTfhd(defaultBaseIsMoof | tfhdHasDuration, { 1024 }), tfdt }), trunHasSizes, 1, { 1 }, { 9 });
+
+        // Act
+        auto parsed = ParseSegment(segment, CreateAudioTrack(), 500);
+
+        // Assert
+        ExpectEqual(0, parsed.samples.size(), "samples");
+        ExpectEqual(500, parsed.nextDecodeTicks, "next segment's decode time");
+    }
+
+    void ParseInitAcceptsAnEncryptedTrackWithAnIvSizeOfCenc()
+    {
+        // Arrange
+        auto init = CreateEncryptedAudioInit(8);
+        cenc::InitInfo info;
+
+        // Act
+        auto isUsable = cenc::ParseInit(init, info);
+
+        // Assert
+        ExpectTrue(isUsable, "the init segment is usable");
+        ExpectEqual(8, info.perSampleIvSize, "IV size");
+    }
+
+    void ParseInitRejectsAnEncryptedTrackWithAnotherIvSize()
+    {
+        // Arrange
+        auto init = CreateEncryptedAudioInit(255);
+        cenc::InitInfo info;
+
+        // Act
+        auto isUsable = cenc::ParseInit(init, info);
+
+        // Assert
+        ExpectTrue(!isUsable, "the init segment is not usable");
+    }
+
     struct Test
     {
         const char* name;
@@ -526,6 +504,12 @@ namespace
         { "ASencCountPastTheSamplesAllocatesNothingForIt", ASencCountPastTheSamplesAllocatesNothingForIt },
         { "ABaseDataOffsetPastTheSegmentRejectsIt", ABaseDataOffsetPastTheSegmentRejectsIt },
         { "ADataOffsetBeforeTheSegmentRejectsIt", ADataOffsetBeforeTheSegmentRejectsIt },
+        { "MoreSamplesThanARealSegmentHasRejectsTheSegment", MoreSamplesThanARealSegmentHasRejectsTheSegment },
+        { "ParameterSetsCopiedIntoEveryKeyframeStayWithinTheirLimit", ParameterSetsCopiedIntoEveryKeyframeStayWithinTheirLimit },
+        { "AnEncryptionMapPastTheSampleEndsTheSegmentBeforeIt", AnEncryptionMapPastTheSampleEndsTheSegmentBeforeIt },
+        { "ADecodeTimeThatWouldOverflowRejectsTheSegment", ADecodeTimeThatWouldOverflowRejectsTheSegment },
+        { "ParseInitAcceptsAnEncryptedTrackWithAnIvSizeOfCenc", ParseInitAcceptsAnEncryptedTrackWithAnIvSizeOfCenc },
+        { "ParseInitRejectsAnEncryptedTrackWithAnotherIvSize", ParseInitRejectsAnEncryptedTrackWithAnotherIvSize },
     };
 }
 
