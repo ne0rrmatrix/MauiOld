@@ -19,7 +19,7 @@ sealed class SegmentProxy : IAsyncDisposable
 {
 	const string manifestName = "manifest.mpd";
 
-	readonly HttpListener listener = new();
+	readonly HttpListener listener;
 	readonly HttpClient upstream = new() { Timeout = TimeSpan.FromSeconds(15) };
 	readonly ConcurrentDictionary<string, byte[]> cache = new(StringComparer.Ordinal);
 	readonly ConcurrentQueue<SegmentEvent> events = new();
@@ -31,10 +31,8 @@ sealed class SegmentProxy : IAsyncDisposable
 	public SegmentProxy(TestVector vector)
 	{
 		Vector = vector;
-		var port = GetFreePort();
-		BaseUrl = $"http://localhost:{port}/";
-		listener.Prefixes.Add(BaseUrl);
-		listener.Start();
+		listener = StartListener();
+		BaseUrl = listener.Prefixes.Single();
 		acceptLoopTask = AcceptLoopAsync();
 	}
 
@@ -216,6 +214,27 @@ sealed class SegmentProxy : IAsyncDisposable
 			catch (Exception ex) when (attempt < attemptCount && ex is HttpRequestException or TaskCanceledException { InnerException: TimeoutException })
 			{
 				Console.WriteLine($"  attempt {attempt} to download {url} failed: {ex.Message}");
+			}
+		}
+	}
+
+	// Another test process can take the port between the moment it is found free and the moment the listener starts on it.
+	static HttpListener StartListener()
+	{
+		const int maximumAttempts = 10;
+		for (var attempt = 1; ; attempt++)
+		{
+			// A listener that could not start is closed for good, so every attempt needs a new one
+			var listener = new HttpListener();
+			listener.Prefixes.Add($"http://localhost:{GetFreePort()}/");
+			try
+			{
+				listener.Start();
+				return listener;
+			}
+			catch (HttpListenerException ex) when (attempt < maximumAttempts)
+			{
+				Console.WriteLine($"  proxy: {ex.Message}");
 			}
 		}
 	}
