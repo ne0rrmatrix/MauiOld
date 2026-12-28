@@ -102,13 +102,18 @@ namespace
         return CreateBox("trex", CreateUInt32s({ 0, trackId, 1, duration, size, flags }));
     }
 
+    Bytes CreateSchm(const std::string& scheme)
+    {
+        return CreateBox("schm", Join({ CreateUInt32s({ 0 }), Bytes(scheme.begin(), scheme.end()), CreateUInt32s({ 0x00010000 }) }));
+    }
+
     // An init segment with an encrypted AAC track: moov/trak/mdia/minf/stbl/stsd/enca with its esds, and sinf/schi/tenc
-    Bytes CreateEncryptedAudioInit(uint8_t perSampleIvSize)
+    Bytes CreateEncryptedAudioInit(uint8_t perSampleIvSize, const std::string& scheme = "cenc")
     {
         // ES_Descriptor (3 bytes of fields) > DecoderConfigDescriptor (13 bytes of fields) > AudioSpecificConfig: AAC-LC, 48 kHz, stereo
         auto esds = CreateBox("esds", Join({ Bytes{ 0, 0, 0, 0, 0x03, 22, 0, 1, 0, 0x04, 17 }, Bytes(13, 0), Bytes{ 0x05, 2, 0x11, 0x90 } }));
         auto tenc = CreateBox("tenc", Join({ Bytes{ 0, 0, 0, 0, 0, 0, 1, perSampleIvSize }, Bytes(16, 0x42) }));
-        auto schm = CreateBox("schm", Join({ CreateUInt32s({ 0 }), Bytes{ 'c', 'e', 'n', 'c' }, CreateUInt32s({ 0x00010000 }) }));
+        auto schm = CreateSchm(scheme);
         auto sinf = CreateBox("sinf", Join({ CreateBox("frma", { 'm', 'p', '4', 'a' }), schm, CreateBox("schi", tenc) }));
         // AudioSampleEntry: 16 bytes the parser skips, 2 channels, 16 bits, 4 bytes it skips, 48000 Hz as 16.16
         auto entryFields = Join({ Bytes(16, 0), Bytes{ 0, 2, 0, 16, 0, 0, 0, 0, 0xBB, 0x80, 0, 0 } });
@@ -117,18 +122,29 @@ namespace
         return CreateBox("moov", CreateBox("trak", Join({ CreateTkhdVersion0(1), mdia })));
     }
 
-    // An init segment with an encrypted H.264 track of 640 x 360: moov/trak/mdia/minf/stbl/stsd/encv with its avcC, and sinf/schi/tenc
-    Bytes CreateEncryptedVideoInit()
+    // An init segment with an encrypted H.264 track of 640 x 360: moov/trak/mdia/minf/stbl/stsd/encv with its avcC, and sinf with `schm` and schi/tenc
+    Bytes CreateEncryptedVideoInit(const Bytes& schm, const Bytes& tenc)
     {
         // avcC: version, profile, compatibility, level, 4-byte lengths, one SPS and one PPS of 2 bytes each
         auto avcC = CreateBox("avcC", { 1, 0x42, 0, 30, 0xFF, 0xE1, 0, 2, 0x67, 0x42, 1, 0, 2, 0x68, 0xCE });
-        auto tenc = CreateBox("tenc", Join({ Bytes{ 0, 0, 0, 0, 0, 0, 1, 8 }, Bytes(16, 0x42) }));
-        auto sinf = CreateBox("sinf", Join({ CreateBox("frma", { 'a', 'v', 'c', '1' }), CreateBox("schi", tenc) }));
+        auto sinf = CreateBox("sinf", Join({ CreateBox("frma", { 'a', 'v', 'c', '1' }), schm, CreateBox("schi", tenc) }));
         // VisualSampleEntry: 24 bytes the parser skips, the width and the height, then 50 bytes it skips
         auto entryFields = Join({ Bytes(24, 0), Bytes{ 2, 0x80, 1, 0x68 }, Bytes(50, 0) });
         auto stsd = CreateBox("stsd", Join({ CreateUInt32s({ 0, 1 }), CreateBox("encv", Join({ entryFields, avcC, sinf })) }));
         auto mdia = CreateBox("mdia", Join({ CreateBox("mdhd", CreateUInt32s({ 0, 0, 0, 90000, 0, 0 })), CreateBox("minf", CreateBox("stbl", stsd)) }));
         return CreateBox("moov", CreateBox("trak", Join({ CreateTkhdVersion0(1), mdia })));
+    }
+
+    // 8-byte IVs per sample, and no box that names the scheme
+    Bytes CreateEncryptedVideoInit()
+    {
+        return CreateEncryptedVideoInit({}, CreateBox("tenc", Join({ Bytes{ 0, 0, 0, 0, 0, 0, 1, 8 }, Bytes(16, 0x42) })));
+    }
+
+    // cbcs as services use it for video: 1 encrypted block of 10, and one 16-byte IV for all samples
+    Bytes CreateCbcsVideoInit()
+    {
+        return CreateEncryptedVideoInit(CreateSchm("cbcs"), CreateBox("tenc", Join({ Bytes{ 1, 0, 0, 0, 0, 0x19, 1, 0 }, Bytes(16, 0x42), Bytes{ 16 }, Bytes(16, 0x24) })));
     }
 
     cenc::InitInfo CreateAudioTrack()

@@ -74,7 +74,7 @@ As for other media, the transport controls have a captions button when the media
 
 ## Limitations
 
-- Video must be H.264 and audio AAC, encrypted with `cenc`. Other codecs, such as HEVC or Dolby Digital Plus, and `cbcs` encryption are not supported. Media that the player cannot play raises MediaFailed with a message that says why.
+- Video must be H.264 and audio AAC, encrypted with `cenc` or `cbcs`, and the audio and the video with the same one. Other codecs, such as HEVC or Dolby Digital Plus, are not supported. When the media offers both kinds of encryption, `cenc` plays. For `cbcs` the license server must issue licenses for AES-CBC. Media that the player cannot play raises MediaFailed with a message that says why.
 - PlayReady runs in software (security level SL2000). A license server refuses a license for hardware DRM only (SL3000), and the media fails with MediaFailed.
 - An expired license, a license that the server refuses (with the reason that the server gives) and a display that the license does not allow raise MediaFailed with a message that says so. A license can require HDCP, and only a license with the play enabler for unknown outputs plays on the display of a virtual machine or a remote session. A license that expires while its media plays does not stop it: Windows does not report the expiration to the player.
 - One protected video plays at a time in a process: the native PlayReady session is process-wide, and protected media that opens stops the protected media that was playing.
@@ -83,7 +83,7 @@ As for other media, the transport controls have a captions button when the media
 - Captions must be WebVTT in fragmented MP4 segments (`wvtt`), not encrypted. TTML (`stpp`) and captions in a single `.vtt` file are not offered in the menu. Their text is shown without the position and the styles of the WebVTT cue.
 - The transport controls have no Cast button.
 - A license that the server marks as persistent is requested twice each time the media opens, because the player only learns this from the first license. The PlayReady data of the app is kept in %LOCALAPPDATA%\CommunityToolkit.Maui\PlayReady.
-- It has been tested on x64 and ARM64, also inside MediaElement, with public PlayReady test vectors of Axinom and Microsoft: persistent and non-persistent licenses, expired and refused ones, and one that requires HDCP. HDCP itself has only been tested on x64.
+- It has been tested on x64 and ARM64, also inside MediaElement, with public PlayReady test vectors of Axinom and Microsoft: `cenc` and `cbcs` encryption, persistent and non-persistent licenses, expired and refused ones, and one that requires HDCP. HDCP itself has only been tested on x64.
 
 ## Third-party notice
 

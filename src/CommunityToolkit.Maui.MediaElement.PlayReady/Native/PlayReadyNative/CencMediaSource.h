@@ -82,6 +82,10 @@ static bool FindBox(const uint8_t* data, size_t len, uint32_t type, Box& out)
 // so one InitInfo == one track and there is no multi-track-per-file case to handle.
 enum class TrackKind { Video, Audio };
 
+// The protection schemes of ISO/IEC 23001-7: cenc is AES-CTR, and cbcs AES-CBC of a part of the blocks. Unsupported is for the
+// two that hardly any service uses, cens and cbc1.
+enum class EncryptionScheme { Cenc, Cbcs, Unsupported };
+
 struct InitInfo
 {
     TrackKind kind = TrackKind::Video;
@@ -96,7 +100,7 @@ struct InitInfo
     uint32_t avgBitrate = 0;           // esds DecoderConfigDescriptor avgBitrate (bits/s), 0 when absent
     std::vector<uint8_t> asc;          // AudioSpecificConfig (esds → DecoderSpecificInfo) — AAC's real configuration
     uint64_t timescale = 90000;        // media timescale (mdhd)
-    int scheme = 0;                    // 0 = cenc (AES-CTR), 1 = cbcs (AES-CBC pattern)
+    EncryptionScheme scheme = EncryptionScheme::Cenc;
     bool encrypted = false;
     uint8_t kid[16] = {};              // tenc default_KID
     uint8_t perSampleIvSize = 8;       // tenc default_Per_Sample_IV_Size (0 => constant IV)
@@ -158,6 +162,16 @@ static void ParseTenc(const Box& tenc, InitInfo& info)
     }
 }
 
+// The scheme that a schm box names
+static EncryptionScheme ReadScheme(const Box& schm)
+{
+    if (schm.payloadLen < 8) return EncryptionScheme::Cenc;
+    const uint32_t schemeType = rd32(schm.payload + 4);   // after version and flags
+    return schemeType == fourcc("cenc") ? EncryptionScheme::Cenc
+         : schemeType == fourcc("cbcs") ? EncryptionScheme::Cbcs
+         : EncryptionScheme::Unsupported;
+}
+
 // Parse a VisualSampleEntry (encv/avc1/avc3): width/height + walk child boxes for avcC + sinf.
 static void ParseVisualSampleEntry(const Box& entry, InitInfo& info)
 {
@@ -174,11 +188,7 @@ static void ParseVisualSampleEntry(const Box& entry, InitInfo& info)
             Box frma, schm, schi, tenc;
             if (FindBox(b.payload, b.payloadLen, fourcc("frma"), frma) && frma.payloadLen >= 4)
                 info.codec4cc = rd32(frma.payload);
-            if (FindBox(b.payload, b.payloadLen, fourcc("schm"), schm) && schm.payloadLen >= 8)
-            {
-                uint32_t st = rd32(schm.payload + 4);   // scheme_type (after version/flags)
-                info.scheme = (st == fourcc("cbcs") || st == fourcc("cbc1")) ? 1 : 0;
-            }
+            if (FindBox(b.payload, b.payloadLen, fourcc("schm"), schm)) info.scheme = ReadScheme(schm);
             if (FindBox(b.payload, b.payloadLen, fourcc("schi"), schi))
                 if (FindBox(schi.payload, schi.payloadLen, fourcc("tenc"), tenc)) ParseTenc(tenc, info);
         }
@@ -248,11 +258,7 @@ static void ParseAudioSampleEntry(const Box& entry, InitInfo& info)
             Box frma, schm, schi, tenc;
             if (FindBox(b.payload, b.payloadLen, fourcc("frma"), frma) && frma.payloadLen >= 4)
                 info.codec4cc = rd32(frma.payload);
-            if (FindBox(b.payload, b.payloadLen, fourcc("schm"), schm) && schm.payloadLen >= 8)
-            {
-                uint32_t st = rd32(schm.payload + 4);
-                info.scheme = (st == fourcc("cbcs") || st == fourcc("cbc1")) ? 1 : 0;
-            }
+            if (FindBox(b.payload, b.payloadLen, fourcc("schm"), schm)) info.scheme = ReadScheme(schm);
             if (FindBox(b.payload, b.payloadLen, fourcc("schi"), schi))
                 if (FindBox(schi.payload, schi.payloadLen, fourcc("tenc"), tenc)) ParseTenc(tenc, info);
         }
@@ -1130,8 +1136,8 @@ struct CencMediaStream : winrt::implements<CencMediaStream, IMFMediaStream>
         {
             const cenc::InitInfo& format = *s.format;
             sample->SetUINT32(MFSampleExtension_Encryption_ProtectionScheme,
-                              format.scheme == 1 ? MF_SAMPLE_ENCRYPTION_PROTECTION_SCHEME_AES_CBC
-                                                 : MF_SAMPLE_ENCRYPTION_PROTECTION_SCHEME_AES_CTR);
+                              format.scheme == cenc::EncryptionScheme::Cbcs ? MF_SAMPLE_ENCRYPTION_PROTECTION_SCHEME_AES_CBC
+                                                                            : MF_SAMPLE_ENCRYPTION_PROTECTION_SCHEME_AES_CTR);
             // ISO BMFF tenc stores default_KID as a 16-byte big-endian UUID. MFSampleExtension_Content_KeyID is a
             // Windows GUID, whose Data1/Data2/Data3 fields have little-endian in-memory representation. A raw memcpy
             // asks the CDM for a different key even though the proactively licensed key reports USABLE.
@@ -1152,7 +1158,7 @@ struct CencMediaStream : winrt::implements<CencMediaStream, IMFMediaStream>
                 sample->SetBlob(MFSampleExtension_Encryption_SubSample_Mapping,
                                 (const UINT8*)map.data(), (UINT32)(map.size() * sizeof(uint32_t)));
             }
-            if (format.scheme == 1)
+            if (format.scheme == cenc::EncryptionScheme::Cbcs)
             {
                 sample->SetUINT32(MFSampleExtension_Encryption_CryptByteBlock, format.cryptByteBlock);
                 sample->SetUINT32(MFSampleExtension_Encryption_SkipByteBlock, format.skipByteBlock);
@@ -1459,7 +1465,7 @@ static std::string CencBase64(const uint8_t* data, size_t n)
 // Build a PlayReady 'pssh' box (system id 9A04F079-9840-4286-AB92-E65BE0885F95) wrapping a WRMHEADER for the given KID
 // + license URL. Fallback init data for GenerateRequest when the DASH init segment carries no pssh box. The KID in the
 // WRMHEADER VALUE is the GUID-ordered (mixed-endian) form of the big-endian tenc KID.
-static std::vector<uint8_t> BuildPlayReadyPssh(const uint8_t kidBE[16], const std::wstring& laUrl)
+static std::vector<uint8_t> BuildPlayReadyPssh(const uint8_t kidBE[16], cenc::EncryptionScheme scheme, const std::wstring& laUrl)
 {
     // tenc KID is big-endian; PlayReady KID VALUE uses GUID byte order (first 3 fields little-endian).
     uint8_t g[16];
@@ -1469,8 +1475,8 @@ static std::vector<uint8_t> BuildPlayReadyPssh(const uint8_t kidBE[16], const st
     memcpy(g + 8, kidBE + 8, 8);
     std::string kidB64 = CencBase64(g, 16);
 
-    std::wstring xml = L"<WRMHEADER xmlns=\"http://schemas.microsoft.com/DRM/2007/03/PlayReadyHeader\" version=\"4.3.0.0\">"
-                       L"<DATA><PROTECTINFO><KIDS><KID ALGID=\"AESCTR\" VALUE=\"" +
+    std::wstring xml = std::wstring(L"<WRMHEADER xmlns=\"http://schemas.microsoft.com/DRM/2007/03/PlayReadyHeader\" version=\"4.3.0.0\">")
+                       + L"<DATA><PROTECTINFO><KIDS><KID ALGID=\"" + (scheme == cenc::EncryptionScheme::Cbcs ? L"AESCBC" : L"AESCTR") + L"\" VALUE=\"" +
                        std::wstring(kidB64.begin(), kidB64.end()) + L"\"></KID></KIDS></PROTECTINFO>";
     if (!laUrl.empty())
     {

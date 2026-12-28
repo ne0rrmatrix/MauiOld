@@ -9,8 +9,12 @@ namespace CommunityToolkit.Maui.PlayReady;
 /// itself in JS — the native player has no manifest parser of its own, so this is done here in managed code.</summary>
 sealed class DashManifest
 {
+	const string encryptionSchemeUri = "urn:mpeg:dash:mp4protection:2011";
 	const string trickModeSchemeUri = "http://dashif.org/guidelines/trickmode";
 	const string emptyRemotePeriodUri = "urn:mpeg:dash:resolve-to-zero:2013";
+
+	// In the order of preference: every PlayReady license server can issue a license for cenc, but only newer ones for cbcs
+	static readonly string[] supportedEncryptionSchemes = ["cenc", "cbcs"];
 
 	static readonly XName remoteElementAttribute = XName.Get("href", "http://www.w3.org/1999/xlink");
 	static readonly XName keyIdAttribute = XName.Get("default_KID", "urn:mpeg:cenc:2013");
@@ -44,15 +48,19 @@ sealed class DashManifest
 		}
 
 		var periods = GetPeriods(root, ResolveBaseUrl(mpdUri, root, ns), ns);
-		var adaptationSets = periods.ConvertAll(p => (Period: p, Sets: p.Element.Elements(ns + "AdaptationSet").ToList()));
+		var adaptationSets = periods.ConvertAll(p =>
+		{
+			var sets = p.Element.Elements(ns + "AdaptationSet").ToList();
+			return (Period: p, Sets: sets, Video: GetVideoRepresentations(sets, ns));
+		});
 
 		// The tracks are those of the longest Period: the others are often advertisements
 		var mainIndex = periods.IndexOf(periods.MaxBy(p => p.Duration) ?? periods[0]);
 
 		return new DashManifest
 		{
-			VideoTracks = JoinVideoTracks(adaptationSets.ConvertAll(p => BuildVideoTracks(GetVideoRepresentations(p.Sets, ns), ns, p.Period)), mainIndex),
-			AudioTracks = JoinAudioTracks(adaptationSets.ConvertAll(p => GetAudioSets(p.Sets, ns)
+			VideoTracks = JoinVideoTracks(adaptationSets.ConvertAll(p => BuildVideoTracks(p.Video, ns, p.Period)), mainIndex),
+			AudioTracks = JoinAudioTracks(adaptationSets.ConvertAll(p => GetAudioSets(p.Sets, p.Video[0], ns)
 				.Select((a, index) => BuildTrack("audio", a.Set, a.Representation, ns, p.Period, index)).ToList()), mainIndex),
 			CaptionTracks = JoinCaptionTracks(adaptationSets.ConvertAll(p => GetFirstRepresentations(p.Sets, ns)
 				.Where(a => HasCodec(a.Set, a.Representation, "wvtt") && !IsEncrypted(a.Set, a.Representation, ns) && HasAddressableSegments(a.Set, a.Representation, ns))
@@ -185,10 +193,16 @@ sealed class DashManifest
 			throw new NotSupportedException($"The video is encoded as {JoinCodecs(videoRepresentations)}. Only H.264 is supported.");
 		}
 
-		var cencRepresentations = h264Representations.Where(v => !IsEncryptedWithCbcs(v.Set, v.Representation, ns)).ToList();
-		return cencRepresentations.Count > 0
-			? cencRepresentations
-			: throw new NotSupportedException("The video is encrypted with cbcs. Only cenc encryption is supported.");
+		foreach (var scheme in supportedEncryptionSchemes)
+		{
+			var representations = h264Representations.FindAll(v => (GetEncryptionScheme(v, ns) ?? supportedEncryptionSchemes[0]) == scheme);
+			if (representations.Count > 0)
+			{
+				return representations;
+			}
+		}
+
+		throw new NotSupportedException($"The video is encrypted with {GetEncryptionScheme(h264Representations[0], ns)}. Only {string.Join(" and ", supportedEncryptionSchemes)} encryption are supported.");
 	}
 
 	// The player switches between the representations of one AdaptationSet, which show the same content, when their segments start at the same times
@@ -205,9 +219,12 @@ sealed class DashManifest
 		return [first, .. others];
 	}
 
-	static bool IsEncryptedWithCbcs(XElement adaptationSet, XElement representation, XNamespace ns) =>
-		adaptationSet.Elements(ns + "ContentProtection").Concat(representation.Elements(ns + "ContentProtection"))
-			.Any(p => string.Equals((string?)p.Attribute("value"), "cbcs", StringComparison.OrdinalIgnoreCase));
+	// The scheme that the manifest names, or null when it names none, also for media that is not encrypted
+	static string? GetEncryptionScheme((XElement Set, XElement Representation) track, XNamespace ns) =>
+		track.Set.Elements(ns + "ContentProtection").Concat(track.Representation.Elements(ns + "ContentProtection"))
+			.Where(p => string.Equals((string?)p.Attribute("schemeIdUri"), encryptionSchemeUri, StringComparison.OrdinalIgnoreCase))
+			.Select(p => ((string?)p.Attribute("value"))?.ToLowerInvariant())
+			.FirstOrDefault();
 
 	static IEnumerable<(XElement Set, XElement Representation)> GetFirstRepresentations(IEnumerable<XElement> adaptationSets, XNamespace ns) =>
 		from set in adaptationSets
@@ -216,7 +233,7 @@ sealed class DashManifest
 		select (set, representation);
 
 	// Media without sound is valid, but media whose sound cannot play fails: playing it silently would look like a bug of the app
-	static List<(XElement Set, XElement Representation)> GetAudioSets(IEnumerable<XElement> adaptationSets, XNamespace ns)
+	static List<(XElement Set, XElement Representation)> GetAudioSets(IEnumerable<XElement> adaptationSets, (XElement Set, XElement Representation) video, XNamespace ns)
 	{
 		var audioSets = GetFirstRepresentations(adaptationSets.Where(a => IsContentType(a, ns, "audio")), ns).ToList();
 		if (audioSets.Count is 0)
@@ -230,15 +247,17 @@ sealed class DashManifest
 			throw new NotSupportedException($"The audio is encoded as {JoinCodecs(audioSets)}. Only AAC is supported.");
 		}
 
-		var cencSets = aacSets.Where(a => !IsEncryptedWithCbcs(a.Set, a.Representation, ns)).ToList();
-		if (cencSets.Count is 0)
+		// One license unlocks the video and the audio, and a license is for one scheme
+		var videoScheme = GetEncryptionScheme(video, ns);
+		var sameSchemeSets = aacSets.Where(a => videoScheme is null || GetEncryptionScheme(a, ns) is not string audioScheme || audioScheme == videoScheme).ToList();
+		if (sameSchemeSets.Count is 0)
 		{
-			throw new NotSupportedException("The audio is encrypted with cbcs. Only cenc encryption is supported.");
+			throw new NotSupportedException($"The audio is encrypted with {GetEncryptionScheme(aacSets[0], ns)}, and the video with {videoScheme}. Both must be encrypted with the same scheme.");
 		}
 
 		// When none has segments that it can address, building the first track throws the exception that says so
-		var playableSets = cencSets.Where(a => HasAddressableSegments(a.Set, a.Representation, ns)).ToList();
-		return playableSets.Count > 0 ? playableSets : [.. cencSets.Take(1)];
+		var playableSets = sameSchemeSets.Where(a => HasAddressableSegments(a.Set, a.Representation, ns)).ToList();
+		return playableSets.Count > 0 ? playableSets : [.. sameSchemeSets.Take(1)];
 	}
 
 	static string JoinCodecs(IEnumerable<(XElement Set, XElement Representation)> representations) =>

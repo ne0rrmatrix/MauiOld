@@ -24,6 +24,12 @@ namespace
         return parsed;
     }
 
+    bool ContainsUtf16(const Bytes& bytes, const std::wstring& text)
+    {
+        auto textBytes = reinterpret_cast<const uint8_t*>(text.data());
+        return std::search(bytes.begin(), bytes.end(), textBytes, textBytes + text.size() * sizeof(wchar_t)) != bytes.end();
+    }
+
     size_t GetPeakWorkingSetMegabytes()
     {
         PROCESS_MEMORY_COUNTERS counters{};
@@ -477,6 +483,59 @@ namespace
         ExpectTrue(!isUsable, "the init segment is not usable");
     }
 
+    void ParseInitReadsTheEncryptionScheme()
+    {
+        const std::pair<const char*, cenc::EncryptionScheme> expectedSchemes[] = {
+            { "cenc", cenc::EncryptionScheme::Cenc },
+            { "cbcs", cenc::EncryptionScheme::Cbcs },
+            { "cens", cenc::EncryptionScheme::Unsupported },
+            { "cbc1", cenc::EncryptionScheme::Unsupported },
+        };
+        for (auto& [name, expectedScheme] : expectedSchemes)
+        {
+            // Arrange
+            auto init = CreateEncryptedAudioInit(8, name);
+            cenc::InitInfo info;
+
+            // Act
+            cenc::ParseInit(init, info);
+
+            // Assert
+            ExpectTrue(info.scheme == expectedScheme, name);
+        }
+    }
+
+    void ParseInitReadsThePatternAndTheConstantIvOfCbcs()
+    {
+        // Arrange
+        auto init = CreateCbcsVideoInit();
+        cenc::InitInfo info;
+
+        // Act
+        auto isUsable = cenc::ParseInit(init, info);
+
+        // Assert
+        ExpectTrue(isUsable, "the init segment is usable");
+        ExpectTrue(info.scheme == cenc::EncryptionScheme::Cbcs, "the scheme is cbcs");
+        ExpectEqual(1, info.cryptByteBlock, "encrypted blocks of the pattern");
+        ExpectEqual(9, info.skipByteBlock, "clear blocks of the pattern");
+        ExpectBytes(Bytes(16, 0x24), info.constIv, "constant IV");
+    }
+
+    void TheLicenseIsRequestedForTheAlgorithmOfTheScheme()
+    {
+        // Arrange
+        const uint8_t keyId[16] = { 1, 2, 3 };
+
+        // Act
+        auto cencPssh = BuildPlayReadyPssh(keyId, cenc::EncryptionScheme::Cenc, L"https://license.example/");
+        auto cbcsPssh = BuildPlayReadyPssh(keyId, cenc::EncryptionScheme::Cbcs, L"https://license.example/");
+
+        // Assert
+        ExpectTrue(ContainsUtf16(cencPssh, L"ALGID=\"AESCTR\""), "cenc is AES-CTR");
+        ExpectTrue(ContainsUtf16(cbcsPssh, L"ALGID=\"AESCBC\""), "cbcs is AES-CBC");
+    }
+
     constexpr int64_t second = 10'000'000;
 
     // Video segments of 2 s, and audio ones that are a little longer, as an encoder cuts them on whole audio frames
@@ -775,6 +834,9 @@ namespace
         { "ADecodeTimeThatWouldOverflowRejectsTheSegment", ADecodeTimeThatWouldOverflowRejectsTheSegment },
         { "ParseInitAcceptsAnEncryptedTrackWithAnIvSizeOfCenc", ParseInitAcceptsAnEncryptedTrackWithAnIvSizeOfCenc },
         { "ParseInitRejectsAnEncryptedTrackWithAnotherIvSize", ParseInitRejectsAnEncryptedTrackWithAnotherIvSize },
+        { "ParseInitReadsTheEncryptionScheme", ParseInitReadsTheEncryptionScheme },
+        { "ParseInitReadsThePatternAndTheConstantIvOfCbcs", ParseInitReadsThePatternAndTheConstantIvOfCbcs },
+        { "TheLicenseIsRequestedForTheAlgorithmOfTheScheme", TheLicenseIsRequestedForTheAlgorithmOfTheScheme },
         { "ATimeIsInTheSegmentThatStartsAtOrBeforeIt", ATimeIsInTheSegmentThatStartsAtOrBeforeIt },
         { "TheFirstSegmentFromATimeStartsAtOrAfterIt", TheFirstSegmentFromATimeStartsAtOrAfterIt },
         { "AudioFollowsVideoUpToWhereTheVideoEnds", AudioFollowsVideoUpToWhereTheVideoEnds },

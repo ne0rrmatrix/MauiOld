@@ -109,10 +109,12 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 	volatile string? licenseError;
 
 	public PlayReadyNativePlayer()
+		: this(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CommunityToolkit.Maui", "PlayReady"))
 	{
-		dataRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-			"CommunityToolkit.Maui", "PlayReady");
 	}
+
+	/// <param name="dataRoot">The folder that keeps the PlayReady data, such as the persistent licenses.</param>
+	public PlayReadyNativePlayer(string dataRoot) => this.dataRoot = dataRoot;
 
 	/// <summary>Whether the native DLL can be loaded on this machine/architecture.</summary>
 	public static bool IsAvailable

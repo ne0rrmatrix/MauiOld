@@ -90,6 +90,8 @@ namespace
         auto senc = CreateBox("senc", Join({ CreateUInt32s({ sencHasSubsamples, 1 }), Bytes{ 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 0, 5, 0, 0, 0, 4 } }));
         auto video = CreateFragment(CreateTfhd(defaultBaseIsMoof | tfhdHasDuration, { 3000 }), trunHasSizes | trunHasFlags | trunHasCompositionOffsets, 1,
             { 9, 0, 3000 }, { 0, 0, 0, 5, 0x65, 0xAA, 0xBB, 0xCC, 0xDD }, senc);
+        auto cbcsSenc = CreateBox("senc", Join({ CreateUInt32s({ sencHasSubsamples, 1 }), Bytes{ 0, 1, 0, 5, 0, 0, 0, 4 } }));
+        auto cbcsVideo = CreateFragment(CreateTfhd(defaultBaseIsMoof | tfhdHasDuration, { 3000 }), trunHasSizes, 1, { 9 }, { 0, 0, 0, 5, 0x65, 0xAA, 0xBB, 0xCC, 0xDD }, cbcsSenc);
         auto withOffsets = CreateFragment(CreateTfhd(tfhdHasBaseDataOffset | tfhdHasDuration | tfhdHasSize | tfhdHasFlags, { 0, 0, 1024, 1, sampleIsNotSync }),
             trunHasDurations | trunHasSizes, 2, { 500, 1, 700, 1 }, { 7, 8 });
         auto elst = CreateBox("elst", CreateUInt32s({ 0, 2, 1000, 0xFFFFFFFF, 0x00010000, 1000, 1024, 0x00010000 }));
@@ -99,6 +101,7 @@ namespace
             CreateInput(isAudioOption | isEncryptedOption, CreateEncryptedAudioInit(8), video),
             CreateInput(isEncryptedOption, {}, video),
             CreateInput(isEncryptedOption, CreateEncryptedVideoInit(), video),
+            CreateInput(isEncryptedOption, CreateCbcsVideoInit(), cbcsVideo),
             CreateInput(0, init, withOffsets),
         };
     }

@@ -26,6 +26,8 @@ static class PlaybackScenarios
 
 	const string unrestrictedLicense = $"persist:false,sl:150,{allowUnknownOutputs}";
 
+	const string cbcsScenarioName = "cbcs";
+
 	// Enough to open the media first, which takes a few seconds
 	static readonly TimeSpan timeUntilExpiration = TimeSpan.FromSeconds(25);
 
@@ -57,7 +59,10 @@ static class PlaybackScenarios
 		new("qualitydown", "when the connection becomes slow, 1080p video becomes small enough to play on without standing still", ConnectionThatBecomesSlow_PlaysALowerQuality) { OpensBestQuality = true },
 		new("qualityaudio", "another audio track keeps the 1080p video", AnotherAudioTrack_KeepsTheQuality),
 		new("together", "six processes that open protected media at the same time all play it", SeveralProcesses_AllPlay, shortMediaSegmentCount),
-		new("cbcs", "media encrypted with cbcs fails as an unsupported format, without a license request", MediaEncryptedWithCbcs_FailsAsAnUnsupportedFormat) { Vector = new MicrosoftCbcsTestVector() },
+		new(cbcsScenarioName, "media encrypted with cbcs gets a license and plays 8 s", ProtectedMedia_GetsALicenseAndPlays) { Vector = new AxinomMultiFormatTestVector("Cbcs") },
+		new("cbcsseek", "media encrypted with cbcs: a seek to 10 min fetches the segments that contain it and plays on", SeekFarAhead_FetchesTheSegmentsOfBothTracksThatContainIt) { Vector = new AxinomMultiFormatTestVector("Cbcs") },
+		new("cbcsquality", "media encrypted with cbcs: the video becomes 1080p without standing still", FastConnection_PlaysTheBestQuality) { Vector = new AxinomMultiFormatTestVector("Cbcs") },
+		new("schemes", "media encrypted with cenc, and then the same media with the same key encrypted with cbcs, both play", MediaEncryptedWithCencAndThenWithCbcs_BothPlay) { Vector = new AxinomMultiFormatTestVector("Cenc") },
 		new("timeseek", "audio and video that are cut at different times: a seek to 10 min fetches the segments that contain it and plays on", SeekFarAhead_FetchesTheSegmentsOfBothTracksThatContainIt) { Vector = new MicrosoftTestVector(unrestrictedLicense) },
 		new("timeend", "audio and video that are cut at different times: plays to the end, fetching both last segments, then Play restarts from 0", PlayToTheEndThenPlay_FetchesBothLastSegmentsAndRestartsFromTheStart) { Vector = new MicrosoftTestVector(unrestrictedLicense) },
 		new("timequality", "audio and video that are cut at different times: the video becomes sharper without standing still", FastConnection_PlaysABetterQuality) { Vector = new MicrosoftTestVector(unrestrictedLicense) },
@@ -97,15 +102,19 @@ static class PlaybackScenarios
 		PlaybackSession.AssertTrue(failedCount is 0, $"{failedCount} of the other {processes.Count} processes failed");
 	}
 
-	static async Task MediaEncryptedWithCbcs_FailsAsAnUnsupportedFormat(PlaybackSession session)
+	// Services often encrypt the same media with both schemes and one key, and a persistent license for one scheme cannot play the other
+	static async Task MediaEncryptedWithCencAndThenWithCbcs_BothPlay(PlaybackSession session)
 	{
+		// Arrange
+		await ProtectedMedia_GetsALicenseAndPlays(session);
+		var testPath = Environment.ProcessPath ?? throw new InvalidOperationException("The test process has no path.");
+
 		// Act
-		var errorCode = await session.WaitForErrorAsync();
+		using var cbcsProcess = Process.Start(testPath, cbcsScenarioName);
+		await cbcsProcess.WaitForExitAsync();
 
 		// Assert
-		const int unsupportedFormat = unchecked((int)0xC00D3E98);
-		PlaybackSession.AssertTrue(errorCode is unsupportedFormat, $"it failed with 0x{errorCode:X8}");
-		PlaybackSession.AssertTrue(session.Player.LastLicenseError is null, $"a license was requested: {session.Player.LastLicenseError}");
+		PlaybackSession.AssertTrue(cbcsProcess.ExitCode is (int)ScenarioExitCode.Passed, "the same media encrypted with cbcs did not play");
 	}
 
 	static async Task ExpiredLicense_FailsWithAMessageThatSaysSo(PlaybackSession session)
@@ -190,21 +199,22 @@ static class PlaybackScenarios
 		await session.PlayFromStartAsync();
 		await session.WaitForPositionAsync(2_000, "playback never reached 2 s");
 		var target = TimeSpan.FromMinutes(10) + TimeSpan.FromMilliseconds(500);
-		var eventCountBeforeSeek = session.Proxy.GetSegmentEvents().Count;
 
 		// Act
 		await session.SeekAndWaitAsync(target);
 
 		// Assert
 		await session.WaitUntilAsync(s => s.State is (int)PlayReadyNativeState.Playing && s.PositionMs > target.TotalMilliseconds + 5_000, TimeSpan.FromSeconds(30), "it did not play on after the seek");
-		var requests = session.Proxy.GetSegmentEvents().Skip(eventCountBeforeSeek).Where(e => e.Kind is SegmentEventKind.Started).ToList();
+		var requests = session.Proxy.GetSegmentEvents().Where(e => e.Kind is SegmentEventKind.Started).ToList();
 		AssertFirstRequestContains("video", session.Video);
 		AssertFirstRequestContains("audio", session.Audio);
 
 		void AssertFirstRequestContains(string trackName, DashTrack track)
 		{
 			var expectedNumber = session.FirstNumber + track.GetSegmentIndex(target);
-			var firstNumber = requests.First(e => e.Track == trackName).Number;
+			// The player still fetches one segment after the other until the seek reaches it
+			var numbers = requests.Where(e => e.Track == trackName).Select(e => e.Number).ToList();
+			var firstNumber = numbers.Zip(numbers.Skip(1)).First(pair => pair.Second > pair.First + 1).Second;
 			PlaybackSession.AssertTrue(firstNumber == expectedNumber, $"the first {trackName} segment after the seek is {firstNumber}, but {expectedNumber} contains the target");
 		}
 	}

@@ -71,7 +71,8 @@ sealed partial class PlaybackSession : IDisposable
 
 	static PlayReadyNativePlayer Open(PlayReadyOpenRequest openRequest)
 	{
-		var player = new PlayReadyNativePlayer();
+		// Not the folder of the apps on this computer: their licenses must not decide a test, and a test must not change them
+		var player = new PlayReadyNativePlayer(Path.Combine(AppContext.BaseDirectory, "PlayReadyData"));
 		player.Start(openRequest);
 		return player;
 	}

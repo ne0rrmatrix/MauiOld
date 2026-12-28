@@ -1053,8 +1053,9 @@ static HRESULT ErrorOf(FetchResult result) { return result == FetchResult::Unsup
 static const char* DescribeUnsupported(const FetchedTrack& track, const cenc::InitInfo& format)
 {
     if (format.kind != track.kind) return "it is of another kind of track";
-    if (format.scheme == 1) return "it is encrypted with cbcs";
+    if (format.scheme == cenc::EncryptionScheme::Unsupported) return "it is encrypted with another scheme than cenc and cbcs";
     if (format.kind == cenc::TrackKind::Video && format.nalLenSize != 4) return "its NAL lengths are not of 4 bytes";
+    if (format.encrypted && track.encryptedFormat && format.scheme != track.encryptedFormat->scheme) return "it is encrypted with another scheme than the rest";
     if (format.encrypted && track.encryptedFormat && memcmp(format.kid, track.encryptedFormat->kid, sizeof(format.kid)) != 0)
         return "it is encrypted with another key";
     return nullptr;
@@ -1122,7 +1123,8 @@ static FetchResult FetchSegment(FetchedTrack& track, int segment, const std::fun
 // The session: demux the descriptor's CENC representation(s), build the custom IMFMediaSource, wire it to the
 // CDM-backed media engine, publish the swap-chain handle and run the transport loop until the session is stopped or fails. Returns true
 // if playback started (a usable swap-chain handle was published).
-static bool RunCustomSourceAttempt(const std::wstring& storePath)
+// `dataFolder` is where the CDM keeps its PlayReady data
+static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
 {
     g_cdmUsable = false; SetCdmSession(nullptr);
 
@@ -1232,12 +1234,16 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
     // ── 3. CDM + license (to USABLE) + protection manager. ─────────────────────────────────────────────────────────
     DataStoreTurn dataStoreTurn;
     if (StopRequested()) { dxgiMgr->Release(); d3d->Release(); return false; }
+    // A license that the server marks as persistent stays in the store, and is for one scheme. Services often encrypt the same media
+    // with both schemes and one key: in the same store, PlayReady would find the license for the other scheme and refuse to decrypt.
+    const std::wstring storePath = dataFolder + (licenseFormat->scheme == cenc::EncryptionScheme::Cbcs ? L"\\PRStoreCbcs" : L"\\PRStore");
+    CreateDirectoryW(storePath.c_str(), nullptr);
     g_emeCdm = CreateAndPrepareCdm(L"com.microsoft.playready.recommendation", storePath);
     if (!g_emeCdm) { LogLine("[cdm] PlayReady CDM could not be created"); dxgiMgr->Release(); d3d->Release(); return false; }
 
     std::vector<uint8_t> initData = licenseFormat->pssh;
     if (!g_openPssh.empty()) initData = g_openPssh;
-    if (initData.empty()) initData = BuildPlayReadyPssh(licenseFormat->kid, g_openLicenseUrl);
+    if (initData.empty()) initData = BuildPlayReadyPssh(licenseFormat->kid, licenseFormat->scheme, g_openLicenseUrl);
     // A key that is not usable without a reported error still gets its chance with the engine (its status can settle
     // late), but a rejected license, or a stop, ends the session here: publishing a surface would report the media as
     // playing over the error, and show nothing.
@@ -1262,7 +1268,7 @@ static bool RunCustomSourceAttempt(const std::wstring& storePath)
         const cenc::InitInfo& info = *video.formats[0];
         char cc[5] = { (char)(info.codec4cc >> 24), (char)(info.codec4cc >> 16), (char)(info.codec4cc >> 8), (char)info.codec4cc, 0 };
         LogLine("[playready] opened: video " + std::to_string(info.width) + "x" + std::to_string(info.height) + " " + cc +
-                " " + (info.scheme == 1 ? "cbcs" : "cenc") + ", audio " +
+                " " + (info.scheme == cenc::EncryptionScheme::Cbcs ? "cbcs" : "cenc") + ", audio " +
                 (haveAudio ? std::to_string(audio.formats[0]->channels) + "ch/" + std::to_string(audio.formats[0]->sampleRate) + "Hz" : std::string("none")) +
                 ", " + std::to_string(video.segments.Count()) + " segments in " + std::to_string(video.segments.periods.size()) + " Period(s)" +
                 (total100ns ? ", ~" + std::to_string(total100ns / 10000000ULL) + "s" : std::string()));
@@ -1840,12 +1846,9 @@ extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyRunEx(const wchar_t* 
         return hr;
     }
 
-    // The CDM keeps its PlayReady state under the caller's data directory.
-    std::wstring storePath = root + L"\\PRStore";
-    CreateDirectoryW(storePath.c_str(), nullptr);
     bool ok = false;
     // An exception must not leave this export: its caller is managed code, and the app would end
-    try { ok = RunCustomSourceAttempt(storePath); }
+    try { ok = RunCustomSourceAttempt(root); }
     catch (winrt::hresult_error const& e) { LogLine("[playready] failed hr=" + HrText(e.code().value)); SurfaceSessionError(e.code().value); }
     catch (std::exception const& e) { LogLine(std::string("[playready] failed: ") + e.what()); SurfaceSessionError(E_OUTOFMEMORY); }
 

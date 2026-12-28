@@ -86,31 +86,29 @@ sealed partial class MicrosoftTestVector(string licenseConfiguration) : TestVect
 }
 
 /// <summary>
-/// Microsoft's "Big Buck Bunny" vector, which is encrypted with cbcs although its manifest says cenc
-/// (https://learn.microsoft.com/playready/advanced/testcontent/playready-4x-test-content).
+/// Axinom's public "v9 Multi-Format" vector (https://github.com/Axinom/public-test-vectors/blob/master/TestVectors-v9.md). The same media exists
+/// encrypted with cbcs and with cenc.
 /// </summary>
-sealed class MicrosoftCbcsTestVector : TestVector
+/// <param name="scheme"><c>Cbcs</c> or <c>Cenc</c>.</param>
+sealed partial class AxinomMultiFormatTestVector(string scheme) : TestVector
 {
-	const string directory = "https://test.playready.microsoft.com/media/dash/APPLEENC_CBCS_BBB_1080p/";
+	// Axinom publishes this token with the vector; it only unlocks the vector's test key
+	const string licenseToken = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ2ZXJzaW9uIjoxLCJjb21fa2V5X2lkIjoiNjllNTQwODgtZTllMC00NTMwLThjMWEtMWViNmRjZDBkMTRlIiwibWVzc2FnZSI6eyJ0eXBlIjoiZW50aXRsZW1lbnRfbWVzc2FnZSIsInZlcnNpb24iOjIsImxpY2Vuc2UiOnsiYWxsb3dfcGVyc2lzdGVuY2UiOnRydWV9LCJjb250ZW50X2tleXNfc291cmNlIjp7ImlubGluZSI6W3siaWQiOiJmOGM4MGMyNS02OTBmLTQ3MzYtODEzMi00MzBlNWM2OTk0Y2UiLCJlbmNyeXB0ZWRfa2V5IjoiaVhxNDlaODlzOGRDajBqbTJBN1h6UT09IiwidXNhZ2VfcG9saWN5IjoiUG9saWN5IEEifV19LCJjb250ZW50X2tleV91c2FnZV9wb2xpY2llcyI6W3sibmFtZSI6IlBvbGljeSBBIiwicGxheXJlYWR5Ijp7Im1pbl9kZXZpY2Vfc2VjdXJpdHlfbGV2ZWwiOjE1MCwicGxheV9lbmFibGVycyI6WyI3ODY2MjdEOC1DMkE2LTQ0QkUtOEY4OC0wOEFFMjU1QjAxQTciXX19XX19.k9OlwW0rUwuf5d5Eb0iO98AFR3qp7qKdFzSbg2PQj78";
 
-	public override string Name => "Microsoft cbcs";
+	const int videoQualityCount = 5;
 
-	public override Uri ManifestUrl { get; } = new(directory + "1080p.mpd");
+	public override string Name => $"Axinom {scheme}";
 
-	// There is no such license server, so that a license request leaves an error behind: the media is refused before one is made
-	public override Uri LicenseServerUrl { get; } = new("https://test.playready.microsoft.com/service/no-such-license-server");
+	public override Uri ManifestUrl { get; } = new($"https://media.axprod.net/TestVectors/v9-MultiFormat/Encrypted_{scheme}/Manifest_1080p.mpd");
 
-	// The vector's own manifest also offers its audio, whose AC-3 codec would be refused before the video is read
-	public override byte[] ManifestOverride { get; } = Encoding.UTF8.GetBytes("""
-		<?xml version="1.0" encoding="utf-8"?>
-		<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S">
-		  <Period>
-		    <AdaptationSet contentType="video" mimeType="video/mp4" codecs="avc1.640028">
-		      <ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc" />
-		      <SegmentTemplate timescale="1" duration="8" startNumber="1" initialization="video/bbb_sunflower_1080p_60fps_normal_VIDEO0.mp4" media="video/bbb_sunflower_1080p_60fps_normal_VIDEO$Number$.mp4" />
-		      <Representation id="video" bandwidth="10646158" width="1920" height="1080" />
-		    </AdaptationSet>
-		  </Period>
-		</MPD>
-		""");
+	public override Uri LicenseServerUrl { get; } = new("https://drm-playready-licensing.axprod.net/AcquireLicense");
+
+	public override IReadOnlyDictionary<string, string> LicenseRequestHeaders { get; } = new Dictionary<string, string> { ["X-AxDRM-Message"] = licenseToken };
+
+	public override (string Track, int Number)? FindSegment(string name) => SegmentNameRegex().Match(name) is { Success: true } match
+		? (int.Parse(match.Groups["representation"].Value, CultureInfo.InvariantCulture) <= videoQualityCount ? "video" : "audio", int.Parse(match.Groups["number"].Value, CultureInfo.InvariantCulture))
+		: null;
+
+	[GeneratedRegex(@"^(?<representation>[0-9]+)/(?<number>[0-9]+)\.m4s$")]
+	private static partial Regex SegmentNameRegex();
 }
