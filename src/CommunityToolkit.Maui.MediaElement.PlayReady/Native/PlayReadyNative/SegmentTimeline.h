@@ -36,6 +36,7 @@ struct TrackPeriod
     int64_t start = 0;
     int64_t timeOffset = 0;
     int firstSegment = 0;
+    int64_t end = INT64_MAX;            // where the next Period starts; the last one plays its segments to their end
 };
 
 struct SegmentTimeline
@@ -80,8 +81,10 @@ struct SegmentTimeline
         for (int32_t i = 0; i < track.periodCount; i++)
         {
             const CtmPlayReadyPeriod& period = track.periods[i];
-            const bool isInOrder = i == 0 ? period.firstSegment == 0 : period.firstSegment > timeline.periods.back().firstSegment;
+            const bool isInOrder = i == 0 ? period.firstSegment == 0
+                                          : period.firstSegment > timeline.periods.back().firstSegment && period.start > timeline.periods.back().start;
             if (!period.initUrl || !*period.initUrl || !isInOrder || period.firstSegment >= track.segmentCount) return false;
+            if (i > 0) timeline.periods.back().end = period.start;
             timeline.periods.push_back({ period.initUrl, period.start, period.timeOffset, period.firstSegment });
         }
         return timeline.Count() == track.segmentCount && std::is_sorted(timeline.boundaries.begin(), timeline.boundaries.end());

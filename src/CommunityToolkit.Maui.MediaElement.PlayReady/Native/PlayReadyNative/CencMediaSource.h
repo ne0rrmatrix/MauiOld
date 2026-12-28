@@ -734,11 +734,29 @@ static int64_t To100ns(uint64_t ticks, uint64_t timescale)
     return (int64_t)(seconds * 10'000'000 + ticks % timescale * 10'000'000 / timescale);
 }
 
-// Moves the samples of one segment, as ParseSegment gives them, onto the timeline of the presentation. A segment can start
-// before its Period does: audio from before it is dropped, and video, which later frames are decoded from, is shown at the start.
-static void PlaceOnTimeline(std::vector<Sample>& samples, const std::shared_ptr<const InitInfo>& format, int segment,
-                            int64_t periodStart, int64_t timeOffset)
+// When a frame of a Period is shown. A frame from outside the Period that others are decoded from gets a time in the first or the last
+// millisecond of the Period, and each its own: Windows' decoder gives out no pictures for seconds after many frames with the same time.
+// `firstStart` is the time of the first frame of the segment, the keyframe: a seek to the start of the Period must find it there.
+static int64_t PlaceFrame(int64_t start, int64_t firstStart, int64_t periodStart, int64_t periodEnd)
 {
+    constexpr int64_t edge = 10'000;       // 1 ms
+    constexpr int64_t scale = 10'000;      // so that the frames of 10 s fit
+    if (start < periodStart) return periodStart + std::clamp((start - firstStart) / scale, 0LL, edge - 1);
+    if (start >= periodEnd) return periodEnd - edge + (std::min)((start - periodEnd) / scale, edge - 1);
+    const int64_t earliest = firstStart < periodStart ? periodStart + edge : periodStart;
+    return (std::max)((std::min)(start, periodEnd - edge - 1), earliest);
+}
+
+// Moves the samples of one segment, as ParseSegment gives them, onto the timeline of the presentation. A segment can start
+// before its Period does and end after it. What is not needed to decode the Period is dropped: it would play over the Period
+// next to it, and the clock would go back.
+static void PlaceOnTimeline(std::vector<Sample>& samples, const std::shared_ptr<const InitInfo>& format, int segment,
+                            int64_t periodStart, int64_t periodEnd, int64_t timeOffset)
+{
+    // From the back, because the samples are in decoding order: a frame from after the end can come before the frames that need it
+    while (!samples.empty() && To100ns(samples.back().timeTicks, format->timescale) + timeOffset >= periodEnd) samples.pop_back();
+
+    const int64_t firstStart = samples.empty() ? 0 : To100ns(samples.front().timeTicks, format->timescale) + timeOffset;
     std::vector<Sample> placed;
     placed.reserve(samples.size());
     for (Sample& s : samples)
@@ -747,7 +765,7 @@ static void PlaceOnTimeline(std::vector<Sample>& samples, const std::shared_ptr<
         const int64_t end = To100ns(s.timeTicks + s.durTicks, format->timescale) + timeOffset;
         if (format->kind == TrackKind::Audio && end <= periodStart) continue;
         s.durTicks = (uint64_t)(end - start);
-        s.timeTicks = (uint64_t)(std::max)(start, periodStart);
+        s.timeTicks = (uint64_t)(format->kind == TrackKind::Audio ? (std::max)(start, periodStart) : PlaceFrame(start, firstStart, periodStart, periodEnd));
         s.decodeTicks = (uint64_t)(std::max)(To100ns(s.decodeTicks, format->timescale) + timeOffset, 0LL);
         s.segment = segment;
         s.startsSegment = placed.empty();

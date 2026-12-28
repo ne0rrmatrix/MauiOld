@@ -110,6 +110,7 @@ static std::atomic<uint64_t> g_desktopDownloadElapsedMs{0};
 static std::atomic<int64_t>  g_desktopForwardBufferedMs{0};
 static std::atomic<int32_t>  g_desktopActiveVideoRepresentation{-1};
 static std::atomic<int32_t>  g_desktopDecodedWidth{0}, g_desktopDecodedHeight{0};
+static std::atomic<uint32_t> g_desktopRenderedFrames{0};
 
 // Adaptive-bitrate telemetry. V2 is a separate export: extending the original snapshot in place would make a newer
 // DLL overwrite an older caller's smaller buffer. Every field is copied only when the caller-provided size contains it.
@@ -124,6 +125,7 @@ struct CtmPlayReadySnapshotV2
     uint64_t downloadElapsedMs;
     int32_t decodedWidth;    // the size of the video that is shown now: `legacy` has the size of the surface
     int32_t decodedHeight;
+    uint32_t renderedFrames; // since the start or the last seek: the position also moves on when only the sound plays
 };
 
 #define CTM_SNAPSHOT_HAS(value, size, field) \
@@ -1116,7 +1118,7 @@ static FetchResult FetchSegment(FetchedTrack& track, int segment, const std::fun
     const int64_t mediaTime = (std::max)(track.segments.StartOf(segment) - period.timeOffset, 0LL);
     uint64_t decodeTicks = (uint64_t)MFllMulDiv(mediaTime, (LONGLONG)format->timescale, 10'000'000, 0);
     cenc::ParseSegment(bytes, *format, samples, decodeTicks);
-    cenc::PlaceOnTimeline(samples, format, segment, period.start, period.timeOffset);
+    cenc::PlaceOnTimeline(samples, format, segment, period.start, period.end, period.timeOffset);
     return FetchResult::Fetched;
 }
 
@@ -1711,6 +1713,10 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
                 g_desktopDecodedWidth.store((int32_t)decodedWidth, std::memory_order_release);
                 g_desktopDecodedHeight.store((int32_t)decodedHeight, std::memory_order_release);
             }
+            PROPVARIANT renderedFrames;
+            PropVariantInit(&renderedFrames);
+            if (SUCCEEDED(engineEx->GetStatistics(MF_MEDIA_ENGINE_STATISTIC_FRAMES_RENDERED, &renderedFrames)) && renderedFrames.vt == VT_UI4)
+                g_desktopRenderedFrames.store(renderedFrames.ulVal, std::memory_order_release);
             // The seek gate, re-evaluated against the CURRENT buffer every tick. If the target already lies in both
             // tracks' buffers the gate opens here with no download, so SetCurrentTime fires on this tick instead of
             // waiting for the feeder. The feeder opens the same gate for a target it had to fetch. Media that the startup
@@ -1798,6 +1804,7 @@ extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyRunEx(const wchar_t* 
     g_desktopBytesDownloaded.store(0); g_desktopDownloadElapsedMs.store(0); g_desktopForwardBufferedMs.store(0);
     g_desktopActiveVideoRepresentation.store(isKnownDesc ? desc->videoRepresentation : -1);
     g_desktopDecodedWidth.store(0); g_desktopDecodedHeight.store(0);
+    g_desktopRenderedFrames.store(0);
     // A switch that the previous session did not get to is not for this one
     g_videoSwitchAppliedSeq.store(g_videoSwitchRequestSeq.load(std::memory_order_acquire), std::memory_order_release);
     g_desktopState.store(1, std::memory_order_release);
@@ -1927,6 +1934,8 @@ extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyGetSnapshotV2(CtmPlay
         value->decodedWidth = g_desktopDecodedWidth.load(std::memory_order_acquire);
         value->decodedHeight = g_desktopDecodedHeight.load(std::memory_order_acquire);
     }
+    if (CTM_SNAPSHOT_HAS(value, size, renderedFrames))
+        value->renderedFrames = g_desktopRenderedFrames.load(std::memory_order_acquire);
     return S_OK;
 }
 

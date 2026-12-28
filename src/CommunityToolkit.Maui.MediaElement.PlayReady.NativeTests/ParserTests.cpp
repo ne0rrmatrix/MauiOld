@@ -730,6 +730,7 @@ namespace
         ExpectTrue(!canCreate({ { L"i0", 0, 0, 1 } }, refused), "segments before the first Period");
         ExpectTrue(!canCreate({ { L"i0", 0, 0, 0 }, { L"i1", second, 0, 0 } }, refused), "a Period without segments");
         ExpectTrue(!canCreate({ { L"i0", 0, 0, 0 }, { L"i1", second, 0, 3 } }, refused), "a Period past the last segment");
+        ExpectTrue(!canCreate({ { L"i0", second, 0, 0 }, { L"i1", second, 0, 1 } }, refused), "Periods that start at the same time");
     }
 
     // ── The timeline of the presentation ─────────────────────────────────────────────────────────────────────────────
@@ -760,7 +761,7 @@ namespace
         const auto format = NewFormat(cenc::TrackKind::Video, 24);
 
         // Act
-        cenc::PlaceOnTimeline(samples, format, 7, 10 * second, -90 * second);
+        cenc::PlaceOnTimeline(samples, format, 7, 10 * second, INT64_MAX, -90 * second);
 
         // Assert
         ExpectEqual(10 * second + 833333, samples.at(0).timeTicks, "presentation time");
@@ -771,24 +772,44 @@ namespace
         ExpectTrue(samples.at(1).segment == 7 && samples.at(1).format == format, "every sample knows its segment and format");
     }
 
-    void MediaFromBeforeItsPeriodIsCutFromAudioAndShownAtTheStartAsVideo()
+    void MediaFromBeforeItsPeriodIsCutFromAudioAndOnlyDecodedAsVideo()
     {
         // Arrange: the Period starts 1 s into the segment
         const std::vector<cenc::Sample> segment{ NewSample(0, 0, 500), NewSample(500, 500, 500), NewSample(1000, 1000, 500) };
         std::vector<cenc::Sample> audio = segment, video = segment;
 
         // Act
-        cenc::PlaceOnTimeline(audio, NewFormat(cenc::TrackKind::Audio, 1000), 0, 5 * second, 4 * second);
-        cenc::PlaceOnTimeline(video, NewFormat(cenc::TrackKind::Video, 1000), 0, 5 * second, 4 * second);
+        cenc::PlaceOnTimeline(audio, NewFormat(cenc::TrackKind::Audio, 1000), 0, 5 * second, INT64_MAX, 4 * second);
+        cenc::PlaceOnTimeline(video, NewFormat(cenc::TrackKind::Video, 1000), 0, 5 * second, INT64_MAX, 4 * second);
 
         // Assert
         ExpectEqual(1, audio.size(), "audio samples");
         ExpectEqual(5 * second, audio.at(0).timeTicks, "time of the audio");
         ExpectTrue(audio.at(0).startsSegment, "the first audio sample that is left starts the segment");
         ExpectEqual(3, video.size(), "video samples");
-        ExpectEqual(5 * second, video.at(0).timeTicks, "time of the first frame");
-        ExpectEqual(4 * second, video.at(0).decodeTicks, "decode time of the first frame");
-        ExpectEqual(5 * second, video.at(2).timeTicks, "time of the third frame");
+        ExpectEqual(5 * second, video.at(0).timeTicks, "time of the keyframe, where a seek to the start of the Period finds it");
+        ExpectEqual(4 * second, video.at(0).decodeTicks, "decode time of the keyframe");
+        ExpectTrue(video.at(1).timeTicks > video.at(0).timeTicks && video.at(2).timeTicks > video.at(1).timeTicks, "every frame has its own time");
+        ExpectEqual(5 * second + 10'000, video.at(2).timeTicks, "time of the first frame of the Period, 1 ms after its start");
+    }
+
+    void MediaFromAfterItsPeriodIsCut()
+    {
+        // Arrange: the Period ends at 7 s, and its segment, which starts at 5 s, at 8 s
+        std::vector<cenc::Sample> audio{ NewSample(0, 0, 1000), NewSample(1000, 1000, 1000), NewSample(2000, 2000, 1000) };
+        // In decoding order: a frame that is shown after the end, one before it that is decoded from it, and another one after the end
+        std::vector<cenc::Sample> video{ NewSample(0, 0, 1000), NewSample(2000, 1000, 1000, false), NewSample(1000, 2000, 1000, false), NewSample(3000, 3000, 1000, false) };
+
+        // Act
+        cenc::PlaceOnTimeline(audio, NewFormat(cenc::TrackKind::Audio, 1000), 0, 5 * second, 7 * second, 5 * second);
+        cenc::PlaceOnTimeline(video, NewFormat(cenc::TrackKind::Video, 1000), 0, 5 * second, 7 * second, 5 * second);
+
+        // Assert
+        ExpectEqual(2, audio.size(), "audio samples");
+        ExpectEqual(6 * second, audio.at(1).timeTicks, "time of the last audio");
+        ExpectEqual(3, video.size(), "video samples");
+        ExpectEqual(7 * second - 10'000, video.at(1).timeTicks, "time of the frame that another one needs, 1 ms before the end of the Period");
+        ExpectEqual(6 * second, video.at(2).timeTicks, "time of the last frame");
     }
 
     void ATimeThatWouldWrapIsLimited()
@@ -797,7 +818,7 @@ namespace
         std::vector<cenc::Sample> samples{ NewSample(cenc::kMaxMediaTicks, cenc::kMaxMediaTicks, 1) };
 
         // Act
-        cenc::PlaceOnTimeline(samples, NewFormat(cenc::TrackKind::Audio, 1), 0, 0, 10 * second);
+        cenc::PlaceOnTimeline(samples, NewFormat(cenc::TrackKind::Audio, 1), 0, 0, INT64_MAX, 10 * second);
 
         // Assert
         ExpectEqual(cenc::kMaxMediaTicks + 10 * second, samples.at(0).timeTicks, "presentation time");
@@ -809,7 +830,7 @@ namespace
     std::vector<cenc::Sample> NewBufferedSegment(int segment, int64_t start)
     {
         std::vector<cenc::Sample> samples{ NewSample(0, 0, 1), NewSample(1, 1, 1, false) };
-        cenc::PlaceOnTimeline(samples, NewFormat(cenc::TrackKind::Video, 1), segment, start, start);
+        cenc::PlaceOnTimeline(samples, NewFormat(cenc::TrackKind::Video, 1), segment, start, INT64_MAX, start);
         return samples;
     }
 
@@ -862,7 +883,7 @@ namespace
         for (int segment : { 0, 1 })
         {
             std::vector<cenc::Sample> samples{ NewSample(0, 0, 1) };
-            cenc::PlaceOnTimeline(samples, segment == 0 ? before : after, segment, segment * second, segment * second);
+            cenc::PlaceOnTimeline(samples, segment == 0 ? before : after, segment, segment * second, INT64_MAX, segment * second);
             stream->AppendSamples(std::move(samples));
         }
         PROPVARIANT start;
@@ -943,7 +964,8 @@ namespace
         { "ATimelineNeedsAUrlForEverySegmentAndAscendingTimes", ATimelineNeedsAUrlForEverySegmentAndAscendingTimes },
         { "EveryPeriodOfATimelineHasAnInitSegmentAndSegments", EveryPeriodOfATimelineHasAnInitSegmentAndSegments },
         { "SamplesMoveToWhereTheirPeriodPlays", SamplesMoveToWhereTheirPeriodPlays },
-        { "MediaFromBeforeItsPeriodIsCutFromAudioAndShownAtTheStartAsVideo", MediaFromBeforeItsPeriodIsCutFromAudioAndShownAtTheStartAsVideo },
+        { "MediaFromBeforeItsPeriodIsCutFromAudioAndOnlyDecodedAsVideo", MediaFromBeforeItsPeriodIsCutFromAudioAndOnlyDecodedAsVideo },
+        { "MediaFromAfterItsPeriodIsCut", MediaFromAfterItsPeriodIsCut },
         { "ATimeThatWouldWrapIsLimited", ATimeThatWouldWrapIsLimited },
         { "ASeekIntoTheBufferContinuesAfterTheRunThatServesIt", ASeekIntoTheBufferContinuesAfterTheRunThatServesIt },
         { "ARunContinuesAcrossPeriodsThatLeaveAGapOrOverlap", ARunContinuesAcrossPeriodsThatLeaveAGapOrOverlap },

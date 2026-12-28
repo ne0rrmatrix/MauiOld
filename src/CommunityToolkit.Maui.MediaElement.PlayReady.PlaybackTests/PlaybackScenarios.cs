@@ -68,6 +68,7 @@ static class PlaybackScenarios
 		new("timequality", "audio and video that are cut at different times: the video becomes sharper without standing still", FastConnection_PlaysABetterQuality) { Vector = new MicrosoftTestVector(unrestrictedLicense) },
 		new("periods", "a clear Period between two protected ones: plays through all of them, each in time, and ends", SeveralPeriods_PlayOneAfterTheOther) { Vector = movieWithAdvertisement },
 		new("periodsclear", "a clear Period first: the license is requested for the protected one after it, and both play", SeveralPeriods_PlayOneAfterTheOther) { Vector = new MultiPeriodTestVector(new(PeriodSource.Clear, 100, 10), new(PeriodSource.Protected, 0, 10)) },
+		new("periodscut", "a first Period that starts in the middle of a segment plays from its start", SeveralPeriods_PlayOneAfterTheOther) { Vector = new MultiPeriodTestVector(new(PeriodSource.Protected, 10, 10), new(PeriodSource.Clear, 100, 10)) },
 		new("periodsaudio", "Periods whose audio and video are encoded differently play one after the other", SeveralPeriods_PlayOneAfterTheOther) { Vector = new MultiPeriodTestVector(new(PeriodSource.Protected, 0, 10), new(PeriodSource.ClearWithOtherAudio, 100, 10), new(PeriodSource.Protected, 10, 10)) },
 		new("periodsseek", "seeks into another Period and back play on from there", SeekIntoAnotherPeriodAndBack_PlaysOnFromThere) { Vector = movieWithAdvertisement },
 		new("periodsquality", "the video of media with several Periods becomes 1080p without standing still", FastConnection_PlaysTheBestQuality) { Vector = movieWithAdvertisement },
@@ -85,7 +86,7 @@ static class PlaybackScenarios
 		await session.PlayFromStartAsync();
 
 		// Assert
-		await session.WaitForPositionAsync(8_000, "playback never reached 8 s");
+		await session.PlaySmoothlyToAsync(8_000, TimeSpan.FromSeconds(48), "playback never reached 8 s");
 	}
 
 	static async Task SeveralProcesses_AllPlay(PlaybackSession session)
@@ -231,7 +232,7 @@ static class PlaybackScenarios
 			// Act
 			var checkedPosition = (long)period.Start.TotalMilliseconds + 4_000;
 			var remainingMs = checkedPosition - session.Position.TotalMilliseconds;
-			await session.WaitUntilAsync(s => s.PositionMs >= checkedPosition, TimeSpan.FromMilliseconds(remainingMs + 4_000), $"the Period at {period.Start.TotalSeconds} s did not play in time");
+			await session.PlaySmoothlyToAsync(checkedPosition, TimeSpan.FromMilliseconds(remainingMs + 1_500), $"the Period at {period.Start.TotalSeconds} s did not play in time");
 
 			// Assert
 			var decodedHeight = session.Player.TryGetQualitySnapshot(out var snapshot) ? snapshot.DecodedHeight : 0;
@@ -240,7 +241,7 @@ static class PlaybackScenarios
 		}
 
 		// Act
-		await session.WaitForEndAsync(session.Duration - session.Position + TimeSpan.FromSeconds(4));
+		await session.PlaySmoothlyToAsync(long.MaxValue, session.Duration - session.Position + TimeSpan.FromSeconds(4), "the media never ended");
 
 		// Assert
 		session.AssertLastSegmentsWereFetched();

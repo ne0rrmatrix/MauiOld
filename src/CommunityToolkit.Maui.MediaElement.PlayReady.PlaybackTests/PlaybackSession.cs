@@ -103,6 +103,26 @@ sealed partial class PlaybackSession : IDisposable
 	public Task WaitForPositionAsync(long positionMs, string failureMessage) =>
 		WaitUntilAsync(s => s.State is (int)PlayReadyNativeState.Playing && s.PositionMs >= positionMs, TimeSpan.FromMilliseconds(positionMs + 40_000), failureMessage);
 
+	/// <summary>Waits until the media, which plays, reaches <paramref name="positionMs"/> or its end, and throws if it does not play on smoothly meanwhile.</summary>
+	public Task PlaySmoothlyToAsync(long positionMs, TimeSpan timeout, string failureMessage)
+	{
+		var smoothPlayback = new SmoothPlaybackCheck();
+		return WaitUntilAsync(s =>
+		{
+			if (s.State is (int)PlayReadyNativeState.Ended || s.PositionMs >= positionMs)
+			{
+				return true;
+			}
+
+			if (Player.TryGetQualitySnapshot(out var snapshot))
+			{
+				smoothPlayback.Update(snapshot);
+			}
+
+			return false;
+		}, timeout, failureMessage);
+	}
+
 	public Task WaitForEndAsync(TimeSpan timeout) =>
 		WaitUntilAsync(s => s.State is (int)PlayReadyNativeState.Ended, timeout, "the media never ended");
 
@@ -139,8 +159,7 @@ sealed partial class PlaybackSession : IDisposable
 
 	/// <summary>
 	/// Plays on with a quality that adapts to the connection, as PlayReadyMediaPlayer does, until the height of the decoded video satisfies
-	/// <paramref name="isReached"/>, and then for 5 s more. Throws if the video stands still meanwhile: when
-	/// its buffer runs dry, because the position can move on with the sound.
+	/// <paramref name="isReached"/>, and then for 5 s more. Throws if the video stands still meanwhile, or if its buffer runs dry.
 	/// </summary>
 	public async Task PlayUntilDecodedHeightAsync(Func<int, bool> isReached, TimeSpan timeout, string failureMessage)
 	{
@@ -148,6 +167,7 @@ sealed partial class PlaybackSession : IDisposable
 		var decodedHeight = 0;
 		var deadline = Environment.TickCount64 + (long)timeout.TotalMilliseconds;
 		long? reachedTickCount = null;
+		var smoothPlayback = new SmoothPlaybackCheck();
 		while (reachedTickCount is null || Environment.TickCount64 < reachedTickCount + 5_000)
 		{
 			AssertTrue(reachedTickCount is not null || Environment.TickCount64 < deadline, $"{failureMessage} (it is {decodedHeight} pixels high)");
@@ -161,6 +181,7 @@ sealed partial class PlaybackSession : IDisposable
 					Console.WriteLine($"  {snapshot.DecodedWidth}x{decodedHeight} at {snapshot.Snapshot.PositionMs} ms, {snapshot.BufferedMs} ms buffered, surface {snapshot.Snapshot.Width}x{snapshot.Snapshot.Height}");
 				}
 
+				smoothPlayback.Update(snapshot);
 				lowestBufferedMs = Math.Min(lowestBufferedMs, snapshot.BufferedMs);
 				AssertTrue(lowestBufferedMs > 0, $"the video stood still at {snapshot.Snapshot.PositionMs} ms: nothing was buffered");
 				if (reachedTickCount is null && isReached(decodedHeight))

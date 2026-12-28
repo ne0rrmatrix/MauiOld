@@ -68,6 +68,7 @@ struct PlayReadyNativeQualitySnapshot
 	public ulong DownloadMs;
 	public int DecodedWidth;
 	public int DecodedHeight;
+	public uint RenderedFrameCount;
 }
 
 /// <summary>

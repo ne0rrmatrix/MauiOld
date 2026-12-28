@@ -67,7 +67,7 @@ namespace
         cenc::ParseSegment(segment, info, samples, decodeTicks);
         CheckSamples(samples, info, segment.size());
 
-        cenc::PlaceOnTimeline(samples, std::make_shared<cenc::InitInfo>(info), 0, 20'000'000, -10'000'000);
+        cenc::PlaceOnTimeline(samples, std::make_shared<cenc::InitInfo>(info), 0, 20'000'000, 40'000'000, -10'000'000);
         for (auto& sample : samples)
         {
             // A time that wrapped would be far past the limit of the times that the parser accepts
