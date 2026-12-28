@@ -393,6 +393,9 @@ partial class MediaManager : IDisposable
 
 	protected virtual partial void PlatformUpdateShouldShowPlaybackControls()
 	{
+		// The MediaPlayerElement gets it as well: it shows the next source that is not protected
+		protectedMediaPlayer?.SetAreTransportControlsShown(MediaElement.ShouldShowPlaybackControls);
+
 		if (Player is null)
 		{
 			return;
@@ -620,6 +623,9 @@ partial class MediaManager : IDisposable
 
 	protected virtual partial void PlatformUpdateShouldLoopPlayback()
 	{
+		// The MediaPlayer gets it as well: it plays the next source that is not protected
+		protectedMediaPlayer?.SetIsLooping(MediaElement.ShouldLoopPlayback);
+
 		if (Player is null)
 		{
 			return;
@@ -1336,6 +1342,8 @@ partial class MediaManager : IDisposable
 		newPlayer.SetAspect(MediaElement.Aspect);
 		newPlayer.SetVolume(MediaElement.Volume);
 		newPlayer.SetIsMuted(MediaElement.ShouldMute);
+		newPlayer.SetIsLooping(MediaElement.ShouldLoopPlayback);
+		newPlayer.SetAreTransportControlsShown(MediaElement.ShouldShowPlaybackControls);
 
 		// As the MediaPlayer's AutoPlay does for unprotected media; a Speed of 0 pauses, as PlatformUpdateSpeed does
 		if (!IsZero<double>(MediaElement.Speed))

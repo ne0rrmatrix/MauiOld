@@ -60,6 +60,10 @@ public sealed class WinFakeProtectedMediaPlayer(IProtectedMediaPlayerHost host) 
 
 	public void SetIsMuted(bool isMuted) => calls.Enqueue(new(nameof(SetIsMuted), isMuted));
 
+	public void SetIsLooping(bool isLooping) => calls.Enqueue(new(nameof(SetIsLooping), isLooping));
+
+	public void SetAreTransportControlsShown(bool areTransportControlsShown) => calls.Enqueue(new(nameof(SetAreTransportControlsShown), areTransportControlsShown));
+
 	public void SetAspect(Aspect aspect) => calls.Enqueue(new(nameof(SetAspect), aspect));
 
 	public void SetIsShownFullScreen(bool isShownFullScreen) => calls.Enqueue(new(nameof(SetIsShownFullScreen), isShownFullScreen));
@@ -420,6 +424,51 @@ public class ProtectedMediaWindowsTests : WinMediaTestBase
 		// Assert
 		Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.Seek), TimeSpan.FromSeconds(7)), player.TakeCalls());
 		Assert.Equal(1, Volatile.Read(ref seekCompletedCount));
+	}
+
+	[Theory]
+	[InlineData(false, true)]
+	[InlineData(true, false)]
+	public async Task LoopingAndTheTransportControlsFollowTheMediaElementFromTheStart(bool shouldLoop, bool shouldShowControls)
+	{
+		// Arrange
+		var factory = new WinFakeProtectedMediaPlayerFactory();
+
+		// Act
+		var (view, handler, player) = await ConnectProtectedAsync(factory, view =>
+		{
+			view.ShouldLoopPlayback = shouldLoop;
+			view.ShouldShowPlaybackControls = shouldShowControls;
+		});
+
+		// Assert
+		var calls = player.TakeCalls();
+		Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetIsLooping), shouldLoop), calls);
+		Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetAreTransportControlsShown), shouldShowControls), calls);
+
+		await InvokeOnMainThreadAsync(() =>
+		{
+			// Act
+			view.ShouldLoopPlayback = !shouldLoop;
+			view.ShouldShowPlaybackControls = !shouldShowControls;
+		});
+
+		// Assert
+		calls = player.TakeCalls();
+		Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetIsLooping), !shouldLoop), calls);
+		Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetAreTransportControlsShown), !shouldShowControls), calls);
+
+		// Act: media that is not protected plays in the MediaPlayerElement, which must have the settings changed meanwhile
+		await SetSourceAsync(view, MediaSource.FromFile(WinMediaAssets.VideoPath));
+
+		// Assert
+		await WaitUntilOnUiAsync(() => ShowsMediaPlayerElement(handler), "The MediaPlayerElement was never shown again.");
+		await InvokeOnMainThreadAsync(() =>
+		{
+			var mediaPlayerElement = handler.MauiView.Children.OfType<MediaPlayerElement>().Single();
+			Assert.Equal(!shouldLoop, mediaPlayerElement.MediaPlayer.IsLoopingEnabled);
+			Assert.Equal(!shouldShowControls, mediaPlayerElement.AreTransportControlsEnabled);
+		});
 	}
 
 	[Fact]

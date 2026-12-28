@@ -1,6 +1,8 @@
 using CommunityToolkit.Maui.Core;
+using CommunityToolkit.Maui.PlayReady;
 using CommunityToolkit.Maui.PlayReady.PlaybackTests;
 using CommunityToolkit.Maui.Views;
+using Visibility = Microsoft.UI.Xaml.Visibility;
 
 namespace CommunityToolkit.Maui.DeviceTests;
 
@@ -111,6 +113,79 @@ public class PlayReadyPlaybackWindowsTests : WinMediaTestBase
 			Assert.Equal(1, endedCount);
 			Assert.Equal(1, openedCount);
 			Assert.InRange(view.Position, view.Duration - TimeSpan.FromSeconds(1), view.Duration + TimeSpan.FromSeconds(1));
+		});
+	}
+
+	[Fact]
+	public async Task ProtectedMediaThatLoopsPlaysFromItsStartAgainWithoutEndingUntilLoopingIsTurnedOff()
+	{
+		// Arrange
+		var view = NewMediaElement(view =>
+		{
+			view.ShouldAutoPlay = true;
+			view.ShouldMute = true;
+			view.ShouldLoopPlayback = true;
+		});
+		var failures = RecordFailures(view);
+		var endedCount = 0;
+		var states = new List<MediaElementState>();
+		view.MediaEnded += (_, _) => endedCount++;
+		view.StateChanged += (_, e) => states.Add(e.NewState);
+
+		await RunInThePageAsync(view, async () =>
+		{
+			view.Source = NewTestSource();
+			await WaitUntilOnUiAsync(() => view.Position > TimeSpan.FromSeconds(1) || failures.Any(), "The protected media never played.", openTimeoutMilliseconds);
+			states.Clear();
+
+			// Act
+			await view.SeekTo(view.Duration - TimeSpan.FromSeconds(4));
+			await WaitUntilOnUiAsync(() => view.Position > view.Duration - TimeSpan.FromSeconds(3) || failures.Any(), "The protected media never played near its end.", openTimeoutMilliseconds);
+			await WaitUntilOnUiAsync(() => (view.Position > TimeSpan.FromSeconds(1) && view.Position < TimeSpan.FromSeconds(20)) || failures.Any(), "The protected media never played from its start again.", openTimeoutMilliseconds);
+
+			// Assert
+			Assert.Empty(failures.Select(f => f.ErrorMessage));
+			Assert.Equal(0, endedCount);
+			Assert.Equal(MediaElementState.Playing, view.CurrentState);
+			Assert.DoesNotContain(MediaElementState.Stopped, states);
+			Assert.DoesNotContain(MediaElementState.Paused, states);
+
+			// Act
+			view.ShouldLoopPlayback = false;
+			await view.SeekTo(view.Duration - TimeSpan.FromSeconds(4));
+			await WaitUntilOnUiAsync(() => endedCount > 0 || failures.Any(), "The protected media never ended once it no longer looped.", openTimeoutMilliseconds);
+
+			// Assert
+			Assert.Empty(failures.Select(f => f.ErrorMessage));
+			Assert.Equal(1, endedCount);
+		});
+	}
+
+	[Fact]
+	public async Task TheTransportControlsOfProtectedMediaAreShownOnlyWhenTheMediaElementShowsThem()
+	{
+		// Arrange
+		var view = NewMediaElement(view => view.ShouldShowPlaybackControls = false);
+		var failures = RecordFailures(view);
+
+		await RunInThePageAsync(view, async () =>
+		{
+			PlayReadyVideoView? FindVideoView() => ((WinMediaHandler?)view.Handler)?.MauiView.Children.OfType<PlayReadyVideoView>().FirstOrDefault();
+			Visibility? GetControlsVisibility() => FindVideoView()?.Children.OfType<DrmTransportOverlay>().Single().Visibility;
+
+			// Act
+			view.Source = NewTestSource();
+			await WaitUntilOnUiAsync(() => FindVideoView() is not null || failures.Any(), "The view of the protected media was never shown.", openTimeoutMilliseconds);
+
+			// Assert
+			Assert.Empty(failures.Select(f => f.ErrorMessage));
+			Assert.Equal(Visibility.Collapsed, GetControlsVisibility());
+
+			// Act
+			view.ShouldShowPlaybackControls = true;
+
+			// Assert
+			Assert.Equal(Visibility.Visible, GetControlsVisibility());
 		});
 	}
 

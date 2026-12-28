@@ -63,7 +63,7 @@ source.HttpHeaders["Authorization"] = "Bearer " + accessToken;
 mediaElement.Source = source;
 ```
 
-Play, Pause, Stop, SeekTo, Speed, Volume, ShouldMute and Aspect work as they do for other media, and MediaElement reports the state, position, duration and size of the video, MediaOpened, MediaEnded and MediaFailed.
+Play, Pause, Stop, SeekTo, Speed, Volume, ShouldMute, ShouldLoopPlayback, ShouldShowPlaybackControls and Aspect work as they do for other media, and MediaElement reports the state, position, duration and size of the video, MediaOpened, MediaEnded and MediaFailed.
 
 As for other media, the transport controls have a captions button when the media has captions, and an audio button when it has more than one audio track. Captions are off until the user selects them, and selecting the same captions again turns them off. They are shown in the user's caption style (Windows Settings, Accessibility, Captions). Another audio track opens the media again at the same position, so playback pauses for a few seconds and the state is Buffering meanwhile.
 
@@ -80,7 +80,7 @@ As for other media, the transport controls have a captions button when the media
 - One protected video plays at a time in a process: the native PlayReady session is process-wide, and protected media that opens stops the protected media that was playing.
 - Only DASH manifests whose SegmentTemplate uses `$Number$` (with a SegmentTimeline or a duration) are supported, with one Period. Live streams are not. `$RepresentationID$`, `$Bandwidth$` and BaseURL elements are resolved; `$Time$` and number formats such as `$Number%05d$` are not. The video opens with the Representation of the lowest bandwidth and then adapts to the speed of the connection, among the Representations of its AdaptationSet that have the same segments and key. The first Representation of the selected audio AdaptationSet plays. HLS and Smooth Streaming are not supported.
 - Captions must be WebVTT in fragmented MP4 segments (`wvtt`), not encrypted. TTML (`stpp`) and captions in a single `.vtt` file are not offered in the menu. Their text is shown without the position and the styles of the WebVTT cue.
-- ShouldShowPlaybackControls and ShouldLoopPlayback have no effect on protected media: its transport controls are always shown, and it does not loop. They have no Cast button.
+- The transport controls have no Cast button.
 - A license that the server marks as persistent is requested twice each time the media opens, because the player only learns this from the first license. The PlayReady data of the app is kept in %LOCALAPPDATA%\CommunityToolkit.Maui\PlayReady.
 - It has been tested on x64 with public PlayReady test vectors of Axinom (persistent licenses) and Microsoft (persistent and non-persistent licenses, expired and refused ones, and HDCP). On ARM64 the native player is tested with the Axinom vectors (the license, playback, seeks and the end of the media), but not yet inside MediaElement.
 

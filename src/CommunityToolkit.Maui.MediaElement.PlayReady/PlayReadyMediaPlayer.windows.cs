@@ -2,6 +2,7 @@ using CommunityToolkit.Maui.Core;
 using Microsoft.Maui;
 using Microsoft.UI.Xaml;
 using Style = Microsoft.UI.Xaml.Style;
+using Visibility = Microsoft.UI.Xaml.Visibility;
 
 namespace CommunityToolkit.Maui.PlayReady;
 
@@ -59,6 +60,7 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 	ulong appliedSeekSequence;
 	double volume = 1;
 	bool isMuted;
+	bool isLooping;
 	bool hasReportedMediaOpened;
 	bool isDisposed;
 
@@ -175,6 +177,11 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		transportControls.UpdateIsMuted(isMuted);
 		ApplyVolume();
 	}
+
+	public void SetIsLooping(bool isLooping) => this.isLooping = isLooping;
+
+	public void SetAreTransportControlsShown(bool areTransportControlsShown) =>
+		transportControls.Visibility = areTransportControlsShown ? Visibility.Visible : Visibility.Collapsed;
 
 	public void SetAspect(Aspect aspect) => view.SetAspect(aspect);
 
@@ -347,6 +354,14 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 
 		if (state == lastState)
 		{
+			return;
+		}
+
+		if (state is PlayReadyNativeState.Ended && isLooping)
+		{
+			// Until the native player applies this seek, its snapshots still read as ended, and the check above leaves them out
+			Seek(TimeSpan.Zero);
+			nativePlayer.Play();
 			return;
 		}
 

@@ -33,7 +33,7 @@ public interface IProtectedMediaPlayerFactory
 	/// </param>
 	/// <returns>
 	/// The player, which the MediaElement shows and disposes of. Once the task completes, the MediaElement sets the player's aspect, volume,
-	/// mute and speed, then calls <see cref="IProtectedMediaPlayer.Play"/> or <see cref="IProtectedMediaPlayer.Pause"/>: the player should not
+	/// mute, speed, looping and whether its transport controls are shown, then calls <see cref="IProtectedMediaPlayer.Play"/> or <see cref="IProtectedMediaPlayer.Pause"/>: the player should not
 	/// start playing before that.
 	/// </returns>
 	/// <exception cref="OperationCanceledException"><paramref name="token"/> was cancelled: the MediaElement reports no failure.</exception>
