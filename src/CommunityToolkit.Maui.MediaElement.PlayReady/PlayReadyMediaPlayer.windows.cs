@@ -29,7 +29,8 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 	// DRM_E_INVALID_LICENSE: also what a license with an output protection that Windows does not know fails with
 	const int licenseInvalid = unchecked((int)0x8004C006);
 
-	// ERROR_GRAPHICS_OPM_NOT_SUPPORTED: Windows cannot switch on the output protection of the display
+	// ERROR_GRAPHICS_OPM_NOT_SUPPORTED: Windows cannot switch on the output protection of the display. A license without the play enabler for
+	// unknown outputs fails with it on every display that Windows cannot identify, also when the license asks for no protection
 	const int outputProtectionUnavailable = unchecked((int)0xC0262500);
 
 	readonly PlayReadyOpenRequest openRequest;
@@ -302,7 +303,7 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		licenseRejected => "Windows did not accept the PlayReady license of the media.",
 		licenseExpired or licenseExpiredDuringPlayback => "The PlayReady license of the media has expired.",
 		licenseInvalid => "The PlayReady license of the media is not valid, or it requires a protection that Windows does not support.",
-		outputProtectionUnavailable => "Windows cannot protect the video on its way to the display, which protected media needs. The display may not support HDCP, or the app may be running in a remote session.",
+		outputProtectionUnavailable => "The PlayReady license of the media does not allow it to play on this display, because Windows cannot protect the video on its way there. The display may not support HDCP, or it may be the display of a virtual machine or a remote session.",
 		_ => $"The native PlayReady component failed (0x{unchecked((uint)errorCode):X8}). The component writes its diagnostics to the debugger output.",
 	};
 
