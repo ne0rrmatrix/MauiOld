@@ -629,15 +629,8 @@
                                 <Border x:Name="MediaTransportControls_Command_Border"
 				            Grid.Column="1"
 				            Grid.Row="2">
-                                    <Grid x:Name="MediaControlsCommandBar" Height="{ThemeResource MTCMediaButtonHeight}">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="Auto" />
-                                            <ColumnDefinition Width="*" />
-                                        </Grid.ColumnDefinitions>
-
-                                        <!-- Left controls -->
-                                        <StackPanel Grid.Column="0" Orientation="Horizontal" HorizontalAlignment="Left">
+                                    <CommandBar x:Name="MediaControlsCommandBar" Margin="0,0" Style="{StaticResource CommandBarStyle}" IsDynamicOverflowEnabled="False">
+                                        <CommandBar.PrimaryCommands>
                                             <AppBarButton x:Name='VolumeMuteButton'
 					                  Style='{StaticResource AppBarButtonStyle}'
 					                  MediaTransportControlsHelper.DropoutOrder='19'>
@@ -716,10 +709,6 @@
 					                            Style='{StaticResource AppBarButtonStyle}'
 					                            MediaTransportControlsHelper.DropoutOrder='7'
 					                            Visibility='Collapsed'/>
-                                        </StackPanel>
-
-                                        <!-- Center controls (play/pause, skip) -->
-                                        <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Center">
                                             <AppBarButton x:Name='SkipBackwardButton'
 					                            Style='{StaticResource AppBarButtonStyle}'
 					                            MediaTransportControlsHelper.DropoutOrder='5'
@@ -769,14 +758,12 @@
                                                     <FontIcon Glyph="&#xED3D;" />
                                                 </AppBarButton.Icon>
                                             </AppBarButton>
-                                        </StackPanel>
-
-                                        <!-- Right controls (zoom, cast, fullscreen) -->
-                                        <StackPanel Grid.Column="2" Orientation="Horizontal" HorizontalAlignment="Right">
                                             <AppBarSeparator x:Name='RightSeparator'
 					                            Height='0'
 					                            Width ='0'
 					                            Margin='0,0' />
+                                          
+                                           
                                             <AppBarButton x:Name='ZoomButton'
 					                            Style='{StaticResource AppBarButtonStyle}'
 					                            MediaTransportControlsHelper.DropoutOrder='9'>
@@ -791,6 +778,15 @@
                                                     <FontIcon Glyph="&#xEC15;" />
                                                 </AppBarButton.Icon>
                                             </AppBarButton>
+                                            <!-- Negative, because WinUI's command bar shows any other collapsed button it doesn't know as soon as there is room -->
+                                            <AppBarButton x:Name='PictureInPictureButton'
+                                                  Style='{StaticResource AppBarButtonStyle}'
+                                                  MediaTransportControlsHelper.DropoutOrder='-1'
+                                                  Visibility='Collapsed'>
+                                                <AppBarButton.Icon>
+                                                    <FontIcon x:Name="PictureInPictureSymbol" Glyph="&#xE8B9;" />
+                                                </AppBarButton.Icon>
+                                            </AppBarButton>
                                             <AppBarButton x:Name='FullWindowButton'
                                                   Style='{StaticResource AppBarButtonStyle}'
                                                   MediaTransportControlsHelper.DropoutOrder='17'>
@@ -798,8 +794,8 @@
                                                     <FontIcon x:Name="FullWindowSymbol" Glyph="&#xE740;" />
                                                 </AppBarButton.Icon>
                                             </AppBarButton>
-                                        </StackPanel>
-                                    </Grid>
+                                        </CommandBar.PrimaryCommands>
+                                    </CommandBar>
                                 </Border>
                             </Grid>
                         </Border>

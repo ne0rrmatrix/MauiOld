@@ -941,6 +941,77 @@ public class ProtectedMediaWindowsTests : WinMediaTestBase
 		}));
 	}
 
+	// A playlist can go from unprotected to protected media while picture-in-picture shows.
+	// Catches: the protected player's view showing in the page behind the small window, which then kept an empty MediaPlayerElement.
+	[Theory]
+	[InlineData(false)]
+	[InlineData(true)]
+	public async Task ProtectedMediaThatReplacesClearMediaInPictureInPictureShowsWhereThePictureInPictureStarted(bool isShownFullScreenFirst)
+	{
+		// Arrange
+		var factory = new WinFakeProtectedMediaPlayerFactory();
+		SetupProtectedMediaBuilder(factory);
+		await RequireMediaPlayerAsync();
+		var mediaElement = NewMediaElement();
+		var handler = await ConnectAsync(mediaElement);
+		var platformView = await InvokeOnMainThreadAsync(() => handler.MauiView);
+		await InvokeOnMainThreadAsync(() =>
+		{
+			platformView.Width = 320;
+			platformView.Height = 180;
+		});
+
+		await HostAsync(platformView, window => RunAgainstTheRunnerPageAsync(async (_, _) =>
+		{
+			var fullScreenPopup = WinMediaReflection.GetField<Popup>(platformView, "popup");
+			var pictureInPicturePopup = WinMediaReflection.GetField<Popup>(platformView, "pictureInPicturePopup");
+			var presenterKindInThePage = window.AppWindow.Presenter.Kind;
+
+			try
+			{
+				if (isShownFullScreenFirst)
+				{
+					WinMediaReflection.Invoke(platformView, "OnFullScreenButtonClick", null, null);
+				}
+
+				WinMediaReflection.Invoke(platformView, "OnPictureInPictureButtonClick", null, null);
+				Assert.Equal(MediaElementScreenState.PictureInPicture, mediaElement.FullScreenState);
+
+				// Act
+				await SetSourceAsync(mediaElement, NewProtectedSource());
+				await AssertionExtensions.AssertEventually(() => mediaElement.FullScreenState is not MediaElementScreenState.PictureInPicture, 5000, 50,
+					"Protected media never ended picture-in-picture.");
+
+				// Assert
+				var player = Assert.Single(factory.Players);
+				Assert.False(pictureInPicturePopup.IsOpen);
+				Assert.Null(pictureInPicturePopup.Child);
+				Assert.Contains(new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.SetIsShownFullScreen), isShownFullScreenFirst), player.TakeCalls());
+
+				if (isShownFullScreenFirst)
+				{
+					Assert.Equal(MediaElementScreenState.FullScreen, mediaElement.FullScreenState);
+					Assert.Equal(Microsoft.UI.Windowing.AppWindowPresenterKind.FullScreen, window.AppWindow.Presenter.Kind);
+					Assert.Same(player.View, Assert.Single(Assert.IsType<WinGrid>(fullScreenPopup.Child).Children));
+
+					// Act
+					player.Host.ToggleFullScreen();
+				}
+
+				// Assert
+				Assert.Equal(MediaElementScreenState.Default, mediaElement.FullScreenState);
+				Assert.Equal(presenterKindInThePage, window.AppWindow.Presenter.Kind);
+				Assert.Same(player.View, Assert.Single(platformView.Children));
+			}
+			finally
+			{
+				window.AppWindow.SetPresenter(Microsoft.UI.Windowing.AppWindowPresenterKind.Default);
+				pictureInPicturePopup.IsOpen = false;
+				fullScreenPopup.IsOpen = false;
+			}
+		}));
+	}
+
 	[Fact]
 	public async Task DisconnectingTheHandlerDisposesTheProtectedPlayer()
 	{

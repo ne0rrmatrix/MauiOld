@@ -34,7 +34,9 @@ public partial class MediaElementHandler : ViewHandler<MediaElement, MauiMediaEl
 	protected override void ConnectHandler(MauiMediaElement platformView)
 	{
 		platformView.FullScreenStateChanged += OnFullScreenStateChanged;
+		platformView.PictureInPictureClosed += OnPictureInPictureClosed;
 		base.ConnectHandler(platformView);
+		platformView.ConnectMediaElement(VirtualView);
 	}
 
 	/// <inheritdoc/>
@@ -44,6 +46,8 @@ public partial class MediaElementHandler : ViewHandler<MediaElement, MauiMediaEl
 		ArgumentNullException.ThrowIfNull(platformView);
 
 		platformView.FullScreenStateChanged -= OnFullScreenStateChanged;
+		platformView.PictureInPictureClosed -= OnPictureInPictureClosed;
+		platformView.DisconnectMediaElement();
 
 		Dispose();
 		UnloadPlatformView(platformView);
@@ -74,4 +78,6 @@ public partial class MediaElementHandler : ViewHandler<MediaElement, MauiMediaEl
 	{
 		MediaManager?.ReportFullScreenState(e.NewState);
 	}
+
+	void OnPictureInPictureClosed(object? sender, EventArgs e) => MediaManager?.WithdrawPlayRequest();
 }

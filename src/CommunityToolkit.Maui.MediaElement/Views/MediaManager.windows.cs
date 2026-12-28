@@ -13,6 +13,7 @@ using Windows.Media;
 using Windows.Media.Playback;
 using Windows.Media.Streaming.Adaptive;
 using Windows.Storage;
+using Windows.Storage.Streams;
 using Windows.System.Display;
 using HttpClient = Windows.Web.Http.HttpClient;
 using HttpMethod = Windows.Web.Http.HttpMethod;
@@ -45,9 +46,17 @@ partial class MediaManager : IDisposable
 		MediaElementState.Stopped,
 	];
 
-	// UpdateMetadata runs on the thread that raised MediaOpened and Dispose on the UI thread: the lock keeps a MediaOpened that is still being
+	// UpdateMetadataOfTheOpenedSource runs on the thread that raised MediaOpened and Dispose on the UI thread: the lock keeps a MediaOpened that is still being
 	// handled from using metadata while Dispose releases it, and from subscribing to the controls again once Dispose cleared them
 	readonly Lock metadataLock = new();
+	// Every source update, and Dispose, changes sourceUpdateVersion: an update that awaits (a file, a header source) applies its source only
+	// while it is still the latest one. The lock keeps the version and the adaptive source of the latest update together across threads.
+	readonly Lock sourceUpdateLock = new();
+
+	// keepReportingStopped and isStopSettling change together: Play(), Stop() and a new source run on the UI thread, the native state changes arrive
+	// on other threads. Nothing calls the native player while it holds the lock.
+	readonly Lock playbackStateLock = new();
+
 	Metadata? metadata;
 	SystemMediaTransportControls? systemMediaControls;
 	HttpClient? headerHttpClient;
@@ -56,21 +65,18 @@ partial class MediaManager : IDisposable
 
 	// Player.MediaPlayer is a XAML property that only the UI thread can read; the player it returns, kept here, can be used on any thread.
 	WindowsMediaElement? mediaPlayer;
-
-	// Every source update, and Dispose, changes sourceUpdateVersion: an update that awaits (a file, a header source) applies its source only
-	// while it is still the latest one. The lock keeps the version and the adaptive source of the latest update together across threads.
-	readonly Lock sourceUpdateLock = new();
 	int sourceUpdateVersion;
 
 	// MediaPlayer.Source stays null for File, Uri and Resource sources, so it cannot tell whether the player was given media
 	bool playerWasGivenMedia;
 
+	// Whether a Play() that came after the latest source update started still stands (a pause, a stop or the close of picture-in-picture withdraws
+	// it). It is meant for the new source, but the player comes to rest when a source replaces its media, and forgets a Play() that came before
+	// that: the Play() is repeated once the new media has opened. UI thread only.
+	bool isPlayRequested;
+
 	// The requests to keep display active are cumulative, this bool makes sure it only gets requested once
 	bool displayActiveRequested;
-
-	// keepReportingStopped and isStopSettling change together: Play(), Stop() and a new source run on the UI thread, the native state changes arrive
-	// on other threads. Nothing calls the native player while it holds the lock.
-	readonly Lock playbackStateLock = new();
 
 	// After Stopped is reported (Stop() or the end of the media) the native player pauses, and can buffer (a network source loading the
 	// position Stop() rewound to, for example), before it settles: those state changes must not overwrite Stopped. Like Play(), a native
@@ -103,8 +109,9 @@ partial class MediaManager : IDisposable
 	/// </para>
 	/// <para>
 	/// Play() makes the request while <see cref="MediaElement.ShouldKeepScreenOn"/> is set, as does turning it on while the media is playing, paused
-	/// or stopped. Pause(), Stop(), turning it off, disposing the manager, and a source update that takes the media out of the player (a
-	/// <see langword="null"/> source, a source without data, or a source that cannot be applied) end the request.
+	/// or stopped. Pause(), Stop(), turning it off, disposing the manager, a new source while <see cref="MediaElement.ShouldAutoPlay"/> is off, and a
+	/// source update that takes the media out of the player (a <see langword="null"/> source, a source without data, or a source that cannot be
+	/// applied) end the request.
 	/// </para>
 	/// </remarks>
 	protected DisplayRequest DisplayRequest { get; } = new();
@@ -123,6 +130,7 @@ partial class MediaManager : IDisposable
 		Player.MediaPlayer.PlaybackSession.NaturalVideoSizeChanged += OnNaturalVideoSizeChanged;
 		Player.MediaPlayer.PlaybackSession.PlaybackRateChanged += OnPlaybackSessionPlaybackRateChanged;
 		Player.MediaPlayer.PlaybackSession.PlaybackStateChanged += OnPlaybackSessionPlaybackStateChanged;
+		Player.MediaPlayer.PlaybackSession.PositionChanged += OnPlaybackSessionPositionChanged;
 		Player.MediaPlayer.PlaybackSession.SeekCompleted += OnPlaybackSessionSeekCompleted;
 		Player.MediaPlayer.MediaFailed += OnMediaElementMediaFailed;
 		Player.MediaPlayer.MediaEnded += OnMediaElementMediaEnded;
@@ -148,6 +156,10 @@ partial class MediaManager : IDisposable
 		GC.SuppressFinalize(this);
 	}
 
+	// For the close of picture-in-picture, where the view pauses the native player itself. Not PlatformPause(): it ends the request to keep the
+	// screen on, which the play button of the controls does not make again
+	internal void WithdrawPlayRequest() => isPlayRequested = false;
+
 	protected virtual partial void PlatformPlay()
 	{
 		lock (playbackStateLock)
@@ -163,6 +175,7 @@ partial class MediaManager : IDisposable
 		else
 		{
 			shouldPlayOpenedProtectedMedia = true;
+			isPlayRequested = true;
 			Player?.MediaPlayer.Play();
 		}
 
@@ -183,6 +196,7 @@ partial class MediaManager : IDisposable
 		else
 		{
 			shouldPlayOpenedProtectedMedia = false;
+			isPlayRequested = false;
 			Player?.MediaPlayer.Pause();
 		}
 
@@ -244,34 +258,14 @@ partial class MediaManager : IDisposable
 			}
 		}
 
-		static void UpdatePosition(in MediaPlayerElement? mediaPlayerElement, in TimeSpan position)
+		void UpdatePosition(in MediaPlayerElement? mediaPlayerElement, in TimeSpan position)
 		{
 			// A queued update can run after the platform view was disposed, which detached the player (SetMediaPlayer(null))
 			if (mediaPlayerElement?.MediaPlayer is WindowsMediaElement player)
 			{
 				player.Position = position;
+				MediaElement.Position = position;
 			}
-		}
-	}
-
-	// Neither CanSeek nor the playback state alone tells whether the player has media (Windows 11 26200): a MediaPlayer without media reports
-	// CanSeek, and takes a position, while its state is None (its state until media is set), and once Pause() has made such a player Paused,
-	// reading its CanSeek throws COMException (E_FAIL). MediaPlayer.Source is no witness either: SetUriSource and SetFileSource, which the
-	// source update uses, leave it null.
-	static bool CanSeekMedia(MediaPlayer player)
-	{
-		if (player.PlaybackSession.PlaybackState is MediaPlaybackState.None)
-		{
-			return false;
-		}
-
-		try
-		{
-			return player.CanSeek;
-		}
-		catch (COMException)
-		{
-			return false;
 		}
 	}
 
@@ -308,16 +302,25 @@ partial class MediaManager : IDisposable
 			isStopSettling = nativeState is MediaPlaybackState.Opening or MediaPlaybackState.Buffering or MediaPlaybackState.Playing;
 		}
 
+		isPlayRequested = false;
+
 		// There's no Stop method so pause the video and reset its position
 		Player.MediaPlayer.Pause();
 
 		// Without media that can seek there is no position to reset, and the platform may refuse to set one
-		if (CanSeekMedia(Player.MediaPlayer))
+		var canSeek = CanSeekMedia(Player.MediaPlayer);
+		if (canSeek)
 		{
 			Player.MediaPlayer.Position = TimeSpan.Zero;
 		}
 
 		MediaElement.CurrentStateChanged(MediaElementState.Stopped);
+
+		if (canSeek)
+		{
+			// The session may raise no PositionChanged for the reset of the paused player. Set after Stopped, whose handlers read where the media stopped.
+			MediaElement.Position = TimeSpan.Zero;
+		}
 
 		if (displayActiveRequested)
 		{
@@ -373,6 +376,7 @@ partial class MediaManager : IDisposable
 		// Only trigger once when going to the paused state
 		if (IsZero<double>(MediaElement.Speed) && previousSpeed > 0)
 		{
+			isPlayRequested = false;
 			Player.MediaPlayer.Pause();
 		}
 		// Only trigger once when we move from the paused state
@@ -380,6 +384,11 @@ partial class MediaManager : IDisposable
 		{
 			MediaElement.Play();
 		}
+	}
+
+	protected virtual partial void PlatformUpdateShouldAllowPictureInPicture()
+	{
+		// The platform view follows the setting itself (MauiMediaElement.RefreshPictureInPictureButton), with the video size
 	}
 
 	protected virtual partial void PlatformUpdateShouldShowPlaybackControls()
@@ -393,6 +402,7 @@ partial class MediaManager : IDisposable
 			MediaElement.ShouldShowPlaybackControls;
 	}
 
+	// UI thread only (MediaPlayerElement.MediaPlayer). PositionChanged keeps firing for media that plays on while the app closes its window (#2067).
 	protected virtual partial void PlatformUpdatePosition()
 	{
 		// A protected media player reports its position itself (IProtectedMediaPlayerHost.ReportPosition)
@@ -405,17 +415,16 @@ partial class MediaManager : IDisposable
 		{
 			return;
 		}
+
 		if (!ParentWindow.Exists)
 		{
-			// Parent window is null, so we can't update the position
-			// This is a workaround for a bug where the timer keeps running after the window is closed
 			return;
 		}
 
-		if (Player is not null
+		if (GetPlayerInUse() is WindowsMediaElement player
 			&& allowUpdatePositionStates.Contains(MediaElement.CurrentState))
 		{
-			MediaElement.Position = Player.MediaPlayer.Position;
+			MediaElement.Position = player.Position;
 		}
 	}
 
@@ -515,8 +524,18 @@ partial class MediaManager : IDisposable
 
 		var wasPlayingProtectedMedia = protectedMediaPlayer is not null;
 		CleanupProtectedMediaPlayer();
+
+		// A player that was told to play while it had no media would start this source without ShouldAutoPlay. It is paused before the first await,
+		// because a Play() that directly follows the new Source is meant for that source
+		if (!MediaElement.ShouldAutoPlay)
+		{
+			PlatformPause();
+		}
+
+		isPlayRequested = false;
 		shouldPlayOpenedProtectedMedia = null;
 
+		// After the pause above, which resets the PlaybackRate of a player without media
 		if (wasPlayingProtectedMedia)
 		{
 			ApplySettingsToMediaPlayer(Player);
@@ -599,6 +618,125 @@ partial class MediaManager : IDisposable
 		}
 	}
 
+	protected virtual partial void PlatformUpdateShouldLoopPlayback()
+	{
+		if (Player is null)
+		{
+			return;
+		}
+
+		Player.MediaPlayer.IsLoopingEnabled = MediaElement.ShouldLoopPlayback;
+	}
+
+	/// <summary>
+	/// Releases the unmanaged resources used by the <see cref="MediaManager"/> and optionally releases the managed resources.
+	/// </summary>
+	/// <param name="disposing"><see langword="true"/> to release both managed and unmanaged resources; <see langword="false"/> to release only unmanaged resources.</param>
+	protected virtual void Dispose(bool disposing)
+	{
+		if (disposing)
+		{
+			isDisposed = true;
+
+			CleanupProtectedMediaPlayer();
+			mauiMediaElement = null;
+
+			lock (sourceUpdateLock)
+			{
+				// A source update that is still opening its source must not apply it any more
+				sourceUpdateVersion++;
+				adaptiveMediaSource?.DownloadRequested -= OnAdaptiveMediaSourceDownloadRequested;
+				adaptiveMediaSource = null;
+			}
+
+			headerHttpClient?.Dispose();
+			headerHttpClient = null;
+
+			CancelMetadataArtworkUpdate();
+
+			lock (metadataLock)
+			{
+				metadata?.Dispose();
+				metadata = null;
+				systemMediaControls = null;
+			}
+
+			mediaPlayer = null;
+
+			if (Player?.MediaPlayer is not null)
+			{
+				if (displayActiveRequested)
+				{
+					DisplayRequest.RequestRelease();
+					displayActiveRequested = false;
+				}
+
+				Player.MediaPlayer.MediaOpened -= OnMediaElementMediaOpened;
+				Player.MediaPlayer.MediaFailed -= OnMediaElementMediaFailed;
+				Player.MediaPlayer.MediaEnded -= OnMediaElementMediaEnded;
+				Player.MediaPlayer.VolumeChanged -= OnMediaElementVolumeChanged;
+				Player.MediaPlayer.IsMutedChanged -= OnMediaElementIsMutedChanged;
+
+				if (Player.MediaPlayer.PlaybackSession is not null)
+				{
+					Player.MediaPlayer.PlaybackSession.NaturalVideoSizeChanged -= OnNaturalVideoSizeChanged;
+					Player.MediaPlayer.PlaybackSession.PlaybackRateChanged -= OnPlaybackSessionPlaybackRateChanged;
+					Player.MediaPlayer.PlaybackSession.PlaybackStateChanged -= OnPlaybackSessionPlaybackStateChanged;
+					Player.MediaPlayer.PlaybackSession.PositionChanged -= OnPlaybackSessionPositionChanged;
+					Player.MediaPlayer.PlaybackSession.SeekCompleted -= OnPlaybackSessionSeekCompleted;
+				}
+			}
+		}
+	}
+
+	// Neither CanSeek nor the playback state alone tells whether the player has media (Windows 11 26200): a MediaPlayer without media reports
+	// CanSeek, and takes a position, while its state is None (its state until media is set), and once Pause() has made such a player Paused,
+	// reading its CanSeek throws COMException (E_FAIL). MediaPlayer.Source is no witness either: SetUriSource and SetFileSource, which the
+	// source update uses, leave it null.
+	static bool CanSeekMedia(MediaPlayer player)
+	{
+		if (player.PlaybackSession.PlaybackState is MediaPlaybackState.None)
+		{
+			return false;
+		}
+
+		try
+		{
+			return player.CanSeek;
+		}
+		catch (COMException)
+		{
+			return false;
+		}
+	}
+
+	static string GetFullAppPackageFilePath(in string filename)
+	{
+		ArgumentNullException.ThrowIfNull(filename);
+
+		var normalizedFilename = NormalizePath(filename);
+		return Path.Combine(AppPackageService.FullAppPackageFilePath, normalizedFilename);
+
+		static string NormalizePath(string filename) => filename.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar);
+	}
+
+	static bool IsZero<TValue>(TValue numericValue) where TValue : INumber<TValue>
+	{
+		return TValue.IsZero(numericValue);
+	}
+
+	// Neither a live stream (its NaturalDuration is TimeSpan.MaxValue) nor media whose duration the player does not know (zero) has an
+	// end to clamp to.
+	static TimeSpan ClampToTheMedia(TimeSpan position, TimeSpan naturalDuration)
+	{
+		if (position < TimeSpan.Zero)
+		{
+			return TimeSpan.Zero;
+		}
+
+		return naturalDuration > TimeSpan.Zero && position > naturalDuration ? naturalDuration : position;
+	}
+
 	async ValueTask<bool> SetPlayerSource(MediaPlayerElement player, MediaSource source, int version)
 	{
 		if (source is UriMediaSource { DrmConfiguration: { Scheme: not DrmScheme.Unknown } drmConfiguration } protectedSource)
@@ -677,101 +815,6 @@ partial class MediaManager : IDisposable
 		}
 
 		throw new NotSupportedException($"{source.GetType().FullName} is not yet supported for {nameof(MediaElement.Source)}");
-	}
-
-	protected virtual partial void PlatformUpdateShouldLoopPlayback()
-	{
-		if (Player is null)
-		{
-			return;
-		}
-
-		Player.MediaPlayer.IsLoopingEnabled = MediaElement.ShouldLoopPlayback;
-	}
-
-	/// <summary>
-	/// Releases the unmanaged resources used by the <see cref="MediaManager"/> and optionally releases the managed resources.
-	/// </summary>
-	/// <param name="disposing"><see langword="true"/> to release both managed and unmanaged resources; <see langword="false"/> to release only unmanaged resources.</param>
-	protected virtual void Dispose(bool disposing)
-	{
-		if (disposing)
-		{
-			isDisposed = true;
-
-			CleanupProtectedMediaPlayer();
-			mauiMediaElement = null;
-
-			lock (sourceUpdateLock)
-			{
-				// A source update that is still opening its source must not apply it any more
-				sourceUpdateVersion++;
-				adaptiveMediaSource?.DownloadRequested -= OnAdaptiveMediaSourceDownloadRequested;
-				adaptiveMediaSource = null;
-			}
-
-			headerHttpClient?.Dispose();
-			headerHttpClient = null;
-
-			lock (metadataLock)
-			{
-				metadata?.Dispose();
-				metadata = null;
-				systemMediaControls = null;
-			}
-
-			mediaPlayer = null;
-
-			if (Player?.MediaPlayer is not null)
-			{
-				if (displayActiveRequested)
-				{
-					DisplayRequest.RequestRelease();
-					displayActiveRequested = false;
-				}
-
-				Player.MediaPlayer.MediaOpened -= OnMediaElementMediaOpened;
-				Player.MediaPlayer.MediaFailed -= OnMediaElementMediaFailed;
-				Player.MediaPlayer.MediaEnded -= OnMediaElementMediaEnded;
-				Player.MediaPlayer.VolumeChanged -= OnMediaElementVolumeChanged;
-				Player.MediaPlayer.IsMutedChanged -= OnMediaElementIsMutedChanged;
-
-				if (Player.MediaPlayer.PlaybackSession is not null)
-				{
-					Player.MediaPlayer.PlaybackSession.NaturalVideoSizeChanged -= OnNaturalVideoSizeChanged;
-					Player.MediaPlayer.PlaybackSession.PlaybackRateChanged -= OnPlaybackSessionPlaybackRateChanged;
-					Player.MediaPlayer.PlaybackSession.PlaybackStateChanged -= OnPlaybackSessionPlaybackStateChanged;
-					Player.MediaPlayer.PlaybackSession.SeekCompleted -= OnPlaybackSessionSeekCompleted;
-				}
-			}
-		}
-	}
-
-	static string GetFullAppPackageFilePath(in string filename)
-	{
-		ArgumentNullException.ThrowIfNull(filename);
-
-		var normalizedFilename = NormalizePath(filename);
-		return Path.Combine(AppPackageService.FullAppPackageFilePath, normalizedFilename);
-
-		static string NormalizePath(string filename) => filename.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar);
-	}
-
-	static bool IsZero<TValue>(TValue numericValue) where TValue : INumber<TValue>
-	{
-		return TValue.IsZero(numericValue);
-	}
-
-	// Neither a live stream (its NaturalDuration is TimeSpan.MaxValue) nor media whose duration the player does not know (zero) has an
-	// end to clamp to.
-	static TimeSpan ClampToTheMedia(TimeSpan position, TimeSpan naturalDuration)
-	{
-		if (position < TimeSpan.Zero)
-		{
-			return TimeSpan.Zero;
-		}
-
-		return naturalDuration > TimeSpan.Zero && position > naturalDuration ? naturalDuration : position;
 	}
 
 	async Task SetUriSourceWithHeaders(Uri uri, IDictionary<string, string> headers, int version)
@@ -884,6 +927,8 @@ partial class MediaManager : IDisposable
 		}
 
 		MediaElement.MediaWidth = MediaElement.MediaHeight = 0;
+		MediaElement.Position = TimeSpan.Zero;
+		MediaElement.Duration = TimeSpan.Zero;
 
 		lock (metadataLock)
 		{
@@ -933,48 +978,73 @@ partial class MediaManager : IDisposable
 		}
 	}
 
-	async ValueTask UpdateMetadata()
+	async ValueTask UpdateMetadataOfTheOpenedSource(int version)
+	{
+		// A MediaOpened handler can replace Source: the replacement is still opening, and its own MediaOpened updates its metadata. Marking it
+		// as opened here would let a change of the artwork read the artwork of media that is still loading.
+		if (!IsCurrentSourceUpdate(version))
+		{
+			return;
+		}
+
+		// From now on a change of the artwork updates this media (PlatformUpdateMetadataArtwork)
+		Volatile.Write(ref openedSourceUpdateVersion, version);
+		await UpdateMetadataOfTheOpenedMedia(version, isArtworkChange: false);
+	}
+
+	async ValueTask UpdateMetadataOfTheOpenedMedia(int version, bool isArtworkChange)
 	{
 		if (Player is null)
 		{
 			return;
 		}
 
+		var token = ReplaceMetadataArtworkUpdate();
+		hasUnreadMetadataArtworkChange = false;
+		var (artworkSource, metadataArtworkUrl) = MetadataArtworkResolver.Resolve(MediaElement);
+		if (artworkSource is null && !string.IsNullOrWhiteSpace(metadataArtworkUrl))
+		{
+			// The string is left out, because it can hold a secret
+#pragma warning disable CS0618 // MetadataArtworkUrl stays supported: it is used while MetadataArtworkSource is null
+			Logger.LogWarning("Unable to load the metadata artwork {ArtworkSource}: it is neither a URL nor a path", nameof(MediaElement.MetadataArtworkUrl));
+#pragma warning restore CS0618
+		}
+
+		// New media shows its title, its artist and the state of the controls at once, without the thumbnail of the previous media: its artwork can
+		// take long to load (a download, a slow stream), and it follows once loaded. A change of the artwork keeps the previous one until then.
+		if (!isArtworkChange && artworkSource is not null && !TryPublishMetadata(version, artworkSource: null, thumbnail: null, token))
+		{
+			return;
+		}
+
+		var artwork = artworkSource is null ? null : await LoadMetadataArtwork(artworkSource, token);
+		if (!TryPublishMetadata(version, artworkSource, artwork?.Thumbnail, token))
+		{
+			return;
+		}
+
+		// The poster of opening media starts empty (PlatformUpdateSource); a change of the artwork replaces the poster of the previous artwork
+		if (artwork is not null || isArtworkChange)
+		{
+			await SetPoster(artwork, version, token);
+		}
+	}
+
+	// Checked under the lock, right before the metadata is published: an older update that was current before it awaited must not overwrite what a
+	// newer update published meanwhile
+	bool TryPublishMetadata(int version, MediaSource? artworkSource, RandomAccessStreamReference? thumbnail, CancellationToken token)
+	{
 		lock (metadataLock)
 		{
 			// No controls: there was no platform view, or the manager was disposed while a MediaOpened was still being handled
-			if (systemMediaControls is null)
+			if (systemMediaControls is null || !IsCurrentMetadataUpdate(version, token))
 			{
-				return;
+				return false;
 			}
 
 			metadata ??= new(systemMediaControls, MediaElement, Dispatcher);
-			metadata.SetMetadata(MediaElement);
-		}
-
-		if (string.IsNullOrEmpty(MediaElement.MetadataArtworkUrl))
-		{
-			return;
-		}
-		// BitmapImage needs an absolute URI (a relative one cannot be converted to a Windows.Foundation.Uri)
-		if (!Uri.TryCreate(MediaElement.MetadataArtworkUrl, UriKind.Absolute, out var metadataArtworkUri))
-		{
-			Trace.TraceError($"{nameof(MediaElement)} unable to update artwork because {nameof(MediaElement.MetadataArtworkUrl)} is not a valid URI");
-			return;
-		}
-
-		if (Dispatcher.IsDispatchRequired)
-		{
-			await Dispatcher.DispatchAsync(() => UpdatePosterSource(Player, metadataArtworkUri));
-		}
-		else
-		{
-			UpdatePosterSource(Player, metadataArtworkUri);
-		}
-
-		static void UpdatePosterSource(in MediaPlayerElement player, in Uri metadataArtworkUri)
-		{
-			player.PosterSource = new BitmapImage(metadataArtworkUri);
+			metadata.SetMetadata(MediaElement, artworkSource, thumbnail);
+			return true;
 		}
 	}
 
@@ -985,18 +1055,32 @@ partial class MediaManager : IDisposable
 			return;
 		}
 
+		// Before MediaOpened is raised, so that a Pause() or Stop() in its handlers has the last word
 		if (Dispatcher.IsDispatchRequired)
 		{
-			Dispatcher.Dispatch(() => SetDuration(MediaElement, Player));
+			Dispatcher.Dispatch(ApplyOpenedMedia);
 		}
 		else
 		{
-			SetDuration(MediaElement, Player);
+			ApplyOpenedMedia();
 		}
+
+		// The version of the media that opened, read before its handlers run: they can replace Source
+		var version = Volatile.Read(ref sourceUpdateVersion);
 
 		MediaElement.MediaOpened();
 
-		await UpdateMetadata();
+		await UpdateMetadataOfTheOpenedSource(version);
+
+		void ApplyOpenedMedia()
+		{
+			SetDuration(MediaElement, Player);
+
+			if (isPlayRequested)
+			{
+				Player?.MediaPlayer?.Play();
+			}
+		}
 
 		static void SetDuration(in IMediaElement mediaElement, in MediaPlayerElement? mediaPlayerElement)
 		{
@@ -1138,6 +1222,9 @@ partial class MediaManager : IDisposable
 			MediaElement?.CurrentStateChanged(newState);
 		}
 
+		// An update that came while the media opened or buffered was dropped, and a player at rest raises no other
+		Dispatcher.Dispatch(PlatformUpdatePosition);
+
 		if (sender.PlaybackState == MediaPlaybackState.Playing && IsZero<double>(sender.PlaybackRate))
 		{
 			Dispatcher.Dispatch(() =>
@@ -1178,8 +1265,14 @@ partial class MediaManager : IDisposable
 		}
 	}
 
+	// Raised on a worker thread, at a pace that Windows chooses and does not document. Not every seek of a paused player raises it, so SeekTo and
+	// Stop set Position themselves.
+	void OnPlaybackSessionPositionChanged(MediaPlaybackSession sender, object args) => Dispatcher.Dispatch(PlatformUpdatePosition);
+
 	void OnPlaybackSessionSeekCompleted(MediaPlaybackSession sender, object args)
 	{
+		// SeekTo wrote the position it asked for, and the player can settle elsewhere
+		Dispatcher.Dispatch(PlatformUpdatePosition);
 		MediaElement?.SeekCompleted();
 	}
 
