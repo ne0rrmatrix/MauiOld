@@ -963,6 +963,50 @@ namespace
         ExpectEqual(48000, sampleRate, "the sample rate in the protected type");
     }
 
+    void VideoOfAnotherSizeIsDeliveredWithoutAFormatChange()
+    {
+        // Arrange: Windows can lose the first keyframe after a format change event, and the keyframe says its format itself
+        auto stream = winrt::make_self<CencMediaStream>();
+        auto format = [](uint32_t height, uint8_t parameterSet)
+        {
+            auto info = std::make_shared<cenc::InitInfo>(*NewFormat(cenc::TrackKind::Video, 1));
+            info->width = height * 16 / 9;
+            info->height = height;
+            info->parameterSets = { 0, 0, 0, 1, parameterSet };
+            return info;
+        };
+        const auto before = format(288, 1), after = format(1080, 2);
+        stream->m_sd = BuildStreamDescriptor(1, { before, true, {} });
+        stream->m_isProtected = true;
+        stream->m_deliveredFormat = before;
+        for (int segment : { 0, 1 })
+        {
+            std::vector<cenc::Sample> samples{ NewSample(0, 0, 1) };
+            cenc::PlaceOnTimeline(samples, segment == 0 ? before : after, segment, segment * second, INT64_MAX, segment * second);
+            stream->AppendSamples(std::move(samples));
+        }
+        PROPVARIANT start;
+        PropVariantInit(&start);
+
+        // Act
+        stream->Start(&start, false, true);
+        winrt::check_hresult(stream->RequestSample(nullptr));
+        winrt::check_hresult(stream->RequestSample(nullptr));
+
+        // Assert
+        std::vector<MediaEventType> types;
+        winrt::com_ptr<IMFMediaEvent> event;
+        while (SUCCEEDED(stream->GetEvent(MF_EVENT_FLAG_NO_WAIT, event.put())))
+        {
+            MediaEventType type = MEUnknown;
+            event->GetType(&type);
+            types.push_back(type);
+            event = nullptr;
+        }
+        const std::vector<MediaEventType> expected{ MEStreamStarted, MEMediaSample, MEMediaSample };
+        ExpectTrue(types == expected, "only the samples follow the start");
+    }
+
     struct Test
     {
         const char* name;
@@ -1020,6 +1064,7 @@ namespace
         { "ASeekIntoTheBufferContinuesAfterTheRunThatServesIt", ASeekIntoTheBufferContinuesAfterTheRunThatServesIt },
         { "ARunContinuesAcrossPeriodsThatLeaveAGapOrOverlap", ARunContinuesAcrossPeriodsThatLeaveAGapOrOverlap },
         { "APeriodWithOtherAudioAnnouncesItsFormatBeforeItsFirstSample", APeriodWithOtherAudioAnnouncesItsFormatBeforeItsFirstSample },
+        { "VideoOfAnotherSizeIsDeliveredWithoutAFormatChange", VideoOfAnotherSizeIsDeliveredWithoutAFormatChange },
     };
 }
 

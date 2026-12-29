@@ -1089,31 +1089,20 @@ struct CencMediaStream : winrt::implements<CencMediaStream, IMFMediaStream>
         ReleaseStarvedLocked();
     }
 
-    /// Publishes the standard format-change event right before the first sample that has another format than the one before: of
-    /// another representation of the video, or of a Period that was encoded differently.
+    /// Publishes the standard format-change event right before the first sound that is encoded differently than the sound before it.
+    ///
+    /// Video needs none: the first frame of every representation and Period carries its own parameter sets, and the decoder takes
+    /// its format from them. The event would even do harm: a frame that is not encrypted can reach the decoder before the event
+    /// does. The decoder then forgets that keyframe, and the picture stands still until the next one.
     void AnnounceFormatLocked(const std::shared_ptr<const cenc::InitInfo>& format)
     {
         const auto previous = std::exchange(m_deliveredFormat, format);
-        if (format == previous || !previous) return;
+        if (format == previous || !previous || format->kind == cenc::TrackKind::Video) return;
+        if (format->asc == previous->asc && format->sampleRate == previous->sampleRate && format->channels == previous->channels) return;
         winrt::com_ptr<IMFMediaTypeHandler> handler;
-        winrt::com_ptr<IMFMediaType> type;
         if (!m_sd || FAILED(m_sd->GetMediaTypeHandler(handler.put()))) return;
-        if (format->kind == cenc::TrackKind::Audio)
-        {
-            if (format->asc == previous->asc && format->sampleRate == previous->sampleRate && format->channels == previous->channels) return;
-            type = BuildStreamType(*format, m_isProtected);
-            handler->SetCurrentMediaType(type.get());
-        }
-        else
-        {
-            if (format->width == previous->width && format->height == previous->height && format->parameterSets == previous->parameterSets) return;
-            // The protected wrapper remains the same stream type: only its display and configuration attributes change. The sample
-            // also carries the new parameter sets, which are the decoder-authoritative configuration for dynamic resolution changes.
-            if (FAILED(handler->GetCurrentMediaType(type.put()))) return;
-            MFSetAttributeSize(type.get(), MF_MT_FRAME_SIZE, format->width, format->height);
-            if (!format->parameterSets.empty())
-                type->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER, format->parameterSets.data(), (UINT32)format->parameterSets.size());
-        }
+        const auto type = BuildStreamType(*format, m_isProtected);
+        handler->SetCurrentMediaType(type.get());
         m_queue->QueueEventParamUnk(MEStreamFormatChanged, GUID_NULL, S_OK, type.get());
     }
 

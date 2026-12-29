@@ -56,6 +56,7 @@ static class PlaybackScenarios
 		new("temporary", "a license that may not be stored plays 8 s", ProtectedMedia_GetsALicenseAndPlays) { Vector = new MicrosoftTestVector(unrestrictedLicense) },
 		new("persistent", "a license that may be stored plays 8 s", ProtectedMedia_GetsALicenseAndPlays) { Vector = new MicrosoftTestVector($"persist:true,sl:150,{allowUnknownOutputs}") },
 		new("qualityup", "on a fast connection the video becomes 1080p without standing still", FastConnection_PlaysTheBestQuality),
+		new("qualityseek", "after the video became 1080p, a seek to 10 min plays on from there without standing still", SeekAfterTheQualityChanged_PlaysOnFromThere),
 		new("qualitydown", "when the connection becomes slow, 1080p video becomes small enough to play on without standing still", ConnectionThatBecomesSlow_PlaysALowerQuality) { OpensBestQuality = true },
 		new("qualityaudio", "another audio track keeps the 1080p video", AnotherAudioTrack_KeepsTheQuality),
 		new("together", "six processes that open protected media at the same time all play it", SeveralProcesses_AllPlay, shortMediaSegmentCount),
@@ -187,6 +188,21 @@ static class PlaybackScenarios
 
 		// Act & Assert
 		await session.PlayUntilDecodedHeightAsync(height => height is 1080, TimeSpan.FromSeconds(40), "the video never became 1080p");
+	}
+
+	static async Task SeekAfterTheQualityChanged_PlaysOnFromThere(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+		await session.PlayUntilDecodedHeightAsync(height => height is 1080, TimeSpan.FromSeconds(40), "the video never became 1080p");
+		var target = TimeSpan.FromMinutes(10);
+
+		// Act
+		await session.SeekAndWaitAsync(target);
+		await session.WaitUntilAsync(s => s.State is (int)PlayReadyNativeState.Playing && s.PositionMs > target.TotalMilliseconds, TimeSpan.FromSeconds(30), "it did not play on after the seek");
+
+		// Assert
+		await session.PlaySmoothlyToAsync((long)target.TotalMilliseconds + 8_000, TimeSpan.FromSeconds(30), "playback never reached 8 s after the seek");
 	}
 
 	static async Task FastConnection_PlaysABetterQuality(PlaybackSession session)
