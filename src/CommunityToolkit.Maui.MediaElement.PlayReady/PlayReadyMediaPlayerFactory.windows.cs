@@ -33,7 +33,7 @@ sealed class PlayReadyMediaPlayerFactory : IProtectedMediaPlayerFactory
 		DashManifest manifest;
 		try
 		{
-			using var httpClient = new HttpClient();
+			using var httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
 			foreach (var (name, value) in request.HttpHeaders)
 			{
 				httpClient.DefaultRequestHeaders.TryAddWithoutValidation(name, value);

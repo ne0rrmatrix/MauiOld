@@ -71,7 +71,7 @@ namespace WWH = winrt::Windows::Web::Http;
 // PlayReadyNativePlayer polls this small blittable snapshot (PlayReadyNativeSnapshot mirrors it field for field).
 struct CtmPlayReadySnapshot
 {
-    int state;          // 0 idle, 1 loading, 2 playing, 3 paused, 4 stopped, 5 error, 6 ended
+    int state;          // 0 idle, 1 loading, 2 playing, 3 paused, 4 stopped, 5 error, 6 ended, 7 waiting for media to arrive
     int errorHr;
     uint64_t handle;    // same-process DirectComposition surface HANDLE
     int width;
@@ -116,6 +116,9 @@ static std::atomic<int32_t>  g_desktopActiveVideoRepresentation{-1};
 static std::atomic<int32_t>  g_desktopDecodedWidth{0}, g_desktopDecodedHeight{0};
 static std::atomic<uint32_t> g_desktopRenderedFrames{0};
 
+// Since when the viewer has waited for media that does not arrive, in the time of AwakeMs; 0 while the media plays or is paused
+static std::atomic<uint64_t> g_waitingSinceMs{0};
+
 // Adaptive-bitrate telemetry. V2 is a separate export: extending the original snapshot in place would make a newer
 // DLL overwrite an older caller's smaller buffer. Every field is copied only when the caller-provided size contains it.
 struct CtmPlayReadySnapshotV2
@@ -130,6 +133,7 @@ struct CtmPlayReadySnapshotV2
     int32_t decodedWidth;    // the size of the video that is shown now: `legacy` has the size of the surface
     int32_t decodedHeight;
     uint32_t renderedFrames; // since the start or the last seek: the position also moves on when only the sound plays
+    int32_t wasSwitchLost;   // 1 when the last representation switch was not made because of the connection: it can be asked for again
 };
 
 #define CTM_SNAPSHOT_HAS(value, size, field) \
@@ -146,6 +150,7 @@ static std::mutex            g_videoSwitchMx;
 static CtmVideoSwitchRequest  g_videoSwitch;
 static std::atomic<uint64_t> g_videoSwitchRequestSeq{0}, g_videoSwitchAppliedSeq{0};
 static std::atomic<bool>     g_videoSwitchKeepsBuffer{false};   // of the newest request
+static std::atomic<bool>     g_wasVideoSwitchLost{false};
 
 // ── Open ABI ───────────────────────────────────────────────────────────────────────────────────────────────────────
 // The managed side hands native a SOURCE DESCRIPTOR (the URL of the DASH init segment and of every media segment, for video
@@ -156,7 +161,8 @@ static std::atomic<bool>     g_videoSwitchKeepsBuffer{false};   // of the newest
 // (native owns the destination buffer, so there is no cross-allocator free).
 typedef void    (__stdcall *CtmLicenseDeliver)(void* deliverCtx, const uint8_t* license, int32_t licenseLen);
 // Called on a CDM/MF thread. Returns 0 (S_OK) when `deliver` was called with a license, 1 (kLicenseRefusedByServer) when the
-// server answered with a refusal, and negative on another failure. `keyIdHex` may be null.
+// server answered with a refusal, 2 (kLicenseServerNotReached) when it could not be reached or was too busy, and negative on
+// another failure. `keyIdHex` may be null.
 typedef int32_t (__stdcall *CtmLicenseCallback)(void* ctx, const uint8_t* challenge, int32_t challengeLen,
                                                const wchar_t* keyIdHex, CtmLicenseDeliver deliver, void* deliverCtx);
 
@@ -195,6 +201,14 @@ static void LogLine(const std::string& s)
 {
     OutputDebugStringA((s + "\n").c_str());
     std::fputs((s + "\n").c_str(), stderr);
+}
+
+// The time that the PC was awake: a PC that slept has not waited for the network, which needs a moment to come back afterwards
+static uint64_t AwakeMs()
+{
+    ULONGLONG time = 0;
+    QueryUnbiasedInterruptTime(&time);
+    return time / 10'000;
 }
 
 static std::string HrText(HRESULT hr)
@@ -294,12 +308,15 @@ struct MediaEngineNotify : public IMFMediaEngineNotify
 // play/pause LEVEL against IMFMediaEngine::IsPaused (a command is reissued only while the engine has not reached the
 // requested level), then applies the pending volume and rate slots. Runs on the session thread only. The custom CENC source implements the
 // corresponding pause/resume/seek events in CencMediaSource.h.
-static void ReconcileTransport(IMFMediaEngine* engine, IMFMediaEngineEx* engineEx, bool waitForSeekBuffer = false)
+//
+// `isWaiting` holds the engine paused until the media that it needs has arrived. Without that, its clock runs on without a picture
+// when only the video is missing, and skips what arrives late.
+static void ReconcileTransport(IMFMediaEngine* engine, IMFMediaEngineEx* engineEx, bool isWaiting)
 {
     uint64_t seekSeq = g_desktopSeekRequestSeq.load(std::memory_order_acquire);
     bool hasAppliedSeek = false;
     if (seekSeq != g_desktopSeekAppliedSeq.load(std::memory_order_acquire) &&
-        (!waitForSeekBuffer || g_desktopSeekBufferedSeq.load(std::memory_order_acquire) == seekSeq))
+        g_desktopSeekBufferedSeq.load(std::memory_order_acquire) == seekSeq)
     {
         int64_t seekMs = g_desktopSeekMs.load(std::memory_order_acquire);
         // Scrub/preview seeks ask for APPROXIMATE: the engine lands on the nearest keyframe instead of decoding a
@@ -332,13 +349,13 @@ static void ReconcileTransport(IMFMediaEngine* engine, IMFMediaEngineEx* engineE
     bool atEnd = durSec > 0.0 && nowSec >= durSec - 0.05;
     if (wantsPlay)
     {
-        if (!atEnd && engine->IsPaused())
+        if (!atEnd && !isWaiting && engine->IsPaused())
         {
             HRESULT hr = engine->Play();
             if (FAILED(hr)) LogLine("[transport] Play failed hr=" + HrText(hr));
         }
     }
-    else
+    if (!wantsPlay || isWaiting)
     {
         if (!engine->IsPaused())
         {
@@ -370,7 +387,7 @@ static void ReconcileTransport(IMFMediaEngine* engine, IMFMediaEngineEx* engineE
     // 6 = ended: play intent is standing but the clock sits at the end of the presentation. Storing plain paused (3)
     // here would overwrite the ENDED event's state every tick and hide the end from the managed side. The atEnd check
     // also covers a missed ENDED event. A seek to the end while PAUSED keeps reading as paused (no play intent).
-    StoreSessionState(wantsPlay && atEnd ? 6 : paused ? 3 : 2);
+    StoreSessionState(wantsPlay && atEnd ? 6 : wantsPlay && isWaiting ? 7 : paused ? 3 : 2);
     g_desktopPositionMs.store((int64_t)(nowSec * 1000.0), std::memory_order_release);
     // Published after the state and position it produced, and the snapshot reads it first: a snapshot that shows the
     // seek applied never shows the state from before it (the managed player reads that "ended" as a new end of the media)
@@ -431,6 +448,9 @@ static constexpr HRESULT kDeviceSecurityLevelTooLow = (HRESULT)0x8004A004;
 // MSPR_E_HWDRM_NOT_SUPPORTED
 static constexpr HRESULT kHardwareDrmNotSupported = (HRESULT)0x8004B8CE;
 static constexpr int32_t kLicenseRefusedByServer = 1;
+static constexpr int32_t kLicenseServerNotReached = 2;
+// The error of a license request that got no answer: another one can succeed
+static constexpr HRESULT kNoAnswerFromLicenseServer = MF_E_NETWORK_RESOURCE_FAILURE;
 
 // Set when a license was refused for a reason that hardware DRM can solve. A license server does not say in a standard way that it
 // wants hardware DRM, so every refusal counts.
@@ -595,7 +615,7 @@ static void HandleCdmKeyMessage(LicenseRequest& request, const BYTE* msg, DWORD 
             LogLine("[cdm] license callback failed rc=" + HrText((HRESULT)rc) + " (" + std::to_string(license.size()) +
                     " bytes); the key cannot become usable");
             if (rc == kLicenseRefusedByServer) g_canHardwareDrmHelp.store(true);
-            FailLicenseRequest(request, kLicenseTypeError);
+            FailLicenseRequest(request, rc == kLicenseServerNotReached ? kNoAnswerFromLicenseServer : kLicenseTypeError);
         }
     }
     catch (winrt::hresult_error const& e) { LogLine("[cdm] KeyMessage failed hr=" + HrText(e.code().value)); }
@@ -895,14 +915,17 @@ static WWH::HttpClient& SessionHttpClient()
 
 // Far above a segment of 4K video: a response without an end must not exhaust the app's memory
 static constexpr uint64_t kMaxDownloadBytes = 256ULL * 1024 * 1024;
+static constexpr int kResponseTooLarge = 413;
 
 // Synchronous HTTP GET -> bytes. `mediaSegment` counts the transfer in the adaptive-bitrate telemetry (body bytes and
 // body transfer time only: connect, TLS and time-to-first-byte are round-trip time, not throughput), while it runs, so that
-// a connection that becomes slow shows before a large segment has arrived. `cancel`, when
-// supplied, is polled while the request is in flight so a seek or a shutdown does not wait out a whole segment.
-static std::vector<uint8_t> HttpGetBytes(const std::wstring& url, int& status, const std::wstring& extraHeaders = L"",
-                                         bool mediaSegment = false, const std::function<bool()>& cancel = nullptr)
+// a connection that becomes slow shows before a large segment has arrived. `cancel` is polled while the request is in flight so a
+// seek or a shutdown does not wait out a whole segment. `status` is the HTTP status, or a failed HRESULT, which is negative, when no complete answer arrived.
+static std::vector<uint8_t> HttpGetBytes(const std::wstring& url, int& status, const std::wstring& extraHeaders,
+                                         bool mediaSegment, const std::function<bool()>& cancel)
 {
+    // A network that disappears, or a server that hangs, often reports nothing: Windows would wait for minutes
+    constexpr uint64_t kLongestSilenceMs = 10'000;
     status = 0;
     try
     {
@@ -924,13 +947,12 @@ static std::vector<uint8_t> HttpGetBytes(const std::wstring& url, int& status, c
         // ResponseHeadersRead (not the default ResponseContentRead) splits the two phases: this returns once the status
         // line and headers are in, so everything after it is body transfer.
         auto sendOp = SessionHttpClient().SendRequestAsync(req, WWH::HttpCompletionOption::ResponseHeadersRead);
-        if (cancel)
+        uint64_t lastAnswerMs = AwakeMs();
+        while (sendOp.Status() == winrt::Windows::Foundation::AsyncStatus::Started)
         {
-            while (sendOp.Status() == winrt::Windows::Foundation::AsyncStatus::Started)
-            {
-                if (cancel()) { sendOp.Cancel(); status = -1; return {}; }
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            }
+            if (cancel()) { sendOp.Cancel(); status = -1; return {}; }
+            if (AwakeMs() - lastAnswerMs > kLongestSilenceMs) { sendOp.Cancel(); status = HRESULT_FROM_WIN32(ERROR_TIMEOUT); return {}; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         auto resp = sendOp.get();
         status = (int)resp.StatusCode();
@@ -950,16 +972,24 @@ static std::vector<uint8_t> HttpGetBytes(const std::wstring& url, int& status, c
             countedMs = elapsedMs;
         };
         constexpr uint64_t kCountIntervalMs = 250;
+        uint64_t answeredBytes = 0;
+        lastAnswerMs = AwakeMs();
         while (readOp.Status() == winrt::Windows::Foundation::AsyncStatus::Started)
         {
             const uint64_t elapsedMs = GetTickCount64() - bodyStartMs;
             if (elapsedMs >= countedMs + kCountIntervalMs) countTransfer(receivedBytes->load(std::memory_order_relaxed), elapsedMs);
-            if (cancel && cancel()) { readOp.Cancel(); status = -1; return {}; }
+            if (cancel()) { readOp.Cancel(); status = -1; return {}; }
+            if (receivedBytes->load(std::memory_order_relaxed) != answeredBytes)
+            {
+                answeredBytes = receivedBytes->load(std::memory_order_relaxed);
+                lastAnswerMs = AwakeMs();
+            }
+            if (AwakeMs() - lastAnswerMs > kLongestSilenceMs) { readOp.Cancel(); status = HRESULT_FROM_WIN32(ERROR_TIMEOUT); return {}; }
             if (receivedBytes->load(std::memory_order_relaxed) > kMaxDownloadBytes)
             {
                 readOp.Cancel();
                 LogLine("[http] a download was stopped at " + std::to_string(kMaxDownloadBytes >> 20) + " MB");
-                status = -(int)ERROR_FILE_TOO_LARGE;
+                status = kResponseTooLarge;   // not a problem of the connection: no other attempt helps
                 return {};
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -972,7 +1002,7 @@ static std::vector<uint8_t> HttpGetBytes(const std::wstring& url, int& status, c
         countTransfer((uint64_t)out.size(), std::max<uint64_t>(countedMs + 1, transferMs));
         return out;
     }
-    catch (winrt::hresult_error const& e) { status = -(int)(uint32_t)e.code().value; return {}; }
+    catch (winrt::hresult_error const& e) { status = e.code().value; return {}; }
 }
 
 // The media engine extension (MF_MEDIA_ENGINE_EXTENSION): its BeginCreateObject hands the engine our custom source, so
@@ -1156,6 +1186,7 @@ static HRESULT EnsureKey(const cenc::InitInfo& format, bool isRequired)
     if (IsKeyUsable(keyId) || (SUCCEEDED(error) && isRequired)) return S_OK;
     if (SUCCEEDED(error)) error = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
     ForgetLicenseRequest(request);
+    if (error == kNoAnswerFromLicenseServer) return error;
     std::lock_guard<std::mutex> lock(g_licenseMx);
     g_refusedKeys.emplace(keyId, error);
     return error;
@@ -1178,12 +1209,47 @@ struct FetchedTrack
     const char* Name() const { return kind == cenc::TrackKind::Video ? "video" : "audio"; }
 };
 
-enum class FetchResult { Fetched, Failed, Unsupported, NoLicense };   // Failed also when it was cancelled
+// NoConnection: no answer, or one that says that the server is busy or out of order (also when it was cancelled). Failed: the server
+// answered that it does not have the file.
+enum class FetchResult { Fetched, NoConnection, Failed, Unsupported, NoLicense };
 
 static HRESULT ErrorOf(const FetchedTrack& track, FetchResult result)
 {
-    if (result == FetchResult::NoLicense) return track.licenseError;
+    if (FAILED(track.licenseError)) return track.licenseError;
     return result == FetchResult::Unsupported ? MF_E_UNSUPPORTED_FORMAT : MF_E_NET_READ;
+}
+
+static std::string StatusText(int httpStatus)
+{
+    return httpStatus < 0 ? "no complete answer, hr=" + HrText(httpStatus) : "HTTP " + std::to_string(httpStatus);
+}
+
+static FetchResult FailureOf(int httpStatus)
+{
+    constexpr int kRequestTimeout = 408, kTooManyRequests = 429, kServerError = 500;
+    const bool canPass = httpStatus < 0 || httpStatus == kRequestTimeout || httpStatus == kTooManyRequests || httpStatus >= kServerError;
+    return canPass ? FetchResult::NoConnection : FetchResult::Failed;
+}
+
+// Repeats `fetch`, after growing pauses, until it succeeds or cannot succeed. A connection that fails is tried again until
+// `isOutOfTime`, and a file that the server does not have a few times: a busy CDN also says that for a moment.
+static FetchResult FetchWithRetries(const std::function<FetchResult()>& fetch, const std::function<bool()>& cancel,
+                                    const std::function<bool()>& isOutOfTime)
+{
+    constexpr int kRetriesOfAMissingFile = 3;
+    constexpr int kLongestPauseSeconds = 3;
+    int missingCount = 0;
+    for (int attempt = 1; ; attempt++)
+    {
+        const FetchResult result = fetch();
+        if (cancel() || (result != FetchResult::Failed && result != FetchResult::NoConnection)) return result;
+        if (result == FetchResult::Failed && ++missingCount > kRetriesOfAMissingFile) return result;
+        // At least twice: one request that is never answered can use up the time
+        if (result == FetchResult::NoConnection && attempt > 1 && isOutOfTime()) return result;
+        for (int waitedMs = 0; waitedMs < (std::min)(attempt, kLongestPauseSeconds) * 1000 && !cancel(); waitedMs += 50)
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        if (cancel()) return result;
+    }
 }
 
 // Why the pipeline cannot play a Period with this init segment, or null when it can
@@ -1207,8 +1273,8 @@ static FetchResult FetchFormat(FetchedTrack& track, int period, const std::funct
     const std::string name = std::string("[cenc] ") + track.Name() + " init segment of Period " + std::to_string(period);
     if (status != 200)
     {
-        if (!cancel()) LogLine(name + " failed (HTTP " + std::to_string(status) + ")");
-        return FetchResult::Failed;
+        if (!cancel()) LogLine(name + " failed (" + StatusText(status) + ")");
+        return FailureOf(status);
     }
     auto format = std::make_shared<cenc::InitInfo>();
     const char* problem = cenc::ParseInit(bytes, *format) ? DescribeUnsupported(track, *format) : "it has no usable H.264 or AAC sample entry";
@@ -1238,6 +1304,7 @@ static FetchResult FindEncryptedFormat(FetchedTrack& track, const std::function<
 // of the presentation.
 static FetchResult FetchSegment(FetchedTrack& track, int segment, const std::function<bool()>& cancel, std::vector<cenc::Sample>& samples)
 {
+    track.licenseError = S_OK;
     const int periodIndex = track.segments.PeriodOf(segment);
     const FetchResult result = FetchFormat(track, periodIndex, cancel);
     if (result != FetchResult::Fetched) return result;
@@ -1245,8 +1312,8 @@ static FetchResult FetchSegment(FetchedTrack& track, int segment, const std::fun
     const auto bytes = HttpGetBytes(track.segments.urls[(size_t)segment], status, g_openHeaders, true, cancel);
     if (status != 200 || bytes.empty())
     {
-        if (!cancel()) LogLine(std::string("[cenc] ") + track.Name() + " segment " + std::to_string(segment) + " failed (HTTP " + std::to_string(status) + ")");
-        return FetchResult::Failed;
+        if (!cancel()) LogLine(std::string("[cenc] ") + track.Name() + " segment " + std::to_string(segment) + " failed (" + StatusText(status) + ")");
+        return FailureOf(status);
     }
     const TrackPeriod& period = track.segments.periods[(size_t)periodIndex];
     const auto& format = track.formats[(size_t)periodIndex];
@@ -1268,6 +1335,7 @@ static FetchResult EnsureKeysOf(FetchedTrack& track, const std::vector<cenc::Sam
         if (!sample.encrypted || sample.format.get() == ensuredFormat) continue;
         ensuredFormat = sample.format.get();
         track.licenseError = EnsureKey(*ensuredFormat, areRequired);
+        if (track.licenseError == kNoAnswerFromLicenseServer) return FetchResult::NoConnection;
         if (FAILED(track.licenseError)) return FetchResult::NoLicense;
     }
     return FetchResult::Fetched;
@@ -1283,9 +1351,16 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
     // A player disposed while its session opens (the app sets another source, or leaves the page) stops the session: the
     // next one cannot start before this one has ended
     const std::function<bool()> stopFetch = []() { return StopRequested(); };
+    // Nothing plays yet: without a network, the app is told soon
+    const auto retryWhileOpening = [&](const std::function<FetchResult()>& fetch)
+    {
+        constexpr uint64_t kLongestWaitMs = 10'000;
+        const uint64_t startMs = AwakeMs();
+        return FetchWithRetries(fetch, stopFetch, [&]() { return AwakeMs() - startMs >= kLongestWaitMs; });
+    };
 
     FetchedTrack video(cenc::TrackKind::Video, g_openVideoSegments);
-    const FetchResult videoResult = FindEncryptedFormat(video, stopFetch);
+    const FetchResult videoResult = retryWhileOpening([&]() { return FindEncryptedFormat(video, stopFetch); });
     if (StopRequested()) return false;
     if (videoResult != FetchResult::Fetched)
     {
@@ -1293,17 +1368,17 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
         return false;
     }
 
-    // The audio: separate single-track files. The session plays video only when their init segment cannot
-    // be downloaded, and fails when it describes audio that cannot play.
+    // The audio: separate single-track files. The session plays video only when the server does not have them, and fails when
+    // they cannot be played, or when the connection fails: the media would stay silent after a short failure.
     FetchedTrack audio(cenc::TrackKind::Audio, g_openAudioSegments);
     bool haveAudio = audio.segments.Count() > 0;
     if (haveAudio)
     {
-        const FetchResult audioResult = FindEncryptedFormat(audio, stopFetch);
+        const FetchResult audioResult = retryWhileOpening([&]() { return FindEncryptedFormat(audio, stopFetch); });
         if (StopRequested()) return false;
-        if (audioResult == FetchResult::Unsupported)
+        if (audioResult == FetchResult::Unsupported || audioResult == FetchResult::NoConnection)
         {
-            SurfaceSessionError(MF_E_UNSUPPORTED_FORMAT);
+            SurfaceSessionError(ErrorOf(audio, audioResult));
             return false;
         }
         if (audioResult == FetchResult::Failed)
@@ -1321,7 +1396,6 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
     // Four segments: enough buffered headroom for an adaptive-bitrate upshift to be possible from the start.
     constexpr int kInitialBurstSegments = 4;
     constexpr size_t kMaxSamplesAhead   = 900;  // fetch-ahead ceiling per track (~30s of video) so memory stays bounded
-    constexpr int    kSegmentRetries    = 3;    // retries of a failed media segment, 1 s, 2 s and 3 s apart
 
     std::vector<cenc::Sample> videoSamples, audioSamples;
     // The first segment of each track that the background feeder must fetch
@@ -1330,7 +1404,7 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
     while (nextVideoSegment < (std::min)(video.segments.Count(), kInitialBurstSegments))
     {
         std::vector<cenc::Sample> more;
-        burstResult = FetchSegment(video, nextVideoSegment, stopFetch, more);
+        burstResult = retryWhileOpening([&]() { return FetchSegment(video, nextVideoSegment, stopFetch, more); });
         if (StopRequested()) return false;
         if (burstResult != FetchResult::Fetched) break;
         std::move(more.begin(), more.end(), std::back_inserter(videoSamples));
@@ -1338,11 +1412,11 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
         while (haveAudio && IsAudioBehindVideo(video.segments, nextVideoSegment, audio.segments, nextAudioSegment))
         {
             std::vector<cenc::Sample> moreAudio;
-            const FetchResult audioResult = FetchSegment(audio, nextAudioSegment, stopFetch, moreAudio);
+            const FetchResult audioResult = retryWhileOpening([&]() { return FetchSegment(audio, nextAudioSegment, stopFetch, moreAudio); });
             if (StopRequested()) return false;
-            if (audioResult == FetchResult::Unsupported)
+            if (audioResult == FetchResult::Unsupported || audioResult == FetchResult::NoConnection)
             {
-                SurfaceSessionError(MF_E_UNSUPPORTED_FORMAT);
+                SurfaceSessionError(ErrorOf(audio, audioResult));
                 return false;
             }
             if (audioResult == FetchResult::Fetched)
@@ -1360,7 +1434,7 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
     if (videoSamples.empty())
     {
         LogLine("[cenc] no video samples demuxed");
-        SurfaceSessionError(burstResult == FetchResult::Failed ? MF_E_NET_READ : MF_E_UNSUPPORTED_FORMAT);
+        SurfaceSessionError(burstResult == FetchResult::Fetched ? MF_E_UNSUPPORTED_FORMAT : ErrorOf(video, burstResult));
         return false;
     }
     bool streaming = nextVideoSegment < video.segments.Count();
@@ -1370,7 +1444,7 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
     ID3D11Device* d3d = nullptr; ID3D11DeviceContext* ctx = nullptr;
     UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
     if (FAILED(hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &d3d, nullptr, &ctx)))
-    { LogLine("[cenc] D3D11CreateDevice failed hr=" + HrText(hr)); return false; }
+    { LogLine("[cenc] D3D11CreateDevice failed hr=" + HrText(hr)); SurfaceSessionError(hr); return false; }
     if (ctx) ctx->Release();
     // ID3D10Multithread::SetMultithreadProtected(TRUE) (vtable slot 5): required when the D3D11 device is shared with
     // Media Foundation, or source resolution can deadlock.
@@ -1408,12 +1482,17 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
             HRESULT error = S_OK;
             g_emeCdm = CreateAndPrepareCdm(L"com.microsoft.playready.recommendation", storePath, drmKind, error);
             if (!g_emeCdm) return error;
-            // With hardware DRM, the audio fails with kCertificateSecurityLevelTooLow when the license of the video came first
-            if (drmKind == DrmKind::Hardware && haveAudio && audio.encryptedFormat) error = EnsureKey(*audio.encryptedFormat, true);
-            if (SUCCEEDED(error)) error = EnsureKey(*licenseFormat, true);
-            if (SUCCEEDED(error) && haveAudio && audio.encryptedFormat) error = EnsureKey(*audio.encryptedFormat, true);
-            if (SUCCEEDED(error) && EnsureKeysOf(video, videoSamples) == FetchResult::NoLicense) error = video.licenseError;
-            if (SUCCEEDED(error) && EnsureKeysOf(audio, audioSamples) == FetchResult::NoLicense) error = audio.licenseError;
+            retryWhileOpening([&]()
+            {
+                error = S_OK;
+                // With hardware DRM, the audio fails with kCertificateSecurityLevelTooLow when the license of the video came first
+                if (drmKind == DrmKind::Hardware && haveAudio && audio.encryptedFormat) error = EnsureKey(*audio.encryptedFormat, true);
+                if (SUCCEEDED(error)) error = EnsureKey(*licenseFormat, true);
+                if (SUCCEEDED(error) && haveAudio && audio.encryptedFormat) error = EnsureKey(*audio.encryptedFormat, true);
+                if (SUCCEEDED(error) && EnsureKeysOf(video, videoSamples) != FetchResult::Fetched) error = video.licenseError;
+                if (SUCCEEDED(error) && EnsureKeysOf(audio, audioSamples) != FetchResult::Fetched) error = audio.licenseError;
+                return error == kNoAnswerFromLicenseServer ? FetchResult::NoConnection : FAILED(error) ? FetchResult::NoLicense : FetchResult::Fetched;
+            });
             return error;
         };
         // Software first: it plays on every display and PC, and most services issue licenses for it
@@ -1507,19 +1586,31 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
                 return g_videoSwitchRequestSeq.load(std::memory_order_acquire) > seenSwitch &&
                        g_videoSwitchKeepsBuffer.load(std::memory_order_acquire);
             };
-            // Fetches a segment for playback. A network blip or a busy CDN fails one request: retry it, after a growing pause,
-            // before giving up.
-            auto fetchWithRetries = [&](FetchedTrack& track, int segment, const std::function<bool()>& cancel, std::vector<cenc::Sample>& samples)
+            // Fetches a segment and the licenses for it. While the network is down, what is buffered plays, and then the media waits.
+            auto fetchForPlayback = [&](FetchedTrack& track, int segment, const std::function<bool()>& cancel, std::vector<cenc::Sample>& samples)
             {
-                FetchResult result = FetchSegment(track, segment, cancel, samples);
-                for (int attempt = 1; result == FetchResult::Failed && attempt <= kSegmentRetries && !cancel(); attempt++)
+                return FetchWithRetries([&]()
                 {
-                    for (int waited = 0; waited < attempt * 1000 && !cancel(); waited += 50)
-                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                    if (cancel()) break;
-                    result = FetchSegment(track, segment, cancel, samples);
-                }
-                return result;
+                    const FetchResult result = samples.empty() ? FetchSegment(track, segment, cancel, samples) : FetchResult::Fetched;
+                    return result == FetchResult::Fetched ? EnsureKeysOf(track, samples) : result;
+                },
+                cancel, []()
+                {
+                    constexpr uint64_t kLongestWaitMs = 30'000;
+                    const uint64_t waitingSinceMs = g_waitingSinceMs.load(std::memory_order_acquire);
+                    return waitingSinceMs != 0 && AwakeMs() - waitingSinceMs >= kLongestWaitMs;
+                });
+            };
+            // The rest of the media cannot be played, which is a failure, not its end: ending the streams would report it as played to
+            // the end. What is buffered plays first, and `cancel` tells when a seek or another quality can still help. Returns whether it failed.
+            auto failAfterTheBuffer = [&](const FetchedTrack& track, FetchResult result, bool isSeeking, const std::function<bool()>& cancel)
+            {
+                while (!isSeeking && !cancel() && g_waitingSinceMs.load(std::memory_order_acquire) == 0)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                if (cancel()) return false;
+                LogLine("[cenc-feed] the session fails");
+                SurfaceSessionError(ErrorOf(track, result));
+                return true;
             };
             bool hasFedLastSegment = false;
             // Segments come again: a stream that ended, at the end of the media or (audio) on a failed segment, must wait for
@@ -1537,7 +1628,8 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
                     audioStream = audioTrack;
                 }
             };
-            while (true)
+            bool hasFailed = false;
+            while (!hasFailed)
             {
                 if (areAllSegmentsFed())
                 {
@@ -1594,7 +1686,13 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
                 uint64_t requestedSwitch = g_videoSwitchRequestSeq.load(std::memory_order_acquire);
                 CtmVideoSwitchRequest requestedRepresentation;
                 FetchedTrack requestedVideo;
-                const int feederIndex = nextVideo;
+                int switchSegment = nextVideo;
+                const auto acknowledgeSwitch = [&](bool wasLost)
+                {
+                    seenSwitch = requestedSwitch;
+                    g_wasVideoSwitchLost.store(wasLost, std::memory_order_release);
+                    g_videoSwitchAppliedSeq.store(requestedSwitch, std::memory_order_release);
+                };
                 const bool hasMoreVideo = nextVideo < video.segments.Count();
                 if (!seeking && hasMoreVideo && requestedSwitch > seenSwitch)
                 {
@@ -1610,17 +1708,17 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
                     // only from a segment some seconds after the next undelivered sample: the video in between plays
                     // while the replacement downloads.
                     constexpr int64_t kKeptMs = 8000;
-                    int boundary = nextVideo;
                     if (!requestedRepresentation.keepsBuffer && videoStream->Ahead() > 0)
-                        boundary = (std::min)(nextVideo, video.segments.FirstFrom((videoStream->NextSampleTimeMs() + kKeptMs) * 10000));
+                        switchSegment = (std::min)(nextVideo, video.segments.FirstFrom((videoStream->NextSampleTimeMs() + kKeptMs) * 10000));
                     // Windows is told at the start whether the video is encrypted
                     const auto isDecryptable = [&]() { return !requestedVideo.encryptedFormat || video.encryptedFormat; };
                     const bool hasSameSegments = requestedVideo.segments.Count() == video.segments.Count() &&
                                                  requestedVideo.segments.periods.size() == video.segments.periods.size();
-                    if (hasSameSegments &&
-                        FetchFormat(requestedVideo, requestedVideo.segments.PeriodOf(boundary), cancelFetch) == FetchResult::Fetched && isDecryptable())
+                    const FetchResult formatResult = hasSameSegments
+                        ? FetchFormat(requestedVideo, requestedVideo.segments.PeriodOf(switchSegment), cancelFetch)
+                        : FetchResult::Unsupported;
+                    if (formatResult == FetchResult::Fetched && isDecryptable())
                     {
-                        nextVideo = boundary;
                         switching = true;
                     }
                     else if (hasSameSegments && cancelFetch())
@@ -1633,8 +1731,7 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
                     {
                         LogLine(std::string("[cenc-feed] representation switch rejected: ") +
                                 (hasSameSegments ? "its init segment cannot be used" : "it has other segments"));
-                        seenSwitch = requestedSwitch;
-                        g_videoSwitchAppliedSeq.store(requestedSwitch, std::memory_order_release);
+                        acknowledgeSwitch(formatResult == FetchResult::NoConnection);
                     }
                 }
                 // A newer seek can cancel the audio after its video was appended: only the audio is then still to be fetched
@@ -1656,85 +1753,74 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
 
                     const std::function<bool()> cancelVideoFetch = [&]() -> bool
                     {
-                        return cancelFetch() || (!switching && !seeking && isDownSwitchPending());
+                        return cancelFetch() || (!seeking && isDownSwitchPending());
                     };
                     std::vector<cenc::Sample> more;
-                    FetchResult result = switching
-                        ? FetchSegment(requestedVideo, nextVideo, cancelVideoFetch, more)
-                        : fetchWithRetries(video, nextVideo, cancelVideoFetch, more);
-                    if (aborting()) break;
-                    // Cancelled mid-flight because a NEWER seek landed: drop this segment and let the loop top retarget.
-                    if (hasNewerSeek()) continue;
-                    if (result == FetchResult::Fetched) result = EnsureKeysOf(switching ? requestedVideo : video, more, !switching);
-                    if (aborting()) break;
-                    // Cancelled for a smaller representation, which the loop top now fetches instead
-                    if (!switching && !seeking && result == FetchResult::Failed && isDownSwitchPending()) continue;
                     if (switching)
                     {
-                        const bool canSwitch = result == FetchResult::Fetched && !more.empty() && more.front().keyframe;
-                        if (canSwitch)
+                        FetchResult result = FetchSegment(requestedVideo, switchSegment, cancelFetch, more);
+                        if (result == FetchResult::Fetched) result = EnsureKeysOf(requestedVideo, more, false);
+                        if (aborting()) break;
+                        // The switch stays pending: the seek comes first
+                        if (hasNewerSeek()) continue;
+                        if (result != FetchResult::Fetched || more.empty() || !more.front().keyframe)
                         {
-                            video = std::move(requestedVideo);
-                            videoStream->SwitchVideoRepresentation(std::move(more));
-                            more.clear();
-                            g_desktopActiveVideoRepresentation.store(requestedRepresentation.index, std::memory_order_release);
-                        }
-                        else
-                        {
-                            // Keep the current representation continuous. The target boundary may be behind the feeder's
-                            // cursor, so fetch the original cursor rather than appending target samples or skipping an
-                            // old-representation segment.
-                            LogLine("[cenc-feed] representation switch rejected: segment " + std::to_string(nextVideo) +
+                            LogLine("[cenc-feed] representation switch rejected: segment " + std::to_string(switchSegment) +
                                     (result == FetchResult::Fetched ? " does not start with a keyframe" :
                                      result == FetchResult::NoLicense ? " has a key whose license was refused" : " cannot be used"));
-                            nextVideo = feederIndex;
-                            more.clear();
-                            result = FetchSegment(video, nextVideo, cancelFetch, more);
-                            if (result == FetchResult::Fetched) result = EnsureKeysOf(video, more);
+                            acknowledgeSwitch(result == FetchResult::NoConnection);
+                            continue;
                         }
-                        seenSwitch = requestedSwitch;
-                        g_videoSwitchAppliedSeq.store(requestedSwitch, std::memory_order_release);
+                        video = std::move(requestedVideo);
+                        videoStream->SwitchVideoRepresentation(std::move(more));
+                        g_desktopActiveVideoRepresentation.store(requestedRepresentation.index, std::memory_order_release);
+                        nextVideo = switchSegment;
+                        acknowledgeSwitch(false);
                     }
-                    // The rest of the media cannot be played: a failure, not its end (ending the streams would report it as
-                    // played to the end)
-                    if (result != FetchResult::Fetched)
+                    else
                     {
-                        LogLine("[cenc-feed] the session fails");
-                        SurfaceSessionError(ErrorOf(video, result));
-                        break;
+                        const FetchResult result = fetchForPlayback(video, nextVideo, cancelVideoFetch, more);
+                        if (aborting()) break;
+                        // Cancelled mid-flight because a NEWER seek landed: drop this segment and let the loop top retarget.
+                        if (hasNewerSeek()) continue;
+                        if (result != FetchResult::Fetched)
+                        {
+                            // Not when it was cancelled for a smaller representation, which the loop top now fetches instead
+                            hasFailed = failAfterTheBuffer(video, result, seeking, cancelVideoFetch);
+                            continue;
+                        }
+                        videoStream->AppendSamples(std::move(more));
                     }
-                    videoStream->AppendSamples(std::move(more));   // none after a switch, which has added them
                     nextVideo++;
                 }
                 g_desktopForwardBufferedMs.store(videoStream->AheadDurationMs(), std::memory_order_release);
 
                 while (isAudioBehind() && !cancelFetch())
                 {
-                    // Retried like a video segment: one failed request would otherwise silence the rest of the media
                     std::vector<cenc::Sample> moreAudio;
-                    FetchResult audioResult = fetchWithRetries(audio, nextAudio, cancelFetch, moreAudio);
-                    if (audioResult == FetchResult::Fetched) audioResult = EnsureKeysOf(audio, moreAudio);
+                    const FetchResult audioResult = fetchForPlayback(audio, nextAudio, cancelFetch, moreAudio);
                     if (audioResult == FetchResult::Fetched)
                     {
                         audioStream->AppendSamples(std::move(moreAudio));
                         nextAudio++;
                     }
-                    else if (audioResult == FetchResult::Unsupported || audioResult == FetchResult::NoLicense)
+                    else if (cancelFetch()) break;
+                    else if (audioResult == FetchResult::Failed)
                     {
-                        SurfaceSessionError(ErrorOf(audio, audioResult));
-                        feedStop.store(true, std::memory_order_release);
-                    }
-                    else if (!cancelFetch())
-                    {
-                        // Audio ran out (or kept failing) but video has not: end the audio stream cleanly so the
+                        // The server does not have the rest of the audio: end the audio stream cleanly so the
                         // presentation still ends on the video, rather than leaving a stream that can never satisfy
                         // another request. A later seek that needs audio fetches it again.
                         LogLine("[cenc-feed] ending the audio feed");
                         audioStream->MarkComplete();
                         audioStream = nullptr;
                     }
+                    else
+                    {
+                        hasFailed = failAfterTheBuffer(audio, audioResult, seeking, cancelFetch);
+                        break;
+                    }
                 }
-                if (aborting()) break;
+                if (aborting() || hasFailed) break;
                 // The newer seek decides what comes next, for both tracks
                 if (hasNewerSeek()) continue;
                 if (audioStream && nextAudio >= audio.segments.Count())
@@ -1841,8 +1927,15 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
     while (!notify->canplay && !notify->metadata && !notify->error && !StopRequested() &&
            std::chrono::steady_clock::now() < metaDl)
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    if (notify->error)
-        SurfaceSessionError(FAILED(notify->errHr) ? (HRESULT)notify->errHr : MF_E_UNEXPECTED);
+    // The engine reports a lost graphics device in different ways, or not at all
+    const auto getEngineError = [&]() -> HRESULT
+    {
+        const HRESULT deviceError = d3d->GetDeviceRemovedReason();
+        if (FAILED(deviceError)) return deviceError;
+        if (!notify->error) return S_OK;
+        return FAILED(notify->errHr) ? (HRESULT)notify->errHr : MF_E_UNEXPECTED;
+    };
+    if (FAILED(getEngineError())) SurfaceSessionError(getEngineError());
 
     if ((notify->metadata || notify->canplay) && engineEx && !StopRequested() && !g_sessionFailed.load(std::memory_order_acquire))
     {
@@ -1891,15 +1984,31 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
         uint32_t lastRenderedFrames = 0;
         bool hasShownPicture = false;
         auto lastProgress = std::chrono::steady_clock::now();
+        // Until the media that the engine needs next has arrived: after the network was too slow or gone, and for a seek
+        bool isWaiting = false;
+        uint64_t missingSinceMs = 0;
+        // Media that Windows never starts with hardware DRM reads all of its audio. That must not look like a slow network, which
+        // would hold the media paused and hide that there is no picture: until the first one, only the video counts.
+        const auto getEndOfNeededStreams = [&]()
+        {
+            return isHardwareDrm && !hasShownPicture ? source->m_streams.begin() + 1 : source->m_streams.end();
+        };
+        const auto isEveryStreamReady = [&]()
+        {
+            constexpr int64_t kEnoughToPlayOnMs = 2000;
+            return std::all_of(source->m_streams.begin(), getEndOfNeededStreams(),
+                               [](auto const& stream) { return stream->IsComplete() || stream->AheadDurationMs() >= kEnoughToPlayOnMs; });
+        };
         // Until the player stops the session, or the session fails: an engine error after the first frame (a lost
         // device, an output protection failure), a rejected license renewal, or a segment the feeder could not get
         while (!StopRequested() && !g_sessionFailed.load(std::memory_order_acquire))
         {
             std::this_thread::sleep_for(std::chrono::milliseconds(80));
-            if (notify->error)
+            const HRESULT engineError = getEngineError();
+            if (FAILED(engineError))
             {
-                LogLine("[playready] media engine error code=" + std::to_string((int)notify->errCode) + " during playback");
-                SurfaceSessionError(FAILED(notify->errHr) ? (HRESULT)notify->errHr : MF_E_UNEXPECTED);
+                LogLine("[playready] failed during playback, hr=" + HrText(engineError) + ", media engine error code=" + std::to_string((int)notify->errCode));
+                SurfaceSessionError(engineError);
                 break;
             }
             LONGLONG pts; engine->OnVideoStreamTick(&pts);
@@ -1937,7 +2046,20 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
                         g_desktopSeekBufferedSeq.store(pendingSeek, std::memory_order_release);
                 }
             }
-            ReconcileTransport(engine, engineEx, true);
+            const uint64_t requestedSeek = g_desktopSeekRequestSeq.load(std::memory_order_acquire);
+            const bool isSeekTargetMissing = requestedSeek != g_desktopSeekAppliedSeq.load(std::memory_order_acquire) &&
+                                             requestedSeek != g_desktopSeekBufferedSeq.load(std::memory_order_acquire);
+            const bool isMissing = isSeekTargetMissing || std::any_of(source->m_streams.begin(), getEndOfNeededStreams(),
+                                                                      [](auto const& stream) { return stream->IsStarved(); });
+            if (!isMissing) missingSinceMs = 0;
+            else if (missingSinceMs == 0) missingSinceMs = AwakeMs();
+            // Windows still holds some decoded media, and most requests take less than this
+            constexpr uint64_t kUnnoticedMs = 300;
+            isWaiting = isMissing ? isWaiting || AwakeMs() - missingSinceMs >= kUnnoticedMs : isWaiting && !isEveryStreamReady();
+            const bool isViewerWaiting = isWaiting && g_desktopDesiredPlay.load(std::memory_order_acquire) != 0;
+            if (!isViewerWaiting) g_waitingSinceMs.store(0, std::memory_order_release);
+            else if (g_waitingSinceMs.load(std::memory_order_acquire) == 0) g_waitingSinceMs.store(AwakeMs(), std::memory_order_release);
+            ReconcileTransport(engine, engineEx, isWaiting);
             double durSec = engine->GetDuration();
             if (std::isfinite(durSec) && durSec > 0.0)
                 g_desktopDurationMs.store((int64_t)(durSec * 1000.0), std::memory_order_release);
@@ -1949,7 +2071,7 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
             // Later on, a slow download of the audio also stops the picture. The first segments of both tracks are here from the start, and
             // media that never starts reads all of its audio.
             const bool isAudioMissing = hasShownPicture && source->m_streams.size() > 1 && source->m_streams[1]->AheadDurationMs() <= 0;
-            const bool shouldProgress = g_desktopDesiredPlay.load(std::memory_order_acquire) != 0 && aheadMs > 0 && !isAudioMissing && !engine->IsEnded();
+            const bool shouldProgress = g_desktopDesiredPlay.load(std::memory_order_acquire) != 0 && aheadMs > 0 && !isAudioMissing && !isWaiting && !engine->IsEnded();
             if (!isHardwareDrm || !shouldProgress || frames != lastRenderedFrames) lastProgress = std::chrono::steady_clock::now();
             lastRenderedFrames = frames;
             if (std::chrono::steady_clock::now() - lastProgress > kHardwareDrmStallTimeout)
@@ -2022,6 +2144,8 @@ extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyRunEx(const wchar_t* 
     g_desktopActiveVideoRepresentation.store(isKnownDesc ? desc->videoRepresentation : -1);
     g_desktopDecodedWidth.store(0); g_desktopDecodedHeight.store(0);
     g_desktopRenderedFrames.store(0);
+    g_waitingSinceMs.store(0);
+    g_wasVideoSwitchLost.store(false);
     // A switch that the previous session did not get to is not for this one
     g_videoSwitchAppliedSeq.store(g_videoSwitchRequestSeq.load(std::memory_order_acquire), std::memory_order_release);
     g_desktopState.store(1, std::memory_order_release);
@@ -2152,6 +2276,8 @@ extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyGetSnapshotV2(CtmPlay
     }
     if (CTM_SNAPSHOT_HAS(value, size, renderedFrames))
         value->renderedFrames = g_desktopRenderedFrames.load(std::memory_order_acquire);
+    if (CTM_SNAPSHOT_HAS(value, size, wasSwitchLost))
+        value->wasSwitchLost = g_wasVideoSwitchLost.load(std::memory_order_acquire) ? 1 : 0;
     return S_OK;
 }
 

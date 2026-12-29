@@ -37,7 +37,7 @@ sealed partial class PlaybackSession : IDisposable
 
 	public TimeSpan Position => Player.TryGetSnapshot(out var snapshot) ? TimeSpan.FromMilliseconds(snapshot.PositionMs) : TimeSpan.Zero;
 
-	public static async Task<PlaybackSession> OpenAsync(SegmentProxy proxy, int? segmentLimit, bool opensBestQuality)
+	public static async Task<PlaybackSession> OpenAsync(SegmentProxy proxy, int? segmentLimit, bool opensBestQuality, bool isLicenseServerBehindProxy)
 	{
 		using var http = new HttpClient();
 		var manifest = await DashManifest.LoadAsync(new Uri(proxy.BaseUrl + "manifest.mpd"), http, CancellationToken.None);
@@ -59,7 +59,7 @@ sealed partial class PlaybackSession : IDisposable
 			VideoTracks = videoTracks,
 			VideoTrackIndex = opensBestQuality ? videoTracks.Count - 1 : 0,
 			Duration = duration,
-			LicenseServerUrl = proxy.Vector.LicenseServerUrl,
+			LicenseServerUrl = isLicenseServerBehindProxy ? proxy.LicenseServerUrl : proxy.Vector.LicenseServerUrl,
 			LicenseRequestHeaders = proxy.Vector.LicenseRequestHeaders.ToDictionary(),
 		};
 
@@ -127,6 +127,12 @@ sealed partial class PlaybackSession : IDisposable
 
 			return false;
 		}, timeout, failureMessage);
+	}
+
+	public async Task WaitUntilBufferedAsync(TimeSpan duration)
+	{
+		await WaitUntilOrTimeoutAsync(() => Player.TryGetQualitySnapshot(out var snapshot) && snapshot.BufferedMs >= duration.TotalMilliseconds, TimeSpan.FromSeconds(20));
+		AssertTrue(Player.TryGetQualitySnapshot(out var snapshot) && snapshot.BufferedMs >= duration.TotalMilliseconds, $"only {snapshot.BufferedMs} ms are buffered");
 	}
 
 	public Task WaitForEndAsync(TimeSpan timeout) =>
@@ -288,6 +294,25 @@ sealed partial class PlaybackSession : IDisposable
 
 		var lastAudioNumber = GetLastNumber(Audio);
 		AssertTrue(fetched.Any(e => e.Track is "audio" && e.Number == lastAudioNumber), $"the last audio segment ({lastAudioNumber}) was never fetched: the end of the media played without audio");
+	}
+
+	/// <summary>Throws if a segment before the last one that was fetched did not arrive: the sound would be missing there.</summary>
+	public void AssertNoSegmentIsMissing()
+	{
+		foreach (var track in audioTracks.Count is 0 ? ["video"] : new[] { "video", "audio" })
+		{
+			var fetched = Proxy.GetSegmentEvents().Where(e => e.Track == track && e.Kind is SegmentEventKind.Done).Select(e => e.Number).ToHashSet();
+			var missing = Enumerable.Range(FirstNumber, fetched.Max() - FirstNumber).Where(number => !fetched.Contains(number)).ToList();
+			AssertTrue(missing.Count is 0, $"these {track} segments are missing: {string.Join(", ", missing)}");
+		}
+
+		if (audioTracks.Count is 0)
+		{
+			return;
+		}
+
+		var behindMs = (GetHighestFetchedNumber("video") - GetHighestFetchedNumber("audio")) * SegmentDurationMs;
+		AssertTrue(behindMs <= 2 * SegmentDurationMs, $"the sound is {behindMs} ms behind the picture");
 	}
 
 	public void PrintState()

@@ -7,6 +7,9 @@ namespace CommunityToolkit.Maui.PlayReady.PlaybackTests;
 
 enum SegmentEventKind { Started, Done, Aborted }
 
+/// <summary>What happens to a request while the network is down.</summary>
+enum NetworkFault { ConnectionLost, NeverAnswered }
+
 /// <summary>One segment request the native feeder made, as the proxy saw it.</summary>
 sealed record SegmentEvent(long Ms, string Track, int Number, SegmentEventKind Kind, long RequestId);
 
@@ -18,6 +21,7 @@ sealed record SegmentEvent(long Ms, string Track, int Number, SegmentEventKind K
 sealed class SegmentProxy : IAsyncDisposable
 {
 	const string manifestName = "manifest.mpd";
+	const string licenseName = "license";
 
 	readonly HttpListener listener;
 	readonly HttpClient upstream = new() { Timeout = TimeSpan.FromSeconds(15) };
@@ -45,8 +49,23 @@ sealed class SegmentProxy : IAsyncDisposable
 
 	public int AudioDelayFromNumber { get; set; } = 5;
 
+	/// <summary>Every video segment waits this long before it is fetched.</summary>
+	public int VideoDelayMs { get; set; }
+
+	/// <summary>Whether license requests lose their connection while the segments still arrive.</summary>
+	public bool IsOnlyTheLicenseServerDown { get; set; }
+
+	/// <summary>How many license requests lost their connection.</summary>
+	public int LostLicenseRequestCount { get; private set; }
+
 	/// <summary>The speed of the connection that the player sees, or <see langword="null"/> for as fast as it goes.</summary>
 	public int? BitsPerSecond { get; set; }
+
+	/// <summary>What happens to every request that arrives now, or <see langword="null"/> while the network works.</summary>
+	public NetworkFault? Fault { get; set; }
+
+	/// <summary>The address of the license server behind this proxy, so that <see cref="Fault"/> reaches the license requests too.</summary>
+	public Uri LicenseServerUrl => new(BaseUrl + licenseName);
 
 	public long NowMs => clock.ElapsedMilliseconds;
 
@@ -115,9 +134,36 @@ sealed class SegmentProxy : IAsyncDisposable
 
 		try
 		{
+			if (Fault is NetworkFault.NeverAnswered)
+			{
+				await Task.Delay(Timeout.Infinite, stopping.Token);
+			}
+
+			if (Fault is NetworkFault.ConnectionLost)
+			{
+				throw new IOException("The network is down.");
+			}
+
+			if (name is licenseName && IsOnlyTheLicenseServerDown)
+			{
+				LostLicenseRequestCount++;
+				throw new IOException("The license server is down.");
+			}
+
+			if (name is licenseName)
+			{
+				await ForwardLicenseRequestAsync(context);
+				return;
+			}
+
 			if (track is "audio" && AudioDelayMs > 0 && number >= AudioDelayFromNumber)
 			{
 				await Task.Delay(AudioDelayMs, stopping.Token);
+			}
+
+			if (track is "video" && VideoDelayMs > 0)
+			{
+				await Task.Delay(VideoDelayMs, stopping.Token);
 			}
 
 			var body = await GetUpstreamAsync(name);
@@ -141,7 +187,7 @@ sealed class SegmentProxy : IAsyncDisposable
 		}
 		catch (Exception)
 		{
-			// The feeder cancelled the request (a seek or a stop) and closed the connection
+			// The feeder cancelled the request (a seek or a stop) and closed the connection, or the network is down
 			if (track is not null)
 			{
 				events.Enqueue(new(NowMs, track, number, SegmentEventKind.Aborted, requestId));
@@ -156,6 +202,23 @@ sealed class SegmentProxy : IAsyncDisposable
 				// Already gone
 			}
 		}
+	}
+
+	async Task ForwardLicenseRequestAsync(HttpListenerContext context)
+	{
+		using var request = new HttpRequestMessage(HttpMethod.Post, Vector.LicenseServerUrl) { Content = new StreamContent(context.Request.InputStream) };
+		foreach (var name in context.Request.Headers.AllKeys.OfType<string>().Where(name => name is not "Host" and not "Connection"))
+		{
+			if (!request.Headers.TryAddWithoutValidation(name, context.Request.Headers[name]))
+			{
+				request.Content.Headers.TryAddWithoutValidation(name, context.Request.Headers[name]);
+			}
+		}
+
+		using var response = await upstream.SendAsync(request, stopping.Token);
+		context.Response.StatusCode = (int)response.StatusCode;
+		await response.Content.CopyToAsync(context.Response.OutputStream, stopping.Token);
+		context.Response.Close();
 	}
 
 	async Task WriteBodyAsync(Stream output, byte[] body)

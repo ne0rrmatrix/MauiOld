@@ -1339,6 +1339,15 @@ struct CencMediaStream : winrt::implements<CencMediaStream, IMFMediaStream>
         return reach > target ? segment + 1 : -1;
     }
 
+    /// Whether everything that was fetched is delivered while more is to come: the media stands still soon.
+    bool IsStarved()
+    {
+        std::lock_guard<std::mutex> g(m_mx);
+        return m_started && !m_complete && m_next >= m_samples.size();
+    }
+
+    bool IsComplete() { std::lock_guard<std::mutex> g(m_mx); return m_complete; }
+
     bool IsShutdown() { std::lock_guard<std::mutex> g(m_mx); return m_shutdown; }
 
     void ReleaseStarvedLocked()

@@ -6,9 +6,13 @@ sealed class AdaptiveVideoQuality(IReadOnlyList<DashTrack> videoTracks)
 	// The sizes at which services change the key or the rights of their video, in descending order
 	static readonly int[] pixelCountsOfTheTiers = [1920 * 1080, 1280 * 720, 1024 * 576];
 
+	// The buffer plays meanwhile, and each attempt interrupts the download of the segment that comes next
+	static readonly TimeSpan pauseAfterALostSwitch = TimeSpan.FromSeconds(5);
+
 	readonly VideoQualitySelector selector = new([.. videoTracks.Select(t => t.Bandwidth)]);
 	ulong requestSequence;
 	int requestedIndex;
+	long earliestRequestTickCount;
 
 	// Since the lowest quality played: a frame of any of them can still be in the buffer
 	int highestRequestedIndex;
@@ -32,10 +36,22 @@ sealed class AdaptiveVideoQuality(IReadOnlyList<DashTrack> videoTracks)
 		CurrentIndex = snapshot.VideoTrackIndex;
 		if (requestSequence is not 0 && CurrentIndex != requestedIndex)
 		{
-			selector.Refuse(requestedIndex);
+			if (snapshot.WasSwitchLost is 0)
+			{
+				selector.Refuse(requestedIndex);
+			}
+			else
+			{
+				earliestRequestTickCount = Environment.TickCount64 + (long)pauseAfterALostSwitch.TotalMilliseconds;
+			}
 		}
 
 		requestSequence = 0;
+		if (Environment.TickCount64 < earliestRequestTickCount)
+		{
+			return;
+		}
+
 		if (selector.TryGetNextIndex(CurrentIndex, snapshot.DownloadedBytes, snapshot.DownloadMs, TimeSpan.FromMilliseconds(snapshot.BufferedMs), out var nextIndex))
 		{
 			requestedIndex = nextIndex;

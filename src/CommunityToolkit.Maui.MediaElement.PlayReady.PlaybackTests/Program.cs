@@ -125,7 +125,7 @@ static class Program
 	{
 		Console.WriteLine($"== {scenario.Name}: {scenario.Description}");
 		await using var proxy = new SegmentProxy(scenario.Vector);
-		using var session = await PlaybackSession.OpenAsync(proxy, scenario.SegmentLimit, scenario.OpensBestQuality);
+		using var session = await PlaybackSession.OpenAsync(proxy, scenario.SegmentLimit, scenario.OpensBestQuality, scenario.IsLicenseServerBehindProxy);
 		try
 		{
 			await scenario.RunAsync(session);

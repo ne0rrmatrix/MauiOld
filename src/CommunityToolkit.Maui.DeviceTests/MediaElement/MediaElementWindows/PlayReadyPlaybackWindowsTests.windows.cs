@@ -261,6 +261,42 @@ public class PlayReadyPlaybackWindowsTests : WinMediaTestBase
 	}
 
 	[Fact]
+	public async Task ProtectedMediaIsBufferingWhileTheNetworkIsDownAndPlaysOnFromThereAfterwards()
+	{
+		// Arrange
+		await using var proxy = new SegmentProxy(testVector);
+		var source = NewTestSource();
+		source.Uri = new Uri(proxy.BaseUrl + "manifest.mpd");
+		var view = NewMediaElement(view =>
+		{
+			view.ShouldAutoPlay = true;
+			view.ShouldMute = true;
+		});
+		var failures = RecordFailures(view);
+		var states = new List<MediaElementState>();
+		view.StateChanged += (_, e) => states.Add(e.NewState);
+
+		await RunInThePageAsync(view, async () =>
+		{
+			view.Source = source;
+			await WaitUntilOnUiAsync(() => view.Position > TimeSpan.FromSeconds(1) || failures.Any(), "The protected media never played 1 s.", openTimeoutMilliseconds);
+			states.Clear();
+
+			// Act
+			proxy.Fault = NetworkFault.ConnectionLost;
+			await WaitUntilOnUiAsync(() => view.CurrentState is MediaElementState.Buffering || failures.Any(), "The protected media never waited for the network.", openTimeoutMilliseconds);
+			var position = view.Position;
+			proxy.Fault = null;
+			await WaitUntilOnUiAsync(() => view.Position > position + TimeSpan.FromSeconds(2) || failures.Any(), "The protected media did not play on after the network was back.", openTimeoutMilliseconds);
+
+			// Assert
+			Assert.Empty(failures.Select(f => f.ErrorMessage));
+			Assert.Equal([MediaElementState.Buffering, MediaElementState.Playing], states);
+			Assert.InRange(view.Position, position + TimeSpan.FromSeconds(2), position + TimeSpan.FromSeconds(4));
+		});
+	}
+
+	[Fact]
 	public async Task ProtectedMediaPlaysAfterOtherProtectedMediaWasReplacedWhileItOpened()
 	{
 		// Arrange

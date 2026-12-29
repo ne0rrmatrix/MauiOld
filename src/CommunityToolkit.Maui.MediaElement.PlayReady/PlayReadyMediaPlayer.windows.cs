@@ -16,6 +16,9 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 	// MF_E_NET_READ: the native component could not download a part of the media, even after retrying
 	const int mediaDownloadFailed = unchecked((int)0xC00D426A);
 
+	// MF_E_NETWORK_RESOURCE_FAILURE: the license server gave no answer, even after asking again
+	const int licenseServerNotReached = unchecked((int)0xC00D4268);
+
 	// MF_E_UNSUPPORTED_FORMAT: the native component cannot play what the media's initialization segment describes
 	const int mediaFormatNotSupported = unchecked((int)0xC00D3E98);
 
@@ -61,9 +64,6 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 	// MSPR_E_CERTIFICATE_SECURITY_LEVEL_TOO_LOW: with hardware DRM, what audio whose license requires SL3000 fails with
 	const int securityLevelTooLow = unchecked((int)0x8004B821);
 
-	// DRM_E_TEE_INVALID_HWDRM_STATE
-	const int hardwareDrmReset = unchecked((int)0x8004CD12);
-
 	// HRESULT_FROM_WIN32(ERROR_TIMEOUT): the native component saw no picture of media that plays with hardware DRM
 	const int hardwareDrmStalled = unchecked((int)0x800705B4);
 
@@ -76,6 +76,7 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 	readonly DrmTransportOverlay transportControls;
 	readonly PlayReadyVideoView view;
 	readonly DispatcherTimer snapshotTimer;
+	readonly GraphicsDeviceRecovery graphicsDeviceRecovery = new();
 
 	PlayReadyNativePlayer nativePlayer = new();
 	CaptionTrackReader? captionTrackReader;
@@ -286,6 +287,7 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 
 		nativePlayer.Dispose();
 		nativePlayer = new PlayReadyNativePlayer();
+		view.ForgetSwapChain();
 		videoQuality.ForgetRequest();
 		nativePlayer.Start(openRequest with { AudioTrack = audioTracks.ElementAtOrDefault(audioTrackIndex), VideoTrackIndex = videoQuality.CurrentIndex });
 	}
@@ -347,7 +349,7 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 	internal static string GetErrorMessage(int errorCode, string? licenseError) => (errorCode, licenseError) switch
 	{
 		(hardwareDrmMissing, string error) => $"{error.TrimEnd('.')}. If the license requires hardware DRM (SL3000): this PC does not support it.",
-		(licenseRejected or nativePlayerMissing, string error) => error,
+		(licenseRejected or licenseServerNotReached or nativePlayerMissing, string error) => error,
 		// The server can have refused the license for a better quality long before, which does not fail the media
 		_ => GetErrorMessage(errorCode),
 	};
@@ -358,6 +360,7 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 	static string DescribeError(int errorCode) => errorCode switch
 	{
 		mediaDownloadFailed => "A part of the media could not be downloaded.",
+		licenseServerNotReached => "The PlayReady license server could not be reached.",
 		mediaFormatNotSupported => "The PlayReady player for Windows cannot play this media. It plays H.264 and HEVC video and AAC audio that are encrypted with cenc or cbcs.",
 		mediaFormatInvalid => "Windows does not accept the format of the media. HEVC video with 10 bits per color is known to fail with hardware DRM (SL3000) on some PCs.",
 		decoderMissing => "Windows has no decoder for the media. HEVC video needs the HEVC Video Extensions from the Microsoft Store.",
@@ -368,7 +371,8 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		resolutionNotAllowed => "The PlayReady license of the media does not allow a video of this size, and the media has no smaller one.",
 		hardwareDrmMissing => "The PlayReady license of the media requires hardware DRM (SL3000), which this PC does not support.",
 		securityLevelTooLow => "The PlayReady license of the media requires a higher security level than Windows has for it. Hardware DRM (SL3000) protects only the video: the audio needs a key of its own, whose license allows software DRM (SL2000).",
-		hardwareDrmReset => "Windows reset the hardware DRM of the graphics device, for example because the PC slept. Open the media again.",
+		GraphicsDeviceRecovery.HardwareDrmReset or GraphicsDeviceRecovery.HardwareDrmResetByAmdDriver => "Windows reset the hardware DRM of the graphics device, for example because the PC slept or a display was connected. Open the media again.",
+		_ when GraphicsDeviceRecovery.IsDeviceLost(errorCode) => "Windows lost the graphics device that plays the media, for example because its driver failed or was updated. Open the media again.",
 		hardwareDrmStalled => "Windows accepted the PlayReady license for hardware DRM (SL3000), but does not play the media. This is known to happen on some PCs when the audio is encrypted with cenc.",
 		_ when IsOutputProtectionError(errorCode) => "The PlayReady license of the media does not allow it to play on this display, because Windows cannot protect the video on its way there. The display may not support HDCP, or it may be the display of a virtual machine or a remote session.",
 		_ => "The native PlayReady component failed. It writes its diagnostics to the debugger output.",
@@ -389,6 +393,12 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		// The license of a better quality can require a display that this one is not, or allow fewer pixels. Windows only says so once the video
 		// plays, and ends the session
 		if ((PlayReadyNativeState)snapshot.State is PlayReadyNativeState.Error && IsRestrictionOfALicense(snapshot.ErrorHr) && videoQuality.TryGoBackToTheLowest())
+		{
+			Reopen();
+			return;
+		}
+
+		if ((PlayReadyNativeState)snapshot.State is PlayReadyNativeState.Error && graphicsDeviceRecovery.TryBeginAttempt(snapshot.ErrorHr, Environment.TickCount64))
 		{
 			Reopen();
 			return;
@@ -452,6 +462,11 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 			case PlayReadyNativeState.Playing:
 				transportControls.UpdateIsPlaying(true);
 				host.ReportStateChanged(MediaElementState.Playing);
+				break;
+
+			case PlayReadyNativeState.Buffering:
+				transportControls.UpdateIsPlaying(true);
+				host.ReportStateChanged(MediaElementState.Buffering);
 				break;
 
 			case PlayReadyNativeState.Paused:

@@ -1,3 +1,5 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -14,6 +16,9 @@ enum PlayReadyNativeState
 	Stopped = 4,
 	Error = 5,
 	Ended = 6,
+
+	/// <summary>It should play, but the media that comes next has not arrived.</summary>
+	Buffering = 7,
 }
 
 /// <summary>Everything <see cref="PlayReadyNativePlayer"/> needs to open a DASH/CENC source: the manifest's resolved
@@ -69,6 +74,9 @@ struct PlayReadyNativeQualitySnapshot
 	public int DecodedWidth;
 	public int DecodedHeight;
 	public uint RenderedFrameCount;
+
+	/// <summary>1 when the last switch to another video track was not made because the connection failed.</summary>
+	public int WasSwitchLost;
 }
 
 /// <summary>
@@ -89,12 +97,16 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 	// kLicenseRefusedByServer in the native component, which then tries hardware DRM
 	const int licenseRefusedByServer = 1;
 
+	// kLicenseServerNotReached in the native component, which then asks again
+	const int licenseServerNotReached = 2;
+
 	// What a PlayReady license server expects with a challenge (the KeyMessage of the CDM carries the same headers)
 	const string challengeContentType = "text/xml";
 	const string soapActionHeader = "SOAPAction";
 	const string acquireLicenseSoapAction = "\"http://schemas.microsoft.com/DRM/2007/03/protocols/AcquireLicense\"";
 
-	static readonly HttpClient licenseHttpClient = new();
+	// Less than the 30 s that the native component waits for a license, so that it asks a server that does not answer again
+	static readonly HttpClient licenseHttpClient = new() { Timeout = TimeSpan.FromSeconds(15) };
 	static long lastSessionId;
 
 	readonly string dataRoot;
@@ -292,7 +304,8 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 
 	/// <summary>Native→managed license bridge. Invoked by the CDM on an MF worker thread with the challenge; POSTs it
 	/// to the license server and hands the response back through <paramref name="deliver"/>. Returns 0 on success,
-	/// <see cref="licenseRefusedByServer"/> when the server answered with a refusal, and a negative HRESULT-shaped code on another failure
+	/// <see cref="licenseRefusedByServer"/> when the server answered with a refusal, <see cref="licenseServerNotReached"/> when it gave no
+	/// answer or was too busy, and a negative HRESULT-shaped code on another failure
 	/// (the native side then leaves the key unusable, surfaced as a DRM error by the caller's snapshot poll).</summary>
 	[UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
 	static int LicenseThunk(nint ctx, byte* challenge, int challengeLen, char* keyIdHex,
@@ -311,15 +324,9 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 				new ReadOnlySpan<byte>(challenge, challengeBytes.Length).CopyTo(challengeBytes);
 			}
 
-			var license = self.AcquireLicense(openRequest, challengeBytes, out var isRefusedByServer);
-			if (isRefusedByServer)
+			if (!self.TryAcquireLicense(openRequest, challengeBytes, out var license, out var errorCode))
 			{
-				return licenseRefusedByServer;
-			}
-
-			if (license is not { Length: > 0 })
-			{
-				return unchecked((int)0x8004110E); // DRM_E_CH_BAD_KEY-shaped: "no usable license"
+				return errorCode;
 			}
 
 			fixed (byte* licensePtr = license)
@@ -335,9 +342,10 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 		}
 	}
 
-	byte[]? AcquireLicense(PlayReadyOpenRequest openRequest, byte[] challenge, out bool isRefusedByServer)
+	bool TryAcquireLicense(PlayReadyOpenRequest openRequest, byte[] challenge, [NotNullWhen(true)] out byte[]? license, out int errorCode)
 	{
-		isRefusedByServer = false;
+		license = null;
+		errorCode = licenseServerNotReached;
 		try
 		{
 			var content = new ByteArrayContent(challenge);
@@ -370,26 +378,49 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 			}
 
 			using var response = licenseHttpClient.Send(httpRequest, licenseRequestCancellation.Token);
-			isRefusedByServer = !response.IsSuccessStatusCode;
 			using var responseStream = response.Content.ReadAsStream();
 			if (!response.IsSuccessStatusCode && LicenseServerFaultReader.TryReadReason(responseStream, out var reason))
 			{
+				errorCode = licenseRefusedByServer;
 				throw new HttpRequestException(reason, null, response.StatusCode);
+			}
+
+			if (!response.IsSuccessStatusCode && !IsServerBusy(response.StatusCode))
+			{
+				errorCode = licenseRefusedByServer;
 			}
 
 			response.EnsureSuccessStatusCode();
 
 			using var buffer = new MemoryStream();
 			responseStream.CopyTo(buffer);
-			return buffer.ToArray();
+			if (buffer.Length is 0)
+			{
+				errorCode = unchecked((int)0x8004110E); // DRM_E_CH_BAD_KEY-shaped: "no usable license"
+				return false;
+			}
+
+			license = buffer.ToArray();
+			// A request that failed before no longer says why the media fails later
+			licenseError = null;
+			return true;
 		}
 		catch (Exception ex)
 		{
 			// The host only: the path and the query of a license URL can carry the app's tokens
 			licenseError = $"The license request to {openRequest.LicenseServerUrl.Host} failed: {ex.Message}";
-			return null;
+			if (ex is not (HttpRequestException or OperationCanceledException or IOException))
+			{
+				errorCode = unchecked((int)0x80004005);
+			}
+
+			return false;
 		}
 	}
+
+	// PlayReady license servers refuse a license with status 500, so that one is not a server that is out of order for a moment
+	internal static bool IsServerBusy(HttpStatusCode statusCode) => statusCode is HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests
+		or HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout;
 
 	static string? FormatHeaderLines(IDictionary<string, string> headers) =>
 		headers.Count is 0 ? null : string.Join('\n', headers.Select(h => $"{h.Key}: {h.Value}"));

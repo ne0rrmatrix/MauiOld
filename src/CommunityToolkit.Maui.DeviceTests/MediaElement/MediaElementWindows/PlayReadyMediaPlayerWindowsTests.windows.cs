@@ -170,6 +170,10 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 	[InlineData(0x8004B8CE, "this PC does not support")]
 	[InlineData(0x8004B821, "the audio needs a key of its own")]
 	[InlineData(0x8004CD12, "Open the media again")]
+	[InlineData(0x8004DD2E, "reset the hardware DRM")]
+	[InlineData(0x887A0005, "lost the graphics device")]
+	[InlineData(0xC00D4268, "license server could not be reached")]
+	[InlineData(0xC00D426A, "could not be downloaded")]
 	[InlineData(0x800705B4, "does not play the media")]
 	[InlineData(0x8000FFFF, "0x8000FFFF")]
 	public void TheMessageOfAFailureSaysWhy(uint errorCode, string expected)
@@ -184,6 +188,7 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 	[Theory]
 	[InlineData(0x80704005, "refused by the server")]
 	[InlineData(0x80004005, "refused by the server")]
+	[InlineData(0xC00D4268, "refused by the server")]
 	[InlineData(0x8004B8CE, "refused by the server. If the license requires hardware DRM (SL3000): this PC does not support it.")]
 	[InlineData(0x800705B4, "Windows accepted the PlayReady license for hardware DRM (SL3000), but does not play the media. This is known to happen on some PCs when the audio is encrypted with cenc. (0x800705B4)")]
 	public void TheReasonOfTheLicenseServerIsShownWhenItFailedTheMedia(uint errorCode, string expected)
@@ -193,6 +198,21 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 
 		// Assert
 		Assert.Equal(expected, message);
+	}
+
+	[Theory]
+	[InlineData(503, true)]
+	[InlineData(502, true)]
+	[InlineData(429, true)]
+	[InlineData(500, false)]
+	[InlineData(403, false)]
+	public void ALicenseServerIsAskedAgainOnlyWhenItIsBusy(int statusCode, bool isExpected)
+	{
+		// Act
+		var isBusy = PlayReadyNativePlayer.IsServerBusy((System.Net.HttpStatusCode)statusCode);
+
+		// Assert
+		Assert.Equal(isExpected, isBusy);
 	}
 
 	[Theory]

@@ -13,6 +13,9 @@ sealed record PlaybackScenario(string Name, string Description, Func<PlaybackSes
 
 	/// <summary>Whether it opens with the best quality of the video instead of the lowest.</summary>
 	public bool OpensBestQuality { get; init; }
+
+	/// <summary>Whether the license requests go through the proxy, so that a <see cref="SegmentProxy.Fault"/> reaches them.</summary>
+	public bool IsLicenseServerBehindProxy { get; init; }
 }
 
 static class PlaybackScenarios
@@ -88,6 +91,14 @@ static class PlaybackScenarios
 		new("periodsseek", "seeks into another Period and back play on from there", SeekIntoAnotherPeriodAndBack_PlaysOnFromThere) { Vector = movieWithAdvertisement },
 		new("periodsquality", "the video of media with several Periods becomes 1080p without standing still", FastConnection_PlaysTheBestQuality) { Vector = movieWithAdvertisement },
 		new("fragments", "segments with several fragments: a seek into the last fragment of a segment plays on from there, and the media ends", SeekIntoTheLastFragmentOfASegment_PlaysOnFromThere) { Vector = new SeveralFragmentsTestVector() },
+		new("networkblip", "a network that is down for 15 s, less than what is buffered, is not noticed", NetworkThatIsDownWhileTheBufferLasts_IsNotNoticed),
+		new("networkstall", "a network that is down until the buffer has run dry stops the media, which plays on from there afterwards", NetworkThatIsDownLongerThanTheBufferLasts_StopsTheMediaUntilItIsBack),
+		new("networksilent", "media without sound also stands still while it waits for the network, and skips nothing", NetworkThatIsDownLongerThanTheBufferLasts_StopsTheMediaUntilItIsBack) { Vector = new AxinomKeyPerPeriodTestVector(unrestrictedLicense, has288pVideo: true, unrestrictedLicense, licenseConfigurationOfAudio: null) },
+		new("networklost", "a network that stays down fails the media after what is buffered has played, with a message that says so", NetworkThatStaysDown_FailsTheMediaAfterWhatIsBufferedHasPlayed),
+		new("networkseek", "a seek while the network is down is applied once it is back", SeekWhileTheNetworkIsDown_IsAppliedOnceItIsBack),
+		new("unanswered", "a server that never answers the first request is asked again, and the media opens", FirstRequestThatIsNeverAnswered_IsMadeAgain),
+		new("keylate", "a license server that is down when the media needs the next key is asked again, and the media plays on", LicenseServerThatIsDownForALaterKey_IsAskedAgain) { Vector = new KeyRotationTestVector(unrestrictedLicense), IsLicenseServerBehindProxy = true },
+		new("refusedseek", "a seek right after a better quality was refused is applied, and the media plays on", SeekRightAfterABetterQualityWasRefused_PlaysOnFromThere) { Vector = new AxinomKeyPerPeriodTestVector(unrestrictedLicense, has288pVideo: true, licenseConfigurationOf720p: null, unrestrictedLicense) },
 		new("expired", "a license that has expired fails with a message that says so", ExpiredLicense_FailsWithAMessageThatSaysSo) { Vector = new MicrosoftTestVector("begindate:20170101,expiration:20170201") },
 		new("expiring", "a license that expires during playback plays on or fails with a message that says so", LicenseThatExpiresDuringPlayback_PlaysOnOrFailsWithAMessageThatSaysSo) { Vector = new MicrosoftTestVector($"expiration:{DateTime.UtcNow + timeUntilExpiration:yyyyMMddHHmmss},realtime:true,{allowUnknownOutputs}") },
 		new("revoked", "a license server that refuses a revoked device fails the media with the server's reason", session => RefusedLicense_FailsWithTheReasonOfTheServer(session, "Device Certificate Revoked. (0x8004c065)")) { Vector = new MicrosoftTestVector("revoked:true") },
@@ -354,6 +365,132 @@ static class PlaybackScenarios
 		// Assert
 		Console.WriteLine($"  {message}");
 		PlaybackSession.AssertTrue(message.Contains("no PlayReady license for one of the keys", StringComparison.Ordinal), $"the message is '{message}'");
+	}
+
+	static async Task NetworkThatIsDownWhileTheBufferLasts_IsNotNoticed(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+		await session.WaitUntilBufferedAsync(TimeSpan.FromSeconds(25));
+
+		// Act
+		session.Proxy.Fault = NetworkFault.ConnectionLost;
+		await session.PlaySmoothlyToAsync((long)session.Position.TotalMilliseconds + 15_000, TimeSpan.FromSeconds(18), "it did not play on without the network");
+		session.Proxy.Fault = null;
+
+		// Assert
+		await session.PlaySmoothlyToAsync((long)session.Position.TotalMilliseconds + 25_000, TimeSpan.FromSeconds(28), "it did not play on after the network was back");
+		session.AssertNoSegmentIsMissing();
+	}
+
+	static async Task NetworkThatIsDownLongerThanTheBufferLasts_StopsTheMediaUntilItIsBack(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+		await session.WaitForPositionAsync(2_000, "playback never reached 2 s");
+
+		// Act
+		session.Proxy.Fault = NetworkFault.NeverAnswered;
+		await session.WaitUntilAsync(s => s.State is (int)PlayReadyNativeState.Buffering, TimeSpan.FromSeconds(50), "it never waited for the network");
+
+		// Assert
+		var position = session.Position;
+		await Task.Delay(TimeSpan.FromSeconds(8));
+		session.PrintState();
+		PlaybackSession.AssertTrue(session.Position - position < TimeSpan.FromMilliseconds(500), $"the position went on from {position.TotalSeconds:F1} s to {session.Position.TotalSeconds:F1} s without a picture");
+
+		// Act
+		session.Proxy.Fault = null;
+
+		// Assert
+		await session.WaitUntilAsync(s => s.PositionMs > position.TotalMilliseconds + 1_000, TimeSpan.FromSeconds(20), "it did not play on after the network was back");
+		PlaybackSession.AssertTrue(session.Position < position + TimeSpan.FromSeconds(3), $"it played on at {session.Position.TotalSeconds:F1} s instead of {position.TotalSeconds:F1} s");
+		await session.PlaySmoothlyToAsync((long)position.TotalMilliseconds + 9_000, TimeSpan.FromSeconds(12), "it did not play on smoothly after the network was back");
+		session.AssertNoSegmentIsMissing();
+	}
+
+	static async Task NetworkThatStaysDown_FailsTheMediaAfterWhatIsBufferedHasPlayed(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+		await session.WaitForPositionAsync(2_000, "playback never reached 2 s");
+
+		// Act
+		session.Proxy.Fault = NetworkFault.ConnectionLost;
+		var bufferedMs = session.Player.TryGetQualitySnapshot(out var snapshot) ? snapshot.BufferedMs : 0;
+		var expectedMs = snapshot.Snapshot.PositionMs + bufferedMs - 1_000;
+		var (errorCode, positionMs) = await session.PlayUntilErrorOrPositionAsync((long)session.Duration.TotalMilliseconds);
+
+		// Assert
+		Console.WriteLine($"  it failed at {positionMs} ms: {PlayReadyMediaPlayer.GetErrorMessage(errorCode)}");
+		AssertMessageContains(errorCode, "could not be downloaded");
+		PlaybackSession.AssertTrue(positionMs >= expectedMs, $"it failed at {positionMs} ms, although it was buffered to {expectedMs} ms");
+	}
+
+	static async Task SeekWhileTheNetworkIsDown_IsAppliedOnceItIsBack(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+		await session.WaitForPositionAsync(2_000, "playback never reached 2 s");
+		var target = TimeSpan.FromMinutes(5);
+
+		// Act
+		session.Proxy.Fault = NetworkFault.ConnectionLost;
+		var sequence = session.Player.Seek(target);
+		await Task.Delay(TimeSpan.FromSeconds(12));
+		session.Proxy.Fault = null;
+
+		// Assert
+		await session.WaitUntilAsync(s => s.SeekAppliedSeq >= sequence && s.PositionMs > target.TotalMilliseconds + 5_000, TimeSpan.FromSeconds(20), "the seek was not applied after the network was back");
+	}
+
+	static async Task FirstRequestThatIsNeverAnswered_IsMadeAgain(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+
+		// Act
+		session.Proxy.Fault = NetworkFault.NeverAnswered;
+		session.ReopenWithAudioTrack(0);
+		await Task.Delay(TimeSpan.FromSeconds(4));
+		session.Proxy.Fault = null;
+
+		// Assert
+		await session.WaitUntilAsync(s => s.PositionMs > 4_000, TimeSpan.FromSeconds(40), "the media never opened");
+	}
+
+	static async Task LicenseServerThatIsDownForALaterKey_IsAskedAgain(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+
+		// Act
+		session.Proxy.IsOnlyTheLicenseServerDown = true;
+		await Task.Delay(TimeSpan.FromSeconds(12));
+		session.Proxy.IsOnlyTheLicenseServerDown = false;
+
+		// Assert
+		PlaybackSession.AssertTrue(session.Proxy.LostLicenseRequestCount > 0, "no license was requested meanwhile");
+		await session.PlaySmoothlyToAsync(long.MaxValue, session.Duration + TimeSpan.FromSeconds(4), "the media never ended");
+	}
+
+	// Refusing the better quality once fetched the old one in a request that a seek cancelled, which counted as a network failure
+	static async Task SeekRightAfterABetterQualityWasRefused_PlaysOnFromThere(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+		var target = session.Duration - TimeSpan.FromSeconds(8);
+
+		// Act
+		var eventCount = session.Proxy.GetSegmentEvents().Count;
+		session.Player.SelectVideoTrack(1, keepsBuffer: false);
+		await session.WaitUntilOrTimeoutAsync(() => session.Proxy.GetSegmentEvents().Skip(eventCount).Any(e => e.Track is "video" && e.Kind is SegmentEventKind.Done), TimeSpan.FromSeconds(10));
+		session.Proxy.VideoDelayMs = 3_000;
+		await session.WaitUntilOrTimeoutAsync(() => session.Proxy.GetSegmentEvents() is [.., { Track: "video", Kind: SegmentEventKind.Started }], TimeSpan.FromSeconds(10));
+		var sequence = session.Player.Seek(target);
+
+		// Assert
+		await session.WaitUntilAsync(s => s.SeekAppliedSeq >= sequence && s.PositionMs > target.TotalMilliseconds + 2_000, TimeSpan.FromSeconds(30), "it did not play on after the seek");
 	}
 
 	static async Task SeekIntoTheLastFragmentOfASegment_PlaysOnFromThere(PlaybackSession session)

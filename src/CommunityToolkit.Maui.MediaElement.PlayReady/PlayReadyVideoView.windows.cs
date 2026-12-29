@@ -82,6 +82,11 @@ sealed partial class PlayReadyVideoView : Grid
 	}
 
 	/// <summary>
+	/// Shows the next swap chain also when its handle has the same value: Windows uses the values of closed handles again.
+	/// </summary>
+	public void ForgetSwapChain() => swapChainHandle = 0;
+
+	/// <summary>
 	/// Sizes the video to the swap chain, which has the natural size of the video.
 	/// </summary>
 	public void SetVideoSize(int width, int height)

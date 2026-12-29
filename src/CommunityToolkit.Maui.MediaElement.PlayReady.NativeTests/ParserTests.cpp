@@ -1078,6 +1078,82 @@ namespace
         ExpectEqual(48000, sampleRate, "the sample rate in the protected type");
     }
 
+    void OnlyAFailureThatCanPassIsAConnectionFailure()
+    {
+        // Act & Assert
+        for (int status : { (int)HRESULT_FROM_WIN32(ERROR_TIMEOUT), (int)0x80072EFD, 408, 429, 500, 503 })
+            ExpectTrue(FailureOf(status) == FetchResult::NoConnection, StatusText(status).c_str());
+        for (int status : { 200, 401, 403, 404, 410, kResponseTooLarge })
+            ExpectTrue(FailureOf(status) == FetchResult::Failed, StatusText(status).c_str());
+    }
+
+    void AConnectionThatFailsIsTriedAgainUntilTheTimeIsUp()
+    {
+        // Arrange
+        int count = 0;
+        const auto fail = [&]() { count++; return FetchResult::NoConnection; };
+        const auto failOnce = [&]() { return ++count == 1 ? FetchResult::NoConnection : FetchResult::Fetched; };
+        const auto neverCancel = []() { return false; };
+
+        // Act
+        const FetchResult succeeded = FetchWithRetries(failOnce, neverCancel, []() { return true; });
+        const int countUntilItSucceeded = std::exchange(count, 0);
+        const FetchResult failed = FetchWithRetries(fail, neverCancel, []() { return true; });
+
+        // Assert
+        ExpectTrue(succeeded == FetchResult::Fetched, "the second attempt counts, also when the time is up");
+        ExpectEqual(2, countUntilItSucceeded, "attempts until it succeeded");
+        ExpectTrue(failed == FetchResult::NoConnection, "it fails in the end");
+        ExpectEqual(2, count, "attempts until the time was up");
+    }
+
+    void AFileThatTheServerDoesNotHaveIsAskedForFourTimes()
+    {
+        // Arrange
+        int count = 0;
+
+        // Act
+        const FetchResult result = FetchWithRetries([&]() { count++; return FetchResult::Failed; }, []() { return false; }, []() { return false; });
+
+        // Assert
+        ExpectTrue(result == FetchResult::Failed, "it fails although there is time left");
+        ExpectEqual(4, count, "attempts");
+    }
+
+    void AResultThatNoOtherAttemptChangesIsNotRepeated()
+    {
+        for (FetchResult expected : { FetchResult::Fetched, FetchResult::Unsupported, FetchResult::NoLicense })
+        {
+            // Arrange
+            int count = 0;
+
+            // Act
+            const FetchResult result = FetchWithRetries([&]() { count++; return expected; }, []() { return false; }, []() { return false; });
+
+            // Assert
+            ExpectTrue(result == expected, "the result");
+            ExpectEqual(1, count, "attempts");
+        }
+    }
+
+    void AStreamIsStarvedOnlyWhileMoreIsToCome()
+    {
+        // Arrange
+        auto stream = winrt::make_self<CencMediaStream>();
+        PROPVARIANT start;
+        PropVariantInit(&start);
+        stream->Start(&start, false, true);
+
+        // Act & Assert
+        ExpectTrue(stream->IsStarved(), "nothing has arrived");
+        stream->AppendSamples(NewBufferedSegment(0, 0));
+        ExpectTrue(!stream->IsStarved(), "a segment has arrived");
+        stream->m_next = stream->m_samples.size();
+        ExpectTrue(stream->IsStarved(), "all of it is delivered");
+        stream->MarkComplete();
+        ExpectTrue(!stream->IsStarved(), "the media has ended");
+    }
+
     void VideoOfAnotherSizeIsDeliveredWithoutAFormatChange()
     {
         // Arrange: Windows can lose the first keyframe after a format change event, and the keyframe says its format itself
@@ -1185,6 +1261,11 @@ namespace
         { "ARunContinuesAcrossPeriodsThatLeaveAGapOrOverlap", ARunContinuesAcrossPeriodsThatLeaveAGapOrOverlap },
         { "APeriodWithOtherAudioAnnouncesItsFormatBeforeItsFirstSample", APeriodWithOtherAudioAnnouncesItsFormatBeforeItsFirstSample },
         { "VideoOfAnotherSizeIsDeliveredWithoutAFormatChange", VideoOfAnotherSizeIsDeliveredWithoutAFormatChange },
+        { "OnlyAFailureThatCanPassIsAConnectionFailure", OnlyAFailureThatCanPassIsAConnectionFailure },
+        { "AConnectionThatFailsIsTriedAgainUntilTheTimeIsUp", AConnectionThatFailsIsTriedAgainUntilTheTimeIsUp },
+        { "AFileThatTheServerDoesNotHaveIsAskedForFourTimes", AFileThatTheServerDoesNotHaveIsAskedForFourTimes },
+        { "AResultThatNoOtherAttemptChangesIsNotRepeated", AResultThatNoOtherAttemptChangesIsNotRepeated },
+        { "AStreamIsStarvedOnlyWhileMoreIsToCome", AStreamIsStarvedOnlyWhileMoreIsToCome },
     };
 }
 
