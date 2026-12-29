@@ -108,6 +108,7 @@ namespace
             CreateInput(isAudioOption, {}, audio),
             CreateInput(isAudioOption | isEncryptedOption, CreateEncryptedAudioInit(8), video),
             CreateInput(isEncryptedOption, {}, video),
+            CreateInput(isAudioOption | isEncryptedOption, CreateAudioInitWithClearEntry(false, 2), audio),
             CreateInput(isEncryptedOption, CreateEncryptedVideoInit(), video),
             CreateInput(isEncryptedOption, CreateCbcsVideoInit(), cbcsVideo),
             CreateInput(isEncryptedOption, CreateEncryptedHevcInit(), video),

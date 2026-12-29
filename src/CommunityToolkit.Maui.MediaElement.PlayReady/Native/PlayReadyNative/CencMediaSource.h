@@ -119,6 +119,9 @@ struct InitInfo
     uint32_t trackId = 0;              // tkhd track_ID, to pick this track's trex
     // trex (moov/mvex): the sample defaults of every fragment whose tfhd and trun leave them out
     uint32_t defaultSampleDuration = 0, defaultSampleSize = 0, defaultSampleFlags = 0;
+    uint32_t defaultSampleEntry = 0;
+    std::vector<bool> areEntriesEncrypted;   // of each sample entry of stsd, which the fragments refer to from 1
+    std::shared_ptr<const InitInfo> clearFormat;   // of the samples of an unencrypted entry, when the track has an encrypted one too
 };
 
 // Appends the NAL units at `p` of a decoder configuration record, each after its 16-bit length, to the parameter sets of `info`,
@@ -305,9 +308,15 @@ static void ParseStsd(const Box& stsd, InitInfo& info)
     // stsd: version/flags(4) + entry_count(4) + entries.
     if (stsd.payloadLen < 8) return;
     const uint8_t* entries = stsd.payload + 8; size_t elen = stsd.payloadLen - 8;
+    // Packagers that leave the start of the media unencrypted write two entries, which differ only in that. The track is described
+    // by the encrypted one: the license is for its key.
+    ForEachBox(entries, elen, [&](const Box& b) { info.areEntriesEncrypted.push_back(b.type == fourcc("encv") || b.type == fourcc("enca")); });
+    const auto firstEncrypted = std::find(info.areEntriesEncrypted.begin(), info.areEntriesEncrypted.end(), true);
+    size_t skippedEntries = firstEncrypted == info.areEntriesEncrypted.end() ? 0 : (size_t)(firstEncrypted - info.areEntriesEncrypted.begin());
     bool done = false;
     ForEachBox(entries, elen, [&](const Box& b) {
         if (done) return;
+        if (skippedEntries > 0) { skippedEntries--; return; }
         if (b.type == fourcc("encv") || b.type == fourcc("avc1") || b.type == fourcc("avc3") || b.type == fourcc("hvc1") || b.type == fourcc("hev1"))
         {
             info.kind = TrackKind::Video;
@@ -454,6 +463,7 @@ static bool ParseInit(const std::vector<uint8_t>& data, InitInfo& info)
             if (haveTrackTrex || trex.type != fourcc("trex") || trex.payloadLen < 24) return;
             const uint32_t trexTrackId = rd32(trex.payload + 4);
             if (haveAnyTrex && trexTrackId != info.trackId) return;
+            info.defaultSampleEntry = rd32(trex.payload + 8);
             info.defaultSampleDuration = rd32(trex.payload + 12);
             info.defaultSampleSize = rd32(trex.payload + 16);
             info.defaultSampleFlags = rd32(trex.payload + 20);
@@ -473,6 +483,14 @@ static bool ParseInit(const std::vector<uint8_t>& data, InitInfo& info)
         ok = false;
     }
     if (info.timescale == 0) info.timescale = info.kind == TrackKind::Audio ? 48000 : 90000;
+    if (info.encrypted && std::find(info.areEntriesEncrypted.begin(), info.areEntriesEncrypted.end(), false) != info.areEntriesEncrypted.end())
+    {
+        auto clear = std::make_shared<InitInfo>(info);
+        clear->encrypted = false;
+        clear->perSampleIvSize = 0;
+        clear->constIv.clear();
+        info.clearFormat = clear;
+    }
     return ok;
 }
 
@@ -631,6 +649,7 @@ static bool TryParseFragment(const std::vector<uint8_t>& seg, const Box& moof, c
 
     // tfhd — defaults + base offset flags.
     uint32_t defSampleDur = info.defaultSampleDuration, defSampleSize = info.defaultSampleSize, defSampleFlags = info.defaultSampleFlags;
+    uint32_t sampleEntry = info.defaultSampleEntry;
     bool defaultBaseIsMoof = false; uint64_t baseDataOffset = 0; bool haveBaseDataOffset = false;
     Box tfhd;
     if (FindBox(traf.payload, traf.payloadLen, fourcc("tfhd"), tfhd) && tfhd.payloadLen >= 8)
@@ -642,7 +661,7 @@ static bool TryParseFragment(const std::vector<uint8_t>& seg, const Box& moof, c
         if (tfhd.payloadLen < need) return false;
         const uint8_t* p = tfhd.payload + 8; // skip version/flags(4) + track_ID(4)
         if (flags & 0x000001) { baseDataOffset = rd64(p); haveBaseDataOffset = true; p += 8; }
-        if (flags & 0x000002) { p += 4; } // sample_description_index
+        if (flags & 0x000002) { sampleEntry = rd32(p); p += 4; }
         if (flags & 0x000008) { defSampleDur = rd32(p); p += 4; }
         if (flags & 0x000010) { defSampleSize = rd32(p); p += 4; }
         if (flags & 0x000020) { defSampleFlags = rd32(p); p += 4; }
@@ -680,6 +699,11 @@ static bool TryParseFragment(const std::vector<uint8_t>& seg, const Box& moof, c
 
     std::vector<std::shared_ptr<const InitInfo>> sampleFormats;
     if (!TryReadSampleFormats(moof, traf, info, sampleCount, sampleFormats)) return false;
+    if (info.clearFormat && sampleEntry >= 1 && sampleEntry <= info.areEntriesEncrypted.size() && !info.areEntriesEncrypted[sampleEntry - 1])
+    {
+        sampleFormats.resize(sampleCount);
+        std::replace(sampleFormats.begin(), sampleFormats.end(), std::shared_ptr<const InitInfo>(), info.clearFormat);
+    }
     const auto encryptionOf = [&](size_t index) -> const InitInfo&
     {
         return index < sampleFormats.size() && sampleFormats[index] ? *sampleFormats[index] : info;

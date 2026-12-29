@@ -50,6 +50,7 @@ namespace
 
     constexpr uint32_t defaultBaseIsMoof = 0x020000;
     constexpr uint32_t tfhdHasBaseDataOffset = 0x000001;
+    constexpr uint32_t tfhdHasSampleEntry = 0x000002;
     constexpr uint32_t tfhdHasDuration = 0x000008;
     constexpr uint32_t tfhdHasSize = 0x000010;
     constexpr uint32_t tfhdHasFlags = 0x000020;
@@ -171,6 +172,22 @@ namespace
     Bytes CreateCbcsVideoInit()
     {
         return CreateEncryptedVideoInit("avc1", CreateAvcC(), CreateSchm("cbcs"), CreateBox("tenc", Join({ Bytes{ 1, 0, 0, 0, 0, 0x19, 1, 0 }, Bytes(16, 0x42), Bytes{ 16 }, Bytes(16, 0x24) })));
+    }
+
+    // An encrypted AAC track that also has an unencrypted sample entry, as packagers write it that leave the start of the media
+    // unencrypted. Its trex says which entry its fragments use.
+    Bytes CreateAudioInitWithClearEntry(bool isClearEntryFirst, uint32_t defaultSampleEntry)
+    {
+        auto esds = CreateBox("esds", Join({ Bytes{ 0, 0, 0, 0, 0x03, 22, 0, 1, 0, 0x04, 17 }, Bytes(13, 0), Bytes{ 0x05, 2, 0x11, 0x90 } }));
+        auto sinf = CreateBox("sinf", Join({ CreateBox("frma", { 'm', 'p', '4', 'a' }), CreateSchm("cenc"), CreateBox("schi", CreateTencWithSampleIvs()) }));
+        auto entryFields = Join({ Bytes(16, 0), Bytes{ 0, 2, 0, 16, 0, 0, 0, 0, 0xBB, 0x80, 0, 0 } });
+        auto clearEntry = CreateBox("mp4a", Join({ entryFields, esds }));
+        auto encryptedEntry = CreateBox("enca", Join({ entryFields, esds, sinf }));
+        auto entries = isClearEntryFirst ? Join({ clearEntry, encryptedEntry }) : Join({ encryptedEntry, clearEntry });
+        auto stbl = CreateBox("stbl", CreateBox("stsd", Join({ CreateUInt32s({ 0, 2 }), entries })));
+        auto mdia = CreateBox("mdia", Join({ CreateBox("mdhd", CreateUInt32s({ 0, 0, 0, 48000, 0, 0 })), CreateBox("minf", stbl) }));
+        auto trex = CreateBox("trex", CreateUInt32s({ 0, 1, defaultSampleEntry, 1024, 0, 0 }));
+        return CreateBox("moov", Join({ CreateBox("trak", Join({ CreateTkhdVersion0(1), mdia })), CreateBox("mvex", trex) }));
     }
 
     constexpr uint32_t firstGroupOfTheFragment = 0x10001;

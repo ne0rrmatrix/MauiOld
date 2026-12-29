@@ -301,6 +301,40 @@ namespace
         ExpectTrue(audio.samples.at(0).keyframe, "every audio sample is a keyframe");
     }
 
+    void AFragmentIsEncryptedAsItsSampleEntrySays()
+    {
+        for (bool isClearEntryFirst : { false, true })
+        {
+            const uint32_t clearEntry = isClearEntryFirst ? 1 : 2, encryptedEntry = isClearEntryFirst ? 2 : 1;
+            for (uint32_t defaultEntry : { clearEntry, encryptedEntry })
+            {
+                // Arrange: each fragment names the entry that the trex does not
+                auto info = CreateAudioTrack();
+                auto isUsable = cenc::ParseInit(CreateAudioInitWithClearEntry(isClearEntryFirst, defaultEntry), info);
+                auto senc = CreateBox("senc", Join({ CreateUInt32s({ 0, 1 }), Bytes(8, 1) }));
+                auto otherEntry = defaultEntry == clearEntry ? encryptedEntry : clearEntry;
+                auto byDefault = CreateFragment(CreateTfhd(defaultBaseIsMoof), trunHasSizes, 1, { 3 }, { 1, 2, 3 },
+                    defaultEntry == clearEntry ? Bytes{} : senc);
+                auto byItself = CreateFragment(CreateTfhd(defaultBaseIsMoof | tfhdHasSampleEntry, { otherEntry }), trunHasSizes, 1, { 3 }, { 4, 5, 6 },
+                    otherEntry == clearEntry ? Bytes{} : senc);
+
+                // Act
+                auto parsed = ParseSegment(Join({ byDefault, byItself }), info);
+
+                // Assert
+                ExpectTrue(isUsable && info.encrypted, "the track is encrypted");
+                ExpectBytes(Bytes(16, 0x42), Bytes(std::begin(info.kid), std::end(info.kid)), "key of the track");
+                ExpectEqual(2, parsed.sampleCount, "samples");
+                auto& clear = parsed.samples.at(defaultEntry == clearEntry ? 0 : 1);
+                auto& encrypted = parsed.samples.at(defaultEntry == clearEntry ? 1 : 0);
+                ExpectTrue(!clear.encrypted && clear.iv.empty(), "the sample of the unencrypted entry is not encrypted");
+                ExpectTrue(clear.format != nullptr && !clear.format->encrypted, "the format of that sample says so too");
+                ExpectTrue(encrypted.encrypted, "the sample of the encrypted entry is encrypted");
+                ExpectBytes(Bytes(8, 1), encrypted.iv, "IV of the encrypted sample");
+            }
+        }
+    }
+
     void TheSamplesOfAGroupHaveItsEncryption()
     {
         // Arrange: one sample as the track says, one with another key, and one that is not encrypted and so has no IV
@@ -1108,6 +1142,7 @@ namespace
         { "AnEncryptedKeyframeCarriesItsParameterSetsInItsFirstClearRange", AnEncryptedKeyframeCarriesItsParameterSetsInItsFirstClearRange },
         { "ATrackWithoutPerSampleIvsUsesItsConstantIv", ATrackWithoutPerSampleIvsUsesItsConstantIv },
         { "OnlyVideoTakesTheNonSyncFlag", OnlyVideoTakesTheNonSyncFlag },
+        { "AFragmentIsEncryptedAsItsSampleEntrySays", AFragmentIsEncryptedAsItsSampleEntrySays },
         { "TheSamplesOfAGroupHaveItsEncryption", TheSamplesOfAGroupHaveItsEncryption },
         { "AGroupOfTheInitSegmentIsUsedByItsFragments", AGroupOfTheInitSegmentIsUsedByItsFragments },
         { "ASampleWhoseGroupIsMissingRejectsTheSegment", ASampleWhoseGroupIsMissingRejectsTheSegment },
