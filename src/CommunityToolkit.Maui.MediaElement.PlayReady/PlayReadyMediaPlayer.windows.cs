@@ -38,9 +38,16 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 	// DRM_E_INVALID_LICENSE: also what a license with an output protection that Windows does not know fails with
 	const int licenseInvalid = unchecked((int)0x8004C006);
 
-	// ERROR_GRAPHICS_OPM_NOT_SUPPORTED: Windows cannot switch on the output protection of the display. A license without the play enabler for
-	// unknown outputs fails with it on every display that Windows cannot identify, also when the license asks for no protection
-	const int outputProtectionUnavailable = unchecked((int)0xC0262500);
+	// The errors of Windows' output protection manager (ERROR_GRAPHICS_OPM_...). ERROR_GRAPHICS_OPM_NOT_SUPPORTED, the first one, is what a license
+	// without the play enabler for unknown outputs fails with on every display that Windows cannot identify, also when it asks for no protection
+	const int firstOutputProtectionError = unchecked((int)0xC0262500);
+	const int lastOutputProtectionError = unchecked((int)0xC02625FF);
+
+	// MF_E_POLICY_UNSUPPORTED: the display does not have the version of HDCP that the license requires
+	const int outputPolicyNotSupported = unchecked((int)0xC00D7159);
+
+	// MF_E_TRANSFORM_STREAM_INVALID_RESOLUTION: the video has more pixels than the license allows to decode
+	const int resolutionNotAllowed = unchecked((int)0xC00D6D79);
 
 	readonly PlayReadyOpenRequest openRequest;
 	readonly IReadOnlyList<DashTrack> audioTracks;
@@ -55,9 +62,11 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 	PlayReadyNativePlayer nativePlayer = new();
 	CaptionTrackReader? captionTrackReader;
 
-	// Where playback continues with the audio track that the user selected, until the new native session can seek there
-	TimeSpan? positionAfterAudioTrackSwitch;
-	bool isSwitchingAudioTrack;
+	int audioTrackIndex;
+
+	// Where playback continues after the media was opened again, until the new native session can seek there
+	TimeSpan? positionAfterReopening;
+	bool isReopening;
 
 	PlayReadyNativeState lastState = PlayReadyNativeState.Idle;
 	TimeSpan lastPosition;
@@ -163,9 +172,9 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 	public void Seek(TimeSpan position)
 	{
 		requestedSeekPosition = ClampToTheMedia(position, lastDuration);
-		if (positionAfterAudioTrackSwitch is not null)
+		if (positionAfterReopening is not null)
 		{
-			positionAfterAudioTrackSwitch = requestedSeekPosition;
+			positionAfterReopening = requestedSeekPosition;
 			return;
 		}
 
@@ -213,8 +222,8 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		nativePlayer.Dispose();
 	}
 
-	// A new native session plays the start of the media until it can seek: that must not be heard during an audio track switch
-	void ApplyVolume() => nativePlayer.SetVolume(isMuted || isSwitchingAudioTrack ? 0 : volume);
+	// A new native session plays the start of the media until it can seek: that must not be heard when the media is opened again
+	void ApplyVolume() => nativePlayer.SetVolume(isMuted || isReopening ? 0 : volume);
 
 	void ShowCaptionTrack(int? index)
 	{
@@ -228,10 +237,7 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		view.ShowCaption(captionTrackReader?.GetText(lastPosition) ?? string.Empty);
 	}
 
-	/// <summary>
-	/// Opens the media again with another audio track, at the position where it is: a native session keeps the audio track it was opened with.
-	/// The native component keeps the speed and whether the media plays.
-	/// </summary>
+	// A native session keeps the audio track it was opened with
 	void SwitchAudioTrack(int index)
 	{
 		if (isDisposed || lastState is PlayReadyNativeState.Error)
@@ -239,8 +245,18 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 			return;
 		}
 
-		positionAfterAudioTrackSwitch ??= appliedSeekSequence < requestedSeekSequence ? requestedSeekPosition : lastPosition;
-		isSwitchingAudioTrack = true;
+		audioTrackIndex = index;
+		Reopen();
+	}
+
+	/// <summary>
+	/// Opens the media again at the position where it is, with the selected audio track and the current video quality. The native component keeps the
+	/// speed and whether the media plays.
+	/// </summary>
+	void Reopen()
+	{
+		positionAfterReopening ??= appliedSeekSequence < requestedSeekSequence ? requestedSeekPosition : lastPosition;
+		isReopening = true;
 		ApplyVolume();
 
 		if (lastState is PlayReadyNativeState.Playing)
@@ -253,20 +269,20 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		nativePlayer.Dispose();
 		nativePlayer = new PlayReadyNativePlayer();
 		videoQuality.ForgetRequest();
-		nativePlayer.Start(openRequest with { AudioTrack = audioTracks[index], VideoTrackIndex = videoQuality.CurrentIndex });
+		nativePlayer.Start(openRequest with { AudioTrack = audioTracks.ElementAtOrDefault(audioTrackIndex), VideoTrackIndex = videoQuality.CurrentIndex });
 	}
 
 	/// <summary>
-	/// Moves an audio track switch on; returns whether it has completed, so that the snapshot shows the media where it was before.
+	/// Moves the opening after <see cref="Reopen"/> on; returns whether it has completed, so that the snapshot shows the media where it was before.
 	/// </summary>
-	bool TryCompleteAudioTrackSwitch(PlayReadyNativeSnapshot snapshot)
+	bool TryCompleteReopening(PlayReadyNativeSnapshot snapshot)
 	{
-		if (positionAfterAudioTrackSwitch is TimeSpan position)
+		if (positionAfterReopening is TimeSpan position)
 		{
 			// A session forgets the seeks from before it started, and publishes its surface when it starts to apply them
 			if (snapshot.Handle is not 0)
 			{
-				positionAfterAudioTrackSwitch = null;
+				positionAfterReopening = null;
 				Seek(position);
 			}
 
@@ -278,7 +294,7 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 			return false;
 		}
 
-		isSwitchingAudioTrack = false;
+		isReopening = false;
 		ApplyVolume();
 		return true;
 	}
@@ -305,7 +321,14 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		return duration > TimeSpan.Zero && position > duration ? duration : position;
 	}
 
-	internal static string GetErrorMessage(int errorCode) => errorCode switch
+	static bool IsOutputProtectionError(int errorCode) => errorCode is (>= firstOutputProtectionError and <= lastOutputProtectionError) or outputPolicyNotSupported;
+
+	static bool IsRestrictionOfALicense(int errorCode) => errorCode is resolutionNotAllowed or licenseInvalid || IsOutputProtectionError(errorCode);
+
+	/// <summary>The text for the app, with the error code, which says exactly what Windows reported.</summary>
+	internal static string GetErrorMessage(int errorCode) => $"{DescribeError(errorCode)} (0x{unchecked((uint)errorCode):X8})";
+
+	static string DescribeError(int errorCode) => errorCode switch
 	{
 		mediaDownloadFailed => "A part of the media could not be downloaded.",
 		mediaFormatNotSupported => "The PlayReady player for Windows cannot play this media. It plays H.264 and HEVC video and AAC audio that are encrypted with cenc or cbcs.",
@@ -313,9 +336,10 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		licenseRejected => "Windows did not accept the PlayReady license of the media.",
 		licenseMissing => "The license server gave no PlayReady license for one of the keys of the media.",
 		licenseExpired or licenseExpiredDuringPlayback => "The PlayReady license of the media has expired.",
-		licenseInvalid => "The PlayReady license of the media is not valid, or it requires a protection that Windows does not support.",
-		outputProtectionUnavailable => "The PlayReady license of the media does not allow it to play on this display, because Windows cannot protect the video on its way there. The display may not support HDCP, or it may be the display of a virtual machine or a remote session.",
-		_ => $"The native PlayReady component failed (0x{unchecked((uint)errorCode):X8}). The component writes its diagnostics to the debugger output.",
+		licenseInvalid => "The PlayReady license of the media is not valid, or it requires a protection that the PlayReady software DRM of Windows does not support, such as HDCP type 1.",
+		resolutionNotAllowed => "The PlayReady license of the media does not allow a video of this size, and the media has no smaller one.",
+		_ when IsOutputProtectionError(errorCode) => "The PlayReady license of the media does not allow it to play on this display, because Windows cannot protect the video on its way there. The display may not support HDCP, or it may be the display of a virtual machine or a remote session.",
+		_ => "The native PlayReady component failed. It writes its diagnostics to the debugger output.",
 	};
 
 	void ReportSnapshot()
@@ -325,8 +349,16 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 			return;
 		}
 
-		if (isSwitchingAudioTrack && (PlayReadyNativeState)snapshot.State is not PlayReadyNativeState.Error && !TryCompleteAudioTrackSwitch(snapshot))
+		if (isReopening && (PlayReadyNativeState)snapshot.State is not PlayReadyNativeState.Error && !TryCompleteReopening(snapshot))
 		{
+			return;
+		}
+
+		// The license of a better quality can require a display that this one is not, or allow fewer pixels. Windows only says so once the video
+		// plays, and ends the session
+		if ((PlayReadyNativeState)snapshot.State is PlayReadyNativeState.Error && IsRestrictionOfALicense(snapshot.ErrorHr) && videoQuality.TryGoBackToTheLowest())
+		{
+			Reopen();
 			return;
 		}
 

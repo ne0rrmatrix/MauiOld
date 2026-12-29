@@ -408,6 +408,8 @@ struct LicenseRequest
     // Set while the other session type can still be tried: a type error then sets isTypeRejected instead of failing the request
     std::atomic<bool> canTryOtherType{ false };
     std::atomic<bool> isTypeRejected{ false };
+    // Set while the display does not have the protection that the license requires
+    std::atomic<bool> isOutputRestricted{ false };
     // Whether EnsureKey still waits for the outcome. An error that comes later is reported right away.
     std::atomic<bool> isAwaited{ true };
 };
@@ -453,7 +455,7 @@ static winrt::com_ptr<IMFContentDecryptionModuleSession> SessionOf(const License
 
 // Notes which keys the license made usable. One license can be for more keys than the one that was asked for, and also only for
 // others: `isOnlyForOtherKeys` tells. Returns the status of each key, for the log.
-static std::string ReadKeyStatuses(const LicenseRequest& request, bool* isOnlyForOtherKeys = nullptr)
+static std::string ReadKeyStatuses(LicenseRequest& request, bool* isOnlyForOtherKeys = nullptr)
 {
     // The CDM is not called under the lock: it raises KeyStatusChanged, which takes it, from its own threads
     const auto session = SessionOf(request);
@@ -469,7 +471,11 @@ static std::string ReadKeyStatuses(const LicenseRequest& request, bool* isOnlyFo
             KeyId keyId;
             if (statuses[i].cbKeyId != keyId.size() || !statuses[i].pbKeyId) continue;
             std::copy_n(statuses[i].pbKeyId, keyId.size(), keyId.begin());
-            if (statuses[i].eMediaKeyStatus == MF_MEDIAKEY_STATUS_USABLE) g_usableKeys.insert(keyId);
+            const MF_MEDIAKEY_STATUS status = statuses[i].eMediaKeyStatus;
+            // A downscaled key plays, with less detail
+            if (status == MF_MEDIAKEY_STATUS_USABLE || status == MF_MEDIAKEY_STATUS_OUTPUT_DOWNSCALED) g_usableKeys.insert(keyId);
+            if (keyId == request.keyId)
+                request.isOutputRestricted.store(status == MF_MEDIAKEY_STATUS_OUTPUT_RESTRICTED || status == MF_MEDIAKEY_STATUS_OUTPUT_NOT_ALLOWED);
             if (isOnlyForOtherKeys && keyId == request.keyId) *isOnlyForOtherKeys = false;
         }
     }
@@ -1036,10 +1042,20 @@ static std::shared_ptr<LicenseRequest> RequestLicense(MF_MEDIAKEYSESSION_TYPE se
         return request;
     }
 
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    // Windows can need a moment to switch the protection of the display on. When it does not, the engine says why it cannot play.
+    constexpr auto kOutputProtectionTimeout = std::chrono::seconds(5);
+    auto deadline = std::chrono::steady_clock::now() + timeout;
+    bool isOutputRestricted = false;
     while (!IsKeyUsable(keyId) && !StopRequested() && !g_sessionFailed.load(std::memory_order_acquire) && SUCCEEDED(request->error.load()) &&
            !request->isTypeRejected.load() && std::chrono::steady_clock::now() < deadline)
+    {
+        if (request->isOutputRestricted.load() && !isOutputRestricted)
+        {
+            isOutputRestricted = true;
+            deadline = (std::min)(deadline, std::chrono::steady_clock::now() + kOutputProtectionTimeout);
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
     return request;
 }
 
@@ -1801,6 +1817,9 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
         double startDurSec = engine->GetDuration();
         PublishSurface((uint64_t)(uintptr_t)swHandle, (int)nvw, (int)nvh,
                        std::isfinite(startDurSec) && startDurSec > 0.0 ? (int64_t)(startDurSec * 1000.0) : 0);
+        winrt::com_ptr<IMFMediaEngineOPMInfo> outputProtection;
+        engine->QueryInterface(IID_PPV_ARGS(outputProtection.put()));
+        BOOL isConstricted = FALSE;
         // Until the player stops the session, or the session fails: an engine error after the first frame (a lost
         // device, an output protection failure), a rejected license renewal, or a segment the feeder could not get
         while (!StopRequested() && !g_sessionFailed.load(std::memory_order_acquire))
@@ -1820,6 +1839,11 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
                 g_desktopDecodedWidth.store((int32_t)decodedWidth, std::memory_order_release);
                 g_desktopDecodedHeight.store((int32_t)decodedHeight, std::memory_order_release);
             }
+            MF_MEDIA_ENGINE_OPM_STATUS protectionStatus;
+            const BOOL wasConstricted = isConstricted;
+            if (outputProtection && SUCCEEDED(outputProtection->GetOPMInfo(&protectionStatus, &isConstricted)) && isConstricted != wasConstricted)
+                LogLine(isConstricted ? "[playready] the license allows only less detail on this display, because it is not protected"
+                                      : "[playready] the video has its full detail");
             PROPVARIANT renderedFrames;
             PropVariantInit(&renderedFrames);
             if (SUCCEEDED(engineEx->GetStatistics(MF_MEDIA_ENGINE_STATISTIC_FRAMES_RENDERED, &renderedFrames)) && renderedFrames.vt == VT_UI4)

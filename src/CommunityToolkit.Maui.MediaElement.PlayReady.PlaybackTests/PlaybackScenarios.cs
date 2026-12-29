@@ -72,8 +72,8 @@ static class PlaybackScenarios
 		new("keysseek", "media whose audio and video have different keys: a seek to 10 min fetches the segments that contain it and plays on", SeekFarAhead_FetchesTheSegmentsOfBothTracksThatContainIt) { Vector = new AxinomTestVector(hasSeveralKeys: true) },
 		new("keysquality", "media whose 1080p video has another key than the video that opens becomes 1080p without standing still", FastConnection_PlaysTheBestQuality) { Vector = new AxinomTestVector(hasSeveralKeys: true) },
 		new("clear", "media that is not encrypted plays without a license", ProtectedMedia_GetsALicenseAndPlays) { Vector = new MultiPeriodTestVector(new PeriodCut(PeriodSource.Clear, 0, 30)) },
-		new("keysperiods", "media whose second Period has other keys plays through both, each in time, and ends", SeveralPeriods_PlayOneAfterTheOther) { Vector = new AxinomKeyPerPeriodTestVector(unrestrictedLicense, is720pLicensed: true) },
-		new("keysrefused", "when the license server refuses the key of a better quality, the video plays on as it is", BetterQualityWithoutALicense_IsNotPlayed) { Vector = new AxinomKeyPerPeriodTestVector(unrestrictedLicense, is720pLicensed: false) },
+		new("keysperiods", "media whose second Period has other keys plays through both, each in time, and ends", SeveralPeriods_PlayOneAfterTheOther) { Vector = new AxinomKeyPerPeriodTestVector(unrestrictedLicense, has288pVideo: false, unrestrictedLicense) },
+		new("keysrefused", "when the license server refuses the key of a better quality, the video plays on as it is", BetterQualityWithoutALicense_IsNotPlayed) { Vector = new AxinomKeyPerPeriodTestVector(unrestrictedLicense, has288pVideo: true, licenseConfigurationOf720p: null) },
 		new("keyrotation", "media whose key changes every 8 s plays to its end", KeyRotation_PlaysToTheEnd) { Vector = new KeyRotationTestVector(unrestrictedLicense) },
 		new("keymissing", "when the license server has no license for a later key of the media, it fails with a message that says so", LaterKeyWithoutALicense_FailsWithAMessageThatSaysSo) { Vector = new KeyRotationTestVector(unrestrictedLicense, licensedKeyCount: 3) },
 		new("timeseek", "audio and video that are cut at different times: a seek to 10 min fetches the segments that contain it and plays on", SeekFarAhead_FetchesTheSegmentsOfBothTracksThatContainIt) { Vector = new MicrosoftTestVector(unrestrictedLicense) },
@@ -91,6 +91,8 @@ static class PlaybackScenarios
 		new("revoked", "a license server that refuses a revoked device fails the media with the server's reason", session => RefusedLicense_FailsWithTheReasonOfTheServer(session, "Device Certificate Revoked. (0x8004c065)")) { Vector = new MicrosoftTestVector("revoked:true") },
 		new("hardwareonly", "a license for hardware DRM only (SL3000) fails the media with the server's reason", session => RefusedLicense_FailsWithTheReasonOfTheServer(session, "Internal service error (0x8004c600)")) { Vector = new MicrosoftTestVector("sl:3000") },
 		new("output", "a license that requires HDCP plays, or fails with a message that names the display", LicenseThatRequiresHdcp_PlaysOrFailsWithAMessageThatNamesTheDisplay) { Vector = new MicrosoftTestVector("ucvopl:300") },
+		new("outputsize", "a license that allows fewer pixels than the smallest video fails with a message that says so", session => LicenseWithARestriction_FailsWithAMessageThatNamesIt(session, "a video of this size")) { Vector = new MicrosoftTestVector($"maxres:320x180,{allowUnknownOutputs}") },
+		new("outputtype", "a license that requires HDCP type 1, which software DRM does not support, fails with a message that says so", session => LicenseWithARestriction_FailsWithAMessageThatNamesIt(session, "HDCP type 1")) { Vector = new MicrosoftTestVector($"dvop:(guid:ABB2C6F1-E663-4625-A945-972D17B231E7,data:AAAAAQ==),{allowUnknownOutputs}") },
 	];
 
 	static async Task ProtectedMedia_GetsALicenseAndPlays(PlaybackSession session)
@@ -181,6 +183,16 @@ static class PlaybackScenarios
 		{
 			AssertMessageContains(errorCode, "HDCP");
 		}
+	}
+
+	static async Task LicenseWithARestriction_FailsWithAMessageThatNamesIt(PlaybackSession session, string expected)
+	{
+		// Act
+		var errorCode = await session.WaitForErrorAsync();
+
+		// Assert
+		Console.WriteLine($"  {PlayReadyMediaPlayer.GetErrorMessage(errorCode)}");
+		AssertMessageContains(errorCode, expected);
 	}
 
 	static void AssertMessageContains(int errorCode, string expected)

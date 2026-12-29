@@ -48,6 +48,17 @@ public class PlayReadyPlaybackWindowsTests : WinMediaTestBase
 		return new UriMediaSource { Uri = testVector.ManifestUrl, DrmConfiguration = drmConfiguration };
 	}
 
+	// Its video goes up to 4096 x 1828, and becomes better than 1280 x 720 after some seconds on a fast connection
+	static UriMediaSource NewTestSourceWhoseLicenseAllows720p()
+	{
+		var vector = new MicrosoftTestVector("maxres:1280x720,allowunknownhd:true");
+		return new UriMediaSource
+		{
+			Uri = vector.ManifestUrl,
+			DrmConfiguration = new DrmConfiguration { Scheme = DrmScheme.PlayReady, LicenseServerUrl = vector.LicenseServerUrl },
+		};
+	}
+
 	async Task RunInThePageAsync(MediaElement view, Func<Task> body)
 	{
 		SetupBuilder(builder =>
@@ -207,6 +218,45 @@ public class PlayReadyPlaybackWindowsTests : WinMediaTestBase
 			Assert.Contains(testVector.LicenseServerUrl.Host, message, StringComparison.Ordinal);
 			Assert.DoesNotContain(testVector.LicenseServerUrl.AbsolutePath, message, StringComparison.Ordinal);
 			Assert.Equal(MediaElementState.Failed, view.CurrentState);
+		});
+	}
+
+	[Fact]
+	public async Task ProtectedMediaPlaysOnWhenItsLicenseDoesNotAllowTheBetterQualities()
+	{
+		// Arrange
+		var view = NewMediaElement(view =>
+		{
+			view.ShouldAutoPlay = true;
+			view.ShouldMute = true;
+		});
+		var failures = RecordFailures(view);
+		var openedCount = 0;
+		var positionsOfTheInterruptions = new List<TimeSpan>();
+		view.MediaOpened += (_, _) => openedCount++;
+		view.StateChanged += (_, e) =>
+		{
+			if (e.NewState is MediaElementState.Buffering)
+			{
+				positionsOfTheInterruptions.Add(view.Position);
+			}
+		};
+
+		await RunInThePageAsync(view, async () =>
+		{
+			// Act
+			view.Source = NewTestSourceWhoseLicenseAllows720p();
+			await WaitUntilOnUiAsync(() => positionsOfTheInterruptions.Count > 0 || failures.Any(), "The video never became better than the license allows.", openTimeoutMilliseconds);
+
+			// It would try a better quality after about 10 s
+			await WaitUntilOnUiAsync(() => failures.Any() || view.Position > positionsOfTheInterruptions[^1] + TimeSpan.FromSeconds(15), "The protected media never played on for 15 s.", 2 * openTimeoutMilliseconds);
+
+			// Assert: at most one interruption for the sizes above 1080p and one for those above 720p
+			Assert.Empty(failures.Select(f => f.ErrorMessage));
+			Assert.InRange(positionsOfTheInterruptions.Count, 1, 2);
+			Assert.All(positionsOfTheInterruptions, position => Assert.True(position > TimeSpan.FromSeconds(2), $"It was interrupted at {position}."));
+			Assert.Equal(MediaElementState.Playing, view.CurrentState);
+			Assert.Equal(1, openedCount);
 		});
 	}
 

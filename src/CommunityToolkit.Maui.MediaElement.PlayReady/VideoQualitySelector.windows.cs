@@ -63,7 +63,7 @@ sealed class VideoQualitySelector(IReadOnlyList<int> bandwidths)
 
 	void Measure(ulong downloadedBytes, ulong downloadMilliseconds)
 	{
-		// The audio track was switched: a new native session counts from 0
+		// The media was opened again: a new native session counts from 0
 		if (downloadedBytes < measuredBytes || downloadMilliseconds < measuredMilliseconds)
 		{
 			measuredBytes = measuredMilliseconds = 0;

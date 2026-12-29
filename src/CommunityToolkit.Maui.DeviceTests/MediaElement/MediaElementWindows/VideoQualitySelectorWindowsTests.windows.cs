@@ -6,6 +6,35 @@ namespace CommunityToolkit.Maui.DeviceTests;
 [Category(TestCategory.ProtectedMediaWindows)]
 public class VideoQualitySelectorWindowsTests
 {
+	[Theory]
+	[InlineData(5, new[] { 5 })]
+	[InlineData(4, new[] { 3, 4, 5 })]
+	[InlineData(2, new[] { 2, 3, 4, 5 })]
+	public void AfterTheLicenseDidNotAllowAQualityTheOnesAboveTheNextLowerTierAreAvoided(int failedIndex, int[] expectedIndices)
+	{
+		// Arrange
+		(int, int)[] sizes = [(640, 268), (1024, 428), (1280, 536), (1600, 670), (1920, 804), (3840, 1608)];
+
+		// Act
+		var indices = AdaptiveVideoQuality.GetIndicesToAvoid(sizes, failedIndex);
+
+		// Assert
+		Assert.Equal(expectedIndices, indices);
+	}
+
+	[Fact]
+	public void QualitiesWithoutASizeAreAvoidedFromTheOneThatTheLicenseDidNotAllow()
+	{
+		// Arrange
+		(int, int)[] sizes = [(0, 0), (0, 0), (0, 0), (0, 0)];
+
+		// Act
+		var indices = AdaptiveVideoQuality.GetIndicesToAvoid(sizes, failedIndex: 2);
+
+		// Assert
+		Assert.Equal([2, 3], indices);
+	}
+
 	static readonly TimeSpan largeBuffer = TimeSpan.FromSeconds(30);
 	static readonly TimeSpan smallBuffer = TimeSpan.FromSeconds(3);
 
