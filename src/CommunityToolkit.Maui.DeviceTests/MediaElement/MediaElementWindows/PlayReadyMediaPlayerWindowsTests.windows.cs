@@ -158,6 +158,7 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 	[InlineData(0x8004C084, "has expired")]
 	[InlineData(0x8004C006, "does not support")]
 	[InlineData(0xC0262500, "HDCP")]
+	[InlineData(0xC00D5212, "HEVC Video Extensions")]
 	[InlineData(0x8000FFFF, "0x8000FFFF")]
 	public void TheMessageOfAFailureSaysWhy(uint errorCode, string expected)
 	{

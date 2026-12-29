@@ -122,29 +122,54 @@ namespace
         return CreateBox("moov", CreateBox("trak", Join({ CreateTkhdVersion0(1), mdia })));
     }
 
-    // An init segment with an encrypted H.264 track of 640 x 360: moov/trak/mdia/minf/stbl/stsd/encv with its avcC, and sinf with `schm` and schi/tenc
-    Bytes CreateEncryptedVideoInit(const Bytes& schm, const Bytes& tenc)
+    // An init segment with an encrypted video track of 640 x 360: moov/trak/mdia/minf/stbl/stsd/encv with its avcC or hvcC, and sinf with `schm`
+    // and schi/tenc
+    Bytes CreateEncryptedVideoInit(const std::string& sampleEntry, const Bytes& decoderConfig, const Bytes& schm, const Bytes& tenc)
     {
-        // avcC: version, profile, compatibility, level, 4-byte lengths, one SPS and one PPS of 2 bytes each
-        auto avcC = CreateBox("avcC", { 1, 0x42, 0, 30, 0xFF, 0xE1, 0, 2, 0x67, 0x42, 1, 0, 2, 0x68, 0xCE });
-        auto sinf = CreateBox("sinf", Join({ CreateBox("frma", { 'a', 'v', 'c', '1' }), schm, CreateBox("schi", tenc) }));
+        auto sinf = CreateBox("sinf", Join({ CreateBox("frma", Bytes(sampleEntry.begin(), sampleEntry.end())), schm, CreateBox("schi", tenc) }));
         // VisualSampleEntry: 24 bytes the parser skips, the width and the height, then 50 bytes it skips
         auto entryFields = Join({ Bytes(24, 0), Bytes{ 2, 0x80, 1, 0x68 }, Bytes(50, 0) });
-        auto stsd = CreateBox("stsd", Join({ CreateUInt32s({ 0, 1 }), CreateBox("encv", Join({ entryFields, avcC, sinf })) }));
+        auto stsd = CreateBox("stsd", Join({ CreateUInt32s({ 0, 1 }), CreateBox("encv", Join({ entryFields, decoderConfig, sinf })) }));
         auto mdia = CreateBox("mdia", Join({ CreateBox("mdhd", CreateUInt32s({ 0, 0, 0, 90000, 0, 0 })), CreateBox("minf", CreateBox("stbl", stsd)) }));
         return CreateBox("moov", CreateBox("trak", Join({ CreateTkhdVersion0(1), mdia })));
     }
 
-    // 8-byte IVs per sample, and no box that names the scheme
+    Bytes CreateAvcC()
+    {
+        // Version, profile, compatibility, level, 4-byte lengths, one SPS and one PPS of 2 bytes each
+        return CreateBox("avcC", { 1, 0x42, 0, 30, 0xFF, 0xE1, 0, 2, 0x67, 0x42, 1, 0, 2, 0x68, 0xCE });
+    }
+
+    // 21 bytes about the profile and the pictures, 4-byte lengths, then `arrays`: each a NAL type, a 16-bit count, and the NAL units after
+    // their 16-bit lengths
+    Bytes CreateHvcC(uint8_t arrayCount, const Bytes& arrays)
+    {
+        return CreateBox("hvcC", Join({ Bytes{ 1 }, Bytes(20, 0), Bytes{ 0xFF, arrayCount }, arrays }));
+    }
+
+    // 8-byte IVs per sample
+    Bytes CreateTencWithSampleIvs()
+    {
+        return CreateBox("tenc", Join({ Bytes{ 0, 0, 0, 0, 0, 0, 1, 8 }, Bytes(16, 0x42) }));
+    }
+
+    // H.264, and no box that names the scheme
     Bytes CreateEncryptedVideoInit()
     {
-        return CreateEncryptedVideoInit({}, CreateBox("tenc", Join({ Bytes{ 0, 0, 0, 0, 0, 0, 1, 8 }, Bytes(16, 0x42) })));
+        return CreateEncryptedVideoInit("avc1", CreateAvcC(), {}, CreateTencWithSampleIvs());
+    }
+
+    // A VPS (NAL type 32), an SPS (33), a PPS (34) and, as x265 writes it, an SEI message (39)
+    Bytes CreateEncryptedHevcInit()
+    {
+        const Bytes arrays{ 0xA0, 0, 1, 0, 2, 0x40, 1, 0xA1, 0, 1, 0, 3, 0x42, 1, 2, 0xA2, 0, 1, 0, 2, 0x44, 1, 0xA7, 0, 1, 0, 4, 0x4E, 1, 5, 6 };
+        return CreateEncryptedVideoInit("hvc1", CreateHvcC(4, arrays), CreateSchm("cenc"), CreateTencWithSampleIvs());
     }
 
     // cbcs as services use it for video: 1 encrypted block of 10, and one 16-byte IV for all samples
     Bytes CreateCbcsVideoInit()
     {
-        return CreateEncryptedVideoInit(CreateSchm("cbcs"), CreateBox("tenc", Join({ Bytes{ 1, 0, 0, 0, 0, 0x19, 1, 0 }, Bytes(16, 0x42), Bytes{ 16 }, Bytes(16, 0x24) })));
+        return CreateEncryptedVideoInit("avc1", CreateAvcC(), CreateSchm("cbcs"), CreateBox("tenc", Join({ Bytes{ 1, 0, 0, 0, 0, 0x19, 1, 0 }, Bytes(16, 0x42), Bytes{ 16 }, Bytes(16, 0x24) })));
     }
 
     cenc::InitInfo CreateAudioTrack()

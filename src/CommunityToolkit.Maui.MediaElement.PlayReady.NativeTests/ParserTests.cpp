@@ -231,7 +231,7 @@ namespace
         ExpectEqual(2, parsed.samples.at(1).timeTicks, "second presentation time");
     }
 
-    // ── H.264 and encryption ─────────────────────────────────────────────────────────────────────────────────────────
+    // ── Video and encryption ─────────────────────────────────────────────────────────────────────────────────────────
 
     void AvccLengthPrefixesBecomeAnnexBStartCodes()
     {
@@ -253,7 +253,7 @@ namespace
         auto info = CreateVideoTrack();
         info.encrypted = true;
         info.perSampleIvSize = 8;
-        info.spspps = { 0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xCE };
+        info.parameterSets = { 0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xCE };
         // One entry: an 8-byte IV, one subsample of 5 clear bytes (the length prefix and the NAL header) and 4 encrypted ones
         auto senc = CreateBox("senc", Join({ CreateUInt32s({ sencHasSubsamples, 1 }), Bytes{ 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 0, 5, 0, 0, 0, 4 } }));
         Bytes sample = { 0, 0, 0, 5, 0x65, 0xAA, 0xBB, 0xCC, 0xDD };
@@ -264,9 +264,9 @@ namespace
 
         // Assert
         auto& parsedSample = parsed.samples.at(0);
-        ExpectBytes(Join({ info.spspps, Bytes{ 0, 0, 0, 1, 0x65, 0xAA, 0xBB, 0xCC, 0xDD } }), parsedSample.data, "keyframe");
+        ExpectBytes(Join({ info.parameterSets, Bytes{ 0, 0, 0, 1, 0x65, 0xAA, 0xBB, 0xCC, 0xDD } }), parsedSample.data, "keyframe");
         ExpectEqual(1, parsedSample.subsamples.size(), "subsamples");
-        ExpectEqual(5 + info.spspps.size(), parsedSample.subsamples.at(0).clearBytes, "clear bytes");
+        ExpectEqual(5 + info.parameterSets.size(), parsedSample.subsamples.at(0).clearBytes, "clear bytes");
         ExpectEqual(4, parsedSample.subsamples.at(0).encBytes, "encrypted bytes");
         ExpectBytes({ 1, 2, 3, 4, 5, 6, 7, 8 }, parsedSample.iv, "IV");
     }
@@ -502,7 +502,7 @@ namespace
         // Arrange
         constexpr uint32_t sampleCount = 1000;
         auto info = CreateVideoTrack();
-        info.spspps = Bytes(1024 * 1024, 0x67);
+        info.parameterSets = Bytes(1024 * 1024, 0x67);
         Bytes nals;
         for (uint32_t i = 0; i < sampleCount; i++)
         {
@@ -514,7 +514,7 @@ namespace
         auto parsed = ParseSegment(segment, info);
 
         // Assert
-        ExpectEqual(cenc::kMaxParameterSetBytesPerSegment / info.spspps.size(), parsed.samples.size(), "samples");
+        ExpectEqual(cenc::kMaxParameterSetBytesPerSegment / info.parameterSets.size(), parsed.samples.size(), "samples");
     }
 
     void AnEncryptionMapPastTheSampleEndsTheSegmentBeforeIt()
@@ -614,6 +614,53 @@ namespace
         ExpectEqual(1, info.cryptByteBlock, "encrypted blocks of the pattern");
         ExpectEqual(9, info.skipByteBlock, "clear blocks of the pattern");
         ExpectBytes(Bytes(16, 0x24), info.constIv, "constant IV");
+    }
+
+    void ParseInitReadsTheParameterSetsOfHevcWithoutItsMessages()
+    {
+        // Arrange
+        auto init = CreateEncryptedHevcInit();
+        cenc::InitInfo info;
+
+        // Act
+        auto isUsable = cenc::ParseInit(init, info);
+
+        // Assert
+        ExpectTrue(isUsable, "the init segment is usable");
+        ExpectTrue(info.videoCodec == cenc::VideoCodec::Hevc, "the codec is HEVC");
+        ExpectEqual(cenc::fourcc("hvc1"), info.codec4cc, "sample entry");
+        ExpectEqual(4, info.nalLenSize, "size of the NAL lengths");
+        ExpectBytes({ 0, 0, 0, 1, 0x40, 1, 0, 0, 0, 1, 0x42, 1, 2, 0, 0, 0, 1, 0x44, 1 }, info.parameterSets, "VPS, SPS and PPS");
+        ExpectTrue(SubtypeOf(info) == MFVideoFormat_HEVC, "the type for Windows is HEVC");
+    }
+
+    void AnHevcConfigurationThatIsCutOffIsReadUpToTheCut()
+    {
+        // Arrange: the second array announces an SPS of 200 bytes, and has 2
+        const Bytes arrays{ 0xA0, 0, 1, 0, 2, 0x40, 1, 0xA1, 0, 1, 0, 200, 0x42, 1 };
+        auto init = CreateEncryptedVideoInit("hev1", CreateHvcC(2, arrays), CreateSchm("cenc"), CreateTencWithSampleIvs());
+        cenc::InitInfo info;
+
+        // Act
+        cenc::ParseInit(init, info);
+
+        // Assert
+        ExpectBytes({ 0, 0, 0, 1, 0x40, 1 }, info.parameterSets, "parameter sets");
+    }
+
+    void APeriodInAnotherCodecCannotPlay()
+    {
+        // Arrange
+        FetchedTrack track;
+        track.kind = cenc::TrackKind::Video;
+        track.formats.resize(2);
+        track.formats[0] = std::make_shared<cenc::InitInfo>(CreateVideoTrack());
+        auto h264 = CreateVideoTrack(), hevc = CreateVideoTrack();
+        hevc.videoCodec = cenc::VideoCodec::Hevc;
+
+        // Act & Assert
+        ExpectTrue(DescribeUnsupported(track, h264) == nullptr, "the same codec plays");
+        ExpectTrue(DescribeUnsupported(track, hevc) != nullptr, "another codec does not");
     }
 
     void TheLicenseIsRequestedForTheAlgorithmOfTheScheme()
@@ -956,6 +1003,9 @@ namespace
         { "ParseInitRejectsAnEncryptedTrackWithAnotherIvSize", ParseInitRejectsAnEncryptedTrackWithAnotherIvSize },
         { "ParseInitReadsTheEncryptionScheme", ParseInitReadsTheEncryptionScheme },
         { "ParseInitReadsThePatternAndTheConstantIvOfCbcs", ParseInitReadsThePatternAndTheConstantIvOfCbcs },
+        { "ParseInitReadsTheParameterSetsOfHevcWithoutItsMessages", ParseInitReadsTheParameterSetsOfHevcWithoutItsMessages },
+        { "AnHevcConfigurationThatIsCutOffIsReadUpToTheCut", AnHevcConfigurationThatIsCutOffIsReadUpToTheCut },
+        { "APeriodInAnotherCodecCannotPlay", APeriodInAnotherCodecCannotPlay },
         { "TheLicenseIsRequestedForTheAlgorithmOfTheScheme", TheLicenseIsRequestedForTheAlgorithmOfTheScheme },
         { "ATimeIsInTheSegmentThatStartsAtOrBeforeIt", ATimeIsInTheSegmentThatStartsAtOrBeforeIt },
         { "TheFirstSegmentFromATimeStartsAtOrAfterIt", TheFirstSegmentFromATimeStartsAtOrAfterIt },

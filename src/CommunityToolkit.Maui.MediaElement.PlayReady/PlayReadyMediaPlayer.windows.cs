@@ -19,6 +19,9 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 	// MF_E_UNSUPPORTED_FORMAT: the native component cannot play what the media's initialization segment describes
 	const int mediaFormatNotSupported = unchecked((int)0xC00D3E98);
 
+	// MF_E_TOPO_CODEC_NOT_FOUND
+	const int decoderMissing = unchecked((int)0xC00D5212);
+
 	// MF_TYPE_ERR: the content decryption module did not accept the license
 	const int licenseRejected = unchecked((int)0x80704005);
 
@@ -299,7 +302,8 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 	internal static string GetErrorMessage(int errorCode) => errorCode switch
 	{
 		mediaDownloadFailed => "A part of the media could not be downloaded.",
-		mediaFormatNotSupported => "The PlayReady player for Windows cannot play this media. It plays H.264 video and AAC audio that are encrypted with cenc.",
+		mediaFormatNotSupported => "The PlayReady player for Windows cannot play this media. It plays H.264 and HEVC video and AAC audio that are encrypted with cenc or cbcs.",
+		decoderMissing => "Windows has no decoder for the media. HEVC video needs the HEVC Video Extensions from the Microsoft Store.",
 		licenseRejected => "Windows did not accept the PlayReady license of the media.",
 		licenseExpired or licenseExpiredDuringPlayback => "The PlayReady license of the media has expired.",
 		licenseInvalid => "The PlayReady license of the media is not valid, or it requires a protection that Windows does not support.",

@@ -16,8 +16,13 @@ sealed class DashManifest
 	// In the order of preference: every PlayReady license server can issue a license for cenc, but only newer ones for cbcs
 	static readonly string[] supportedEncryptionSchemes = ["cenc", "cbcs"];
 
+	// In the order of preference: every PC with Media Foundation decodes H.264, but not every one HEVC
+	static readonly VideoCodec[] supportedVideoCodecs = [new("H.264", ["avc1", "avc3"]), new("HEVC", ["hvc1", "hev1"])];
+
 	static readonly XName remoteElementAttribute = XName.Get("href", "http://www.w3.org/1999/xlink");
 	static readonly XName keyIdAttribute = XName.Get("default_KID", "urn:mpeg:cenc:2013");
+
+	sealed record VideoCodec(string Name, string[] SampleEntries);
 
 	// The duration is Zero when the manifest does not state it, which only the last Period may do
 	sealed record Period(XElement Element, Uri BaseUrl, TimeSpan Start, TimeSpan Duration, bool IsLast);
@@ -48,11 +53,9 @@ sealed class DashManifest
 		}
 
 		var periods = GetPeriods(root, ResolveBaseUrl(mpdUri, root, ns), ns);
-		var adaptationSets = periods.ConvertAll(p =>
-		{
-			var sets = p.Element.Elements(ns + "AdaptationSet").ToList();
-			return (Period: p, Sets: sets, Video: GetVideoRepresentations(sets, ns));
-		});
+		var setsByPeriod = periods.ConvertAll(p => p.Element.Elements(ns + "AdaptationSet").ToList());
+		var videoByPeriod = SelectPlayableVideo(setsByPeriod.ConvertAll(sets => GetVideoRepresentations(sets, ns)), ns);
+		var adaptationSets = periods.Select((p, i) => (Period: p, Sets: setsByPeriod[i], Video: videoByPeriod[i])).ToList();
 
 		// The tracks are those of the longest Period: the others are often advertisements
 		var mainIndex = periods.IndexOf(periods.MaxBy(p => p.Duration) ?? periods[0]);
@@ -174,7 +177,6 @@ sealed class DashManifest
 			: throw new NotSupportedException("It is not a DASH manifest. HLS and Smooth Streaming are not supported.");
 	}
 
-	// The representations the native player can decode. A manifest often offers the same video in several codecs, in any order.
 	static List<(XElement Set, XElement Representation)> GetVideoRepresentations(IEnumerable<XElement> adaptationSets, XNamespace ns)
 	{
 		// A trick mode set has only the pictures for fast forward, at the lowest bandwidth
@@ -182,28 +184,49 @@ sealed class DashManifest
 			.Where(a => IsContentType(a, ns, "video") && !a.Elements(ns + "EssentialProperty").Any(p => (string?)p.Attribute("schemeIdUri") is trickModeSchemeUri))
 			.SelectMany(a => a.Elements(ns + "Representation"), (set, representation) => (Set: set, Representation: representation))
 			.ToList();
-		if (videoRepresentations.Count is 0)
+		return videoRepresentations.Count > 0
+			? videoRepresentations
+			: throw new InvalidOperationException("MPD has no video Representation");
+	}
+
+	// The representations of each Period that the native player can play. A manifest often offers the same video in several codecs, in any
+	// order, and an advertisement in fewer of them than the movie. Windows does not change the decoder during playback.
+	static List<List<(XElement Set, XElement Representation)>> SelectPlayableVideo(List<List<(XElement Set, XElement Representation)>> videoByPeriod, XNamespace ns)
+	{
+		var unsupportedVideo = videoByPeriod.Find(video => !supportedVideoCodecs.Any(codec => HasVideo(video, codec)));
+		if (unsupportedVideo is not null)
 		{
-			throw new InvalidOperationException("MPD has no video Representation");
+			throw new NotSupportedException($"The video is encoded as {JoinCodecs(unsupportedVideo)}. Only {JoinNames(supportedVideoCodecs.Select(c => c.Name))} are supported.");
 		}
 
-		var h264Representations = videoRepresentations.Where(v => GetCodecs(v.Set, v.Representation) is null || HasCodec(v.Set, v.Representation, "avc1") || HasCodec(v.Set, v.Representation, "avc3")).ToList();
-		if (h264Representations.Count is 0)
-		{
-			throw new NotSupportedException($"The video is encoded as {JoinCodecs(videoRepresentations)}. Only H.264 is supported.");
-		}
+		var commonCodec = supportedVideoCodecs.FirstOrDefault(codec => videoByPeriod.TrueForAll(video => HasVideo(video, codec)))
+			?? throw new NotSupportedException($"The Periods have no video codec in common: {string.Join(" and ", videoByPeriod.Select(JoinCodecs).Distinct())}.");
+		return videoByPeriod.ConvertAll(video => SelectPlayableEncryption(video.FindAll(v => IsEncodedAs(v, commonCodec)), ns));
 
+		static bool HasVideo(List<(XElement Set, XElement Representation)> video, VideoCodec codec) => video.Exists(v => IsEncodedAs(v, codec));
+
+		// A representation that does not name its codec counts as H.264: the native player reads the codec from the media
+		static bool IsEncodedAs((XElement Set, XElement Representation) video, VideoCodec codec) =>
+			GetCodecs(video.Set, video.Representation) is null
+				? codec == supportedVideoCodecs[0]
+				: Array.Exists(codec.SampleEntries, entry => HasCodec(video.Set, video.Representation, entry));
+	}
+
+	static List<(XElement Set, XElement Representation)> SelectPlayableEncryption(List<(XElement Set, XElement Representation)> video, XNamespace ns)
+	{
 		foreach (var scheme in supportedEncryptionSchemes)
 		{
-			var representations = h264Representations.FindAll(v => (GetEncryptionScheme(v, ns) ?? supportedEncryptionSchemes[0]) == scheme);
+			var representations = video.FindAll(v => (GetEncryptionScheme(v, ns) ?? supportedEncryptionSchemes[0]) == scheme);
 			if (representations.Count > 0)
 			{
 				return representations;
 			}
 		}
 
-		throw new NotSupportedException($"The video is encrypted with {GetEncryptionScheme(h264Representations[0], ns)}. Only {string.Join(" and ", supportedEncryptionSchemes)} encryption are supported.");
+		throw new NotSupportedException($"The video is encrypted with {GetEncryptionScheme(video[0], ns)}. Only {JoinNames(supportedEncryptionSchemes)} encryption are supported.");
 	}
+
+	static string JoinNames(IEnumerable<string> names) => string.Join(" and ", names);
 
 	// The player switches between the representations of one AdaptationSet, which show the same content, when their segments start at the same times
 	static List<DashTrackPeriod> BuildVideoTracks(List<(XElement Set, XElement Representation)> representations, XNamespace ns, Period period)

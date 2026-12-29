@@ -3,6 +3,9 @@ namespace CommunityToolkit.Maui.PlayReady.PlaybackTests;
 /// <summary>One native player playing the test vector through a <see cref="SegmentProxy"/>, with the waits and checks the scenarios use.</summary>
 sealed partial class PlaybackSession : IDisposable
 {
+	// MF_E_TOPO_CODEC_NOT_FOUND
+	const int decoderMissing = unchecked((int)0xC00D5212);
+
 	readonly PlayReadyOpenRequest openRequest;
 	readonly IReadOnlyList<DashTrack> audioTracks;
 	readonly AdaptiveVideoQuality videoQuality;
@@ -142,6 +145,11 @@ sealed partial class PlaybackSession : IDisposable
 			{
 				if (snapshot.State is (int)PlayReadyNativeState.Error)
 				{
+					if (Proxy.Vector.IsHevc && snapshot.ErrorHr is decoderMissing)
+					{
+						throw new InconclusiveException("this PC has no HEVC decoder");
+					}
+
 					throw new InvalidOperationException($"the session failed: 0x{snapshot.ErrorHr:X8} {Player.LastLicenseError}");
 				}
 

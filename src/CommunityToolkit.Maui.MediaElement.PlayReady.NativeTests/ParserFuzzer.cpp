@@ -55,7 +55,7 @@ namespace
         }
         if (info.kind == cenc::TrackKind::Video)
         {
-            info.spspps = { 0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xCE };
+            info.parameterSets = { 0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xCE };
         }
         return info;
     }
@@ -105,6 +105,7 @@ namespace
             CreateInput(isEncryptedOption, {}, video),
             CreateInput(isEncryptedOption, CreateEncryptedVideoInit(), video),
             CreateInput(isEncryptedOption, CreateCbcsVideoInit(), cbcsVideo),
+            CreateInput(isEncryptedOption, CreateEncryptedHevcInit(), video),
             CreateInput(0, init, withOffsets),
             CreateInput(isEncryptedOption, CreateEncryptedVideoInit(), Join({ video, video })),
             CreateInput(isAudioOption, {}, withSeveralRuns),

@@ -11,6 +11,8 @@ public class DashManifestWindowsTests
 {
 	const string h264Set = """<AdaptationSet contentType="video" codecs="avc1.640028"><Representation id="v"><SegmentTemplate duration="4" initialization="i.mp4" media="$Number$.m4s" /></Representation></AdaptationSet>""";
 
+	const string hevcSet = """<AdaptationSet contentType="video" codecs="hvc1.2.4.L120.90"><Representation id="h"><SegmentTemplate duration="4" initialization="h.mp4" media="h$Number$.m4s" /></Representation></AdaptationSet>""";
+
 	const string aacSet = """<AdaptationSet contentType="audio" codecs="mp4a.40.2"><Representation id="a"><SegmentTemplate duration="4" initialization="a.mp4" media="a$Number$.m4s" /></Representation></AdaptationSet>""";
 	const string h264SetWithKey1 = """<AdaptationSet contentType="video" codecs="avc1.640028"><ContentProtection xmlns:cenc="urn:mpeg:cenc:2013" cenc:default_KID="4060a865-8878-4267-9cbf-91ae5bae1e72" /><Representation id="v"><SegmentTemplate duration="4" initialization="i.mp4" media="$Number$.m4s" /></Representation></AdaptationSet>""";
 	const string h264SetWithKey2 = """<AdaptationSet contentType="video" codecs="avc1.640028"><ContentProtection xmlns:cenc="urn:mpeg:cenc:2013" cenc:default_KID="00000000-8878-4267-9cbf-91ae5bae1e72" /><Representation id="v"><SegmentTemplate duration="4" initialization="i.mp4" media="$Number$.m4s" /></Representation></AdaptationSet>""";
@@ -168,7 +170,8 @@ public class DashManifestWindowsTests
 	[InlineData("""<AdaptationSet contentType="video"><Representation id="v"><SegmentTemplate duration="4" initialization="i.mp4" media="segment.m4s" /></Representation></AdaptationSet>""", "'segment.m4s'")]
 	[InlineData("""<AdaptationSet contentType="video"><Representation id="v"><SegmentTemplate duration="4" initialization="i.mp4" media="$Number%5d$.m4s" /></Representation></AdaptationSet>""", "'$Number%5d$.m4s'")]
 	[InlineData("""<AdaptationSet contentType="video"><Representation id="v"><BaseURL>v.mp4</BaseURL><SegmentBase indexRange="0-9" /></Representation></AdaptationSet>""", "SegmentTemplate")]
-	[InlineData("""<AdaptationSet contentType="video" codecs="hvc1.2.4.L120.90"><Representation id="v" /></AdaptationSet><AdaptationSet contentType="video"><Representation id="w" codecs="av01.0.08M.10" /></AdaptationSet>""", "encoded as hvc1.2.4.L120.90, av01.0.08M.10")]
+	[InlineData("""<AdaptationSet contentType="video" codecs="vp09.00.40.08"><Representation id="v" /></AdaptationSet><AdaptationSet contentType="video"><Representation id="w" codecs="av01.0.08M.10" /></AdaptationSet>""", "encoded as vp09.00.40.08, av01.0.08M.10")]
+	[InlineData(hevcSet + """</Period><Period start="PT4S">""" + h264Set, "no video codec in common: hvc1.2.4.L120.90 and avc1.640028")]
 	[InlineData("""<AdaptationSet contentType="video" codecs="avc1.640028"><ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cens" /><Representation id="v" /></AdaptationSet>""", "video is encrypted with cens")]
 	[InlineData(h264Set + """<AdaptationSet contentType="audio" codecs="ec-3"><Representation id="a" /></AdaptationSet>""", "encoded as ec-3")]
 	[InlineData("""<AdaptationSet contentType="video" codecs="avc1.640028"><ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc" /><Representation id="v"><SegmentTemplate duration="4" initialization="i.mp4" media="$Number$.m4s" /></Representation></AdaptationSet><AdaptationSet contentType="audio" codecs="mp4a.40.2"><ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cbcs" /><Representation id="a" /></AdaptationSet>""", "audio is encrypted with cbcs, and the video with cenc")]
@@ -253,6 +256,20 @@ public class DashManifestWindowsTests
 
 		// Assert
 		Assert.Equal(new Uri("https://cdn.example/movies/42/low.mp4"), GetInitUrl(parsed.VideoTracks[0]));
+	}
+
+	[Theory]
+	[InlineData(hevcSet, new[] { "h" })]
+	[InlineData(hevcSet + h264Set, new[] { "i" })]
+	[InlineData(hevcSet + h264Set + """</Period><Period start="PT4S">""" + h264Set, new[] { "i", "i" })]
+	[InlineData(hevcSet + """</Period><Period start="PT4S">""" + h264Set + hevcSet, new[] { "h", "h" })]
+	public async Task H264PlaysWhenEveryPeriodOffersItAndOtherwiseHevc(string adaptationSets, string[] expectedInitNames)
+	{
+		// Act
+		var parsed = await LoadAsync($"""<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S"><Period>{adaptationSets}</Period></MPD>""");
+
+		// Assert
+		Assert.Equal(expectedInitNames, Assert.Single(parsed.VideoTracks).Periods.Select(p => Path.GetFileNameWithoutExtension(p.InitUrl.AbsolutePath)));
 	}
 
 	[Fact]

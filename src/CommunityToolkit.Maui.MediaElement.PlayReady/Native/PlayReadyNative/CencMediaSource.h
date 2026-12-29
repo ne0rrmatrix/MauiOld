@@ -10,9 +10,9 @@
 // PlayReadyNative.cpp #includes this header after the helpers it uses (LogLine, HrText) and the Media Foundation,
 // crypt32 and C++/WinRT headers.
 //
-// Scope of the demuxer: one track per init segment, H.264 video or AAC audio: moov{trak/mdia(mdhd)/minf/stbl/
-// stsd(encv|avc1|avc3 → avcC, enca|mp4a → esds, + sinf → frma/schm(cenc/cbcs)/schi/tenc)}, pssh (PlayReady init data),
-// and per media segment moof{traf/tfhd/tfdt/trun/senc}+mdat.
+// Scope of the demuxer: one track per init segment, H.264 or HEVC video or AAC audio: moov{trak/mdia(mdhd)/minf/stbl/
+// stsd(encv|avc1|avc3|hvc1|hev1 → avcC|hvcC, enca|mp4a → esds, + sinf → frma/schm(cenc/cbcs)/schi/tenc)}, pssh (PlayReady
+// init data), and per media segment moof{traf/tfhd/tfdt/trun/senc}+mdat.
 
 #pragma once
 
@@ -82,6 +82,8 @@ static bool FindBox(const uint8_t* data, size_t len, uint32_t type, Box& out)
 // so one InitInfo == one track and there is no multi-track-per-file case to handle.
 enum class TrackKind { Video, Audio };
 
+enum class VideoCodec { H264, Hevc };
+
 // The protection schemes of ISO/IEC 23001-7: cenc is AES-CTR, and cbcs AES-CBC of a part of the blocks. Unsupported is for the
 // two that hardly any service uses, cens and cbc1.
 enum class EncryptionScheme { Cenc, Cbcs, Unsupported };
@@ -89,9 +91,10 @@ enum class EncryptionScheme { Cenc, Cbcs, Unsupported };
 struct InitInfo
 {
     TrackKind kind = TrackKind::Video;
-    uint32_t codec4cc = 0;             // original sample format (e.g. 'avc1'/'avc3'/'mp4a') from frma, else stsd entry type
-    std::vector<uint8_t> avcC;         // raw AVCDecoderConfigurationRecord (from the 'avcC' box)
-    std::vector<uint8_t> spspps;       // SPS+PPS as Annex-B (for MF_MT_MPEG_SEQUENCE_HEADER)
+    uint32_t codec4cc = 0;             // original sample format (e.g. 'avc1'/'hvc1'/'mp4a') from frma, else stsd entry type
+    VideoCodec videoCodec = VideoCodec::H264;
+    std::vector<uint8_t> decoderConfig;   // the AVC or HEVCDecoderConfigurationRecord (from the 'avcC' or 'hvcC' box)
+    std::vector<uint8_t> parameterSets;   // SPS+PPS, for HEVC VPS+SPS+PPS, as Annex-B (for MF_MT_MPEG_SEQUENCE_HEADER)
     uint32_t width = 0, height = 0;
     // ── audio (mp4a/enca) ───────────────────────────────────────────────────────────────────────────────────────────
     uint32_t channels = 0;             // AudioSampleEntry channelcount
@@ -107,39 +110,63 @@ struct InitInfo
     uint8_t cryptByteBlock = 0, skipByteBlock = 0; // cbcs pattern
     std::vector<uint8_t> constIv;      // tenc default constant IV (when perSampleIvSize == 0)
     std::vector<uint8_t> pssh;         // concatenated pssh box(es) — the "cenc" init data for GenerateRequest
-    uint8_t nalLenSize = 4;            // AVC NAL length prefix size (from avcC)
+    uint8_t nalLenSize = 4;            // NAL length prefix size (from decoderConfig)
     int64_t editMediaTime = 0;         // media time that presentation time 0 shows (edts/elst), in media timescale ticks
     uint32_t trackId = 0;              // tkhd track_ID, to pick this track's trex
     // trex (moov/mvex): the sample defaults of every fragment whose tfhd and trun leave them out
     uint32_t defaultSampleDuration = 0, defaultSampleSize = 0, defaultSampleFlags = 0;
 };
 
-// Build SPS/PPS Annex-B from an AVCDecoderConfigurationRecord.
-static void ExtractSpsPps(const std::vector<uint8_t>& avcC, InitInfo& info)
+// Appends the NAL units at `p` of a decoder configuration record, each after its 16-bit length, to the parameter sets of `info`,
+// or skips them. Returns false when one is not inside the record.
+static bool TryReadNalUnits(const std::vector<uint8_t>& record, size_t& p, int count, bool isParameterSet, InitInfo& info)
 {
-    if (avcC.size() < 7) return;
-    info.nalLenSize = (uint8_t)((avcC[4] & 0x03) + 1);
-    size_t p = 5;
-    auto emit = [&](const uint8_t* nal, size_t n) {
-        static const uint8_t sc[4] = { 0, 0, 0, 1 };
-        info.spspps.insert(info.spspps.end(), sc, sc + 4);
-        info.spspps.insert(info.spspps.end(), nal, nal + n);
-    };
-    if (p >= avcC.size()) return;
-    int numSps = avcC[p++] & 0x1F;
-    for (int i = 0; i < numSps && p + 2 <= avcC.size(); i++)
+    static const uint8_t startCode[4] = { 0, 0, 0, 1 };
+    for (int i = 0; i < count; i++)
     {
-        uint16_t n = rd16(&avcC[p]); p += 2;
-        if (p + n > avcC.size()) return;
-        emit(&avcC[p], n); p += n;
+        if (p + 2 > record.size()) return false;
+        const size_t length = rd16(&record[p]);
+        p += 2;
+        if (length > record.size() - p) return false;
+        if (isParameterSet && length > 0)
+        {
+            info.parameterSets.insert(info.parameterSets.end(), startCode, startCode + sizeof(startCode));
+            info.parameterSets.insert(info.parameterSets.end(), record.begin() + p, record.begin() + p + length);
+        }
+        p += length;
     }
-    if (p >= avcC.size()) return;
-    int numPps = avcC[p++];
-    for (int i = 0; i < numPps && p + 2 <= avcC.size(); i++)
+    return true;
+}
+
+// Reads an AVCDecoderConfigurationRecord (ISO/IEC 14496-15 5.3.3)
+static void ReadAvcConfig(InitInfo& info)
+{
+    const auto& record = info.decoderConfig;
+    if (record.size() < 7) return;
+    info.nalLenSize = (uint8_t)((record[4] & 0x03) + 1);
+    size_t p = 6;
+    if (!TryReadNalUnits(record, p, record[5] & 0x1F, true, info) || p >= record.size()) return;
+    const int ppsCount = record[p++];
+    TryReadNalUnits(record, p, ppsCount, true, info);
+}
+
+// Reads an HEVCDecoderConfigurationRecord (ISO/IEC 14496-15 8.3.3)
+static void ReadHevcConfig(InitInfo& info)
+{
+    constexpr uint8_t firstParameterSetType = 32, lastParameterSetType = 34;   // VPS, SPS and PPS
+    const auto& record = info.decoderConfig;
+    if (record.size() < 23) return;
+    info.nalLenSize = (uint8_t)((record[21] & 0x03) + 1);
+    const int arrayCount = record[22];
+    size_t p = 23;
+    for (int i = 0; i < arrayCount && p + 3 <= record.size(); i++)
     {
-        uint16_t n = rd16(&avcC[p]); p += 2;
-        if (p + n > avcC.size()) return;
-        emit(&avcC[p], n); p += n;
+        const uint8_t type = record[p] & 0x3F;
+        const int count = rd16(&record[p + 1]);
+        p += 3;
+        // Encoders also store SEI messages here, such as x265 its 2 KB of settings, which each keyframe would repeat
+        const bool isParameterSet = type >= firstParameterSetType && type <= lastParameterSetType;
+        if (!TryReadNalUnits(record, p, count, isParameterSet, info)) return;
     }
 }
 
@@ -172,7 +199,7 @@ static EncryptionScheme ReadScheme(const Box& schm)
          : EncryptionScheme::Unsupported;
 }
 
-// Parse a VisualSampleEntry (encv/avc1/avc3): width/height + walk child boxes for avcC + sinf.
+// Parse a VisualSampleEntry (encv/avc1/avc3/hvc1/hev1): width/height + walk child boxes for avcC or hvcC + sinf.
 static void ParseVisualSampleEntry(const Box& entry, InitInfo& info)
 {
     const uint8_t* p = entry.payload; size_t n = entry.payloadLen;
@@ -182,7 +209,11 @@ static void ParseVisualSampleEntry(const Box& entry, InitInfo& info)
     // Child boxes begin at offset 78 of the VisualSampleEntry payload.
     const uint8_t* kids = p + 78; size_t klen = n - 78;
     ForEachBox(kids, klen, [&](const Box& b) {
-        if (b.type == fourcc("avcC")) { info.avcC.assign(b.payload, b.payload + b.payloadLen); }
+        if (b.type == fourcc("avcC") || b.type == fourcc("hvcC"))
+        {
+            info.videoCodec = b.type == fourcc("hvcC") ? VideoCodec::Hevc : VideoCodec::H264;
+            info.decoderConfig.assign(b.payload, b.payload + b.payloadLen);
+        }
         else if (b.type == fourcc("sinf"))
         {
             Box frma, schm, schi, tenc;
@@ -273,7 +304,7 @@ static void ParseStsd(const Box& stsd, InitInfo& info)
     bool done = false;
     ForEachBox(entries, elen, [&](const Box& b) {
         if (done) return;
-        if (b.type == fourcc("encv") || b.type == fourcc("avc1") || b.type == fourcc("avc3"))
+        if (b.type == fourcc("encv") || b.type == fourcc("avc1") || b.type == fourcc("avc3") || b.type == fourcc("hvc1") || b.type == fourcc("hev1"))
         {
             info.kind = TrackKind::Video;
             if (info.codec4cc == 0 && b.type != fourcc("encv")) info.codec4cc = b.type;
@@ -347,11 +378,11 @@ static bool ParseInit(const std::vector<uint8_t>& data, InitInfo& info)
             FindBox(stbl.payload, stbl.payloadLen, fourcc("stsd"), stsd))
         {
             ParseStsd(stsd, info);
-            // Validate against the kind actually found: a video track needs its avcC, an audio track needs its
+            // Validate against the kind actually found: a video track needs its avcC or hvcC, an audio track its
             // AudioSpecificConfig + sample rate. Validating audio against the VIDEO rule is how an audio init segment
             // gets reported as "no usable sample entry" even when it parsed perfectly.
             ok = info.kind == TrackKind::Video
-                     ? (info.width > 0 && !info.avcC.empty())
+                     ? (info.width > 0 && !info.decoderConfig.empty())
                      : (info.sampleRate > 0 && !info.asc.empty());
         }
     });
@@ -377,7 +408,7 @@ static bool ParseInit(const std::vector<uint8_t>& data, InitInfo& info)
     if (ok && info.editMediaTime != 0)
         LogLine(std::string("[cenc] ") + (info.kind == TrackKind::Video ? "video" : "audio") + " edit list starts at media time " +
                 std::to_string(info.editMediaTime) + "/" + std::to_string(info.timescale));
-    if (ok && info.kind == TrackKind::Video) ExtractSpsPps(info.avcC, info);
+    if (ok && info.kind == TrackKind::Video) info.videoCodec == VideoCodec::Hevc ? ReadHevcConfig(info) : ReadAvcConfig(info);
     // Windows' decryptor is given the IVs as they are, and CENC has IVs of 8 and 16 bytes only (ISO/IEC 23001-7)
     const size_t ivSize = info.perSampleIvSize != 0 ? info.perSampleIvSize : info.constIv.size();
     if (ok && info.encrypted && ivSize != 8 && ivSize != 16)
@@ -395,7 +426,7 @@ static bool ParseInit(const std::vector<uint8_t>& data, InitInfo& info)
 struct Subsample { uint32_t clearBytes; uint32_t encBytes; };
 struct Sample
 {
-    std::vector<uint8_t> data;                 // Annex-B H.264; converted byte-for-byte from MP4/AVCC before delivery
+    std::vector<uint8_t> data;                 // for video Annex-B, converted byte-for-byte from the length-prefixed NALs of MP4
     std::vector<uint8_t> iv;                   // CENC IV, preserved at the tenc-declared size (normally 8 bytes)
     std::vector<Subsample> subsamples;         // clear/encrypted byte runs (empty => whole-sample encrypted)
     // In ticks of the media timescale, as ParseSegment reads them, until PlaceOnTimeline turns them into units of 100 ns
@@ -411,12 +442,12 @@ struct Sample
     std::shared_ptr<const InitInfo> format;    // of the Period and the representation that the sample is from
 };
 
-// Media Foundation's H.264 decoder consumes Annex-B access units (start-code-prefixed NALs), while ISO BMFF stores
-// AVC samples as AVCC (length-prefixed NALs). For the common four-byte MP4 NAL length field the conversion is exactly
+// Media Foundation's H.264 and HEVC decoders consume Annex-B access units (start-code-prefixed NALs), while ISO BMFF stores
+// length-prefixed NALs (AVCC and HVCC). For the common four-byte MP4 NAL length field the conversion is exactly
 // size preserving: replace each big-endian length with 00 00 00 01. That is crucial for CENC because the IV and the
 // clear/encrypted subsample mapping describe byte offsets in this same buffer; inserting/removing bytes would corrupt
 // those ranges. CENC video leaves the NAL length fields clear, so they remain readable before decryption.
-static bool ConvertAvccToAnnexBInPlace(Sample& sample, uint8_t nalLenSize)
+static bool ConvertToAnnexBInPlace(Sample& sample, uint8_t nalLenSize)
 {
     if (nalLenSize != 4) return false; // Only four-byte NAL lengths (the common case) are supported.
 
@@ -647,7 +678,7 @@ static bool TryParseFragment(const std::vector<uint8_t>& seg, const Box& moof, c
                 return false;
             }
 
-            // ── AVC-ONLY transforms. An AAC access unit is already exactly what the decoder wants: no length prefixes to
+            // ── Video-only transforms. An AAC access unit is already exactly what the decoder wants: no length prefixes to
             // rewrite and no parameter sets to prepend (its configuration travels out-of-band in the media type's
             // AudioSpecificConfig). Running either transform over audio would corrupt the payload AND desynchronise the CENC
             // subsample mapping, so both are gated on the track kind rather than on "did it happen to parse".
@@ -659,41 +690,41 @@ static bool TryParseFragment(const std::vector<uint8_t>& seg, const Box& moof, c
                 continue;
             }
 
-            // The decoder accepts Annex-B, not the MP4/AVCC payload stored in mdat. Four-byte replacement preserves every
+            // The decoder accepts Annex-B, not the length-prefixed payload stored in mdat. Four-byte replacement preserves every
             // CENC byte offset. Refuse malformed/unsupported samples rather than delivering a packet the decoder can only
             // report later as the opaque MF_E_INVALIDREQUEST (0xC00D36B2).
-            if (!ConvertAvccToAnnexBInPlace(s, info.nalLenSize))
+            if (!ConvertToAnnexBInPlace(s, info.nalLenSize))
             {
-                LogLine("[cenc] AVCC->AnnexB failed sample=" + std::to_string(sampleIndex) +
+                LogLine("[cenc] conversion to Annex-B failed sample=" + std::to_string(sampleIndex) +
                         " nalLenSize=" + std::to_string(info.nalLenSize) +
                         " bytes=" + std::to_string(s.data.size()) +
                         " subs=" + std::to_string(s.subsamples.size()));
                 return false;
             }
 
-            // Annex-B keyframes must carry their parameter sets IN-BAND: avc1 samples reference SPS/PPS only via the
-            // container's avcC, and after the byte-stream conversion the decoder never sees them (the first NAL here is
+            // Annex-B keyframes must carry their parameter sets IN-BAND: avc1 and hvc1 samples reference them only via the
+            // container's avcC or hvcC, and after the byte-stream conversion the decoder never sees them (the first NAL here is
             // typically an SEI) — MF_MT_MPEG_SEQUENCE_HEADER alone does not save the protected pipeline, which fails the
             // very first sample with MF_E_INVALIDREQUEST. Firefox's proven desktop MFCDM path prepends the Annex-B
             // SPS/PPS to every keyframe and widens the FIRST CLEAR subsample by the prepended length so the CENC byte
             // mapping still describes the same ciphertext (gecko AnnexB::ConvertAVCCSampleToAnnexB, aAddSPS).
-            if (s.keyframe && !info.spspps.empty())
+            if (s.keyframe && !info.parameterSets.empty())
             {
-                usage.parameterSetBytes += info.spspps.size();
+                usage.parameterSetBytes += info.parameterSets.size();
                 if (usage.parameterSetBytes > kMaxParameterSetBytesPerSegment) return false;
-                s.data.insert(s.data.begin(), info.spspps.begin(), info.spspps.end());
+                s.data.insert(s.data.begin(), info.parameterSets.begin(), info.parameterSets.end());
                 if (s.encrypted)
                 {
                     if (s.subsamples.empty())
                     {
                         Subsample ss;
-                        ss.clearBytes = (uint32_t)info.spspps.size();
-                        ss.encBytes = (uint32_t)(s.data.size() - info.spspps.size());
+                        ss.clearBytes = (uint32_t)info.parameterSets.size();
+                        ss.encBytes = (uint32_t)(s.data.size() - info.parameterSets.size());
                         s.subsamples.push_back(ss);
                     }
                     else
                     {
-                        s.subsamples[0].clearBytes += (uint32_t)info.spspps.size();
+                        s.subsamples[0].clearBytes += (uint32_t)info.parameterSets.size();
                     }
                 }
             }
@@ -777,16 +808,22 @@ static void PlaceOnTimeline(std::vector<Sample>& samples, const std::shared_ptr<
 
 } // namespace cenc
 
-static winrt::com_ptr<IMFMediaType> BuildH264MediaType(const cenc::InitInfo& info)
+static GUID SubtypeOf(const cenc::InitInfo& info)
+{
+    if (info.kind == cenc::TrackKind::Audio) return MFAudioFormat_AAC;
+    return info.videoCodec == cenc::VideoCodec::Hevc ? MFVideoFormat_HEVC : MFVideoFormat_H264;
+}
+
+static winrt::com_ptr<IMFMediaType> BuildVideoMediaType(const cenc::InitInfo& info)
 {
     winrt::com_ptr<IMFMediaType> mt;
     winrt::check_hresult(MFCreateMediaType(mt.put()));
     mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    mt->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+    mt->SetGUID(MF_MT_SUBTYPE, SubtypeOf(info));
     MFSetAttributeSize(mt.get(), MF_MT_FRAME_SIZE, info.width, info.height);
     mt->SetUINT32(MF_MT_INTERLACE_MODE, 2 /*MFVideoInterlace_Progressive*/);
-    if (!info.spspps.empty()) mt->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER, info.spspps.data(), (UINT32)info.spspps.size());
-    mt->SetUINT32(MF_MT_ORIGINAL_4CC, info.codec4cc ? info.codec4cc : cenc::fourcc("avc1"));
+    if (!info.parameterSets.empty()) mt->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER, info.parameterSets.data(), (UINT32)info.parameterSets.size());
+    if (info.codec4cc) mt->SetUINT32(MF_MT_ORIGINAL_4CC, info.codec4cc);
     return mt;
 }
 
@@ -826,19 +863,19 @@ static winrt::com_ptr<IMFMediaType> BuildAacMediaType(const cenc::InitInfo& a)
 static winrt::com_ptr<IMFMediaType> BuildStreamType(const cenc::InitInfo& info, bool isProtected)
 {
     const bool isAudio = info.kind == cenc::TrackKind::Audio;
-    const auto type = isAudio ? BuildAacMediaType(info) : BuildH264MediaType(info);
+    const auto type = isAudio ? BuildAacMediaType(info) : BuildVideoMediaType(info);
     if (!isProtected) return type;
     // Protected-stream advertisement, the Firefox desktop-MFCDM way (gecko MFMediaEngineVideoStream::CreateMediaType +
-    // MFMediaEngineStream::GenerateStreamDescriptor): WRAP the fully-populated clear H.264 type into a
+    // MFMediaEngineStream::GenerateStreamDescriptor): WRAP the fully-populated clear type into a
     // MFMediaType_Protected envelope with MFWrapMediaType and set MF_SD_PROTECTED=1 on the stream descriptor. That is
     // what tells the media engine's modern EME pipeline "insert the CDM's decryptor before the decoder for this
-    // stream"; without it the engine wires our encrypted samples STRAIGHT into the H.264 decoder, which rejects the
+    // stream"; without it the engine wires our encrypted samples STRAIGHT into the decoder, which rejects the
     // first ciphertext-bearing sample as MF_E_INVALIDREQUEST (decode error 3). (Stamping the raw MF_MT_PROTECTED
     // attribute on an UNWRAPPED clear type instead selects the legacy ITA/OTA topology, whose trust verification fails
     // with 0xC00D715B.) The pipeline unwraps the type (MFUnwrapMediaType) after the decryptor, so the decoder still
-    // sees the real H.264 type.
+    // sees the real type.
     winrt::com_ptr<IMFMediaType> wrapped;
-    HRESULT hr = MFWrapMediaType(type.get(), MFMediaType_Protected, isAudio ? MFAudioFormat_AAC : MFVideoFormat_H264, wrapped.put());
+    HRESULT hr = MFWrapMediaType(type.get(), MFMediaType_Protected, SubtypeOf(info), wrapped.put());
     if (FAILED(hr)) LogLine("[cenc-src] MFWrapMediaType(Protected) failed hr=" + HrText(hr));
     return SUCCEEDED(hr) ? wrapped : type;
 }
@@ -1069,13 +1106,13 @@ struct CencMediaStream : winrt::implements<CencMediaStream, IMFMediaStream>
         }
         else
         {
-            if (format->width == previous->width && format->height == previous->height && format->spspps == previous->spspps) return;
+            if (format->width == previous->width && format->height == previous->height && format->parameterSets == previous->parameterSets) return;
             // The protected wrapper remains the same stream type: only its display and configuration attributes change. The sample
-            // also carries the new SPS/PPS, which is the decoder-authoritative configuration for H.264 dynamic resolution changes.
+            // also carries the new parameter sets, which are the decoder-authoritative configuration for dynamic resolution changes.
             if (FAILED(handler->GetCurrentMediaType(type.put()))) return;
             MFSetAttributeSize(type.get(), MF_MT_FRAME_SIZE, format->width, format->height);
-            if (!format->spspps.empty())
-                type->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER, format->spspps.data(), (UINT32)format->spspps.size());
+            if (!format->parameterSets.empty())
+                type->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER, format->parameterSets.data(), (UINT32)format->parameterSets.size());
         }
         m_queue->QueueEventParamUnk(MEStreamFormatChanged, GUID_NULL, S_OK, type.get());
     }

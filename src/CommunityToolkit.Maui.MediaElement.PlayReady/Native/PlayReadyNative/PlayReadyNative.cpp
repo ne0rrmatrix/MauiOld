@@ -1057,6 +1057,9 @@ static const char* DescribeUnsupported(const FetchedTrack& track, const cenc::In
     if (format.kind != track.kind) return "it is of another kind of track";
     if (format.scheme == cenc::EncryptionScheme::Unsupported) return "it is encrypted with another scheme than cenc and cbcs";
     if (format.kind == cenc::TrackKind::Video && format.nalLenSize != 4) return "its NAL lengths are not of 4 bytes";
+    const auto other = std::find_if(track.formats.begin(), track.formats.end(), [](auto const& f) { return f != nullptr; });
+    if (format.kind == cenc::TrackKind::Video && other != track.formats.end() && (*other)->videoCodec != format.videoCodec)
+        return "it is encoded with another codec than the rest, and Windows does not change the decoder during playback";
     if (format.encrypted && track.encryptedFormat && format.scheme != track.encryptedFormat->scheme) return "it is encrypted with another scheme than the rest";
     if (format.encrypted && track.encryptedFormat && memcmp(format.kid, track.encryptedFormat->kid, sizeof(format.kid)) != 0)
         return "it is encrypted with another key";
