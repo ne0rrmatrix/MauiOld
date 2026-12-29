@@ -447,6 +447,10 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 
 	public void SetRate(double rate) => TryInvoke(() => Native.CtmPlayReadySetRate(rate <= 0 ? 1 : rate));
 
+	/// <summary>Tells Windows which window shows the video, so that it can protect the display that the window is on when a license
+	/// asks for HDCP. The session reads it when it creates its media engine, after the license arrived.</summary>
+	public void SetVideoWindow(nint windowHandle) => TryInvoke(() => Native.CtmPlayReadySetVideoWindow(windowHandle));
+
 	/// <summary>Reads the current native state/position/duration/surface-handle snapshot of this player's session. Returns
 	/// <see langword="false"/> while the native session is not this player's (the previous session's values must not be
 	/// reported as this media's), and when the native module is unavailable (never thrown as
@@ -639,5 +643,8 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 
 		[LibraryImport(nativeLibraryName)]
 		internal static partial ulong CtmPlayReadySetRate(double rate);
+
+		[LibraryImport(nativeLibraryName)]
+		internal static partial void CtmPlayReadySetVideoWindow(nint window);
 	}
 }

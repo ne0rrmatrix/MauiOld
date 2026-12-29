@@ -100,6 +100,8 @@ static std::atomic<int64_t>  g_desktopSeekMs{0};
 static std::atomic<int32_t>  g_desktopSeekMode{0};
 static std::atomic<int64_t>  g_desktopVolMilli{1000000};
 static std::atomic<int64_t>  g_desktopRateMilli{1000000};
+// The app's window that shows the video, as an HWND; 0 until the app gives it
+static std::atomic<uint64_t> g_videoWindow{0};
 static std::atomic<uint64_t> g_desktopPlayRequestSeq{0}, g_desktopPlayAppliedSeq{0};
 static std::atomic<uint64_t> g_desktopSeekRequestSeq{0}, g_desktopSeekAppliedSeq{0};
 // A seek may target a segment the bounded feeder has not downloaded yet. The session loop does not call
@@ -2002,6 +2004,11 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
     // the protection manager is attached after creation through IMFMediaEngineProtectedContent (below).
     if (g_emeCdm) attrs->SetUINT32(MF_MEDIA_ENGINE_CONTENT_PROTECTION_FLAGS, MF_MEDIA_ENGINE_ENABLE_PROTECTED_CONTENT);
     attrs->SetUINT32(MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM);
+    // The engine has no window of its own (windowless swap chain), so Windows cannot tell which display to protect when a license asks
+    // for HDCP. The app's window shows it, and moves between displays with the video. Chromium and fluent-gpu (OpmWindow.h) keep a hidden
+    // window over the video for this instead. Only here: the engine answers E_NOTIMPL to IMFMediaEngineProtectedContent::SetOPMWindow.
+    if (const uint64_t window = g_videoWindow.load(std::memory_order_acquire)) attrs->SetUINT64(MF_MEDIA_ENGINE_OPM_HWND, window);
+    else LogLine("[playready] the window of the video is not known, so output protection has no window");
     IMFMediaEngine* engine = nullptr;
     hr = factory->CreateInstance(0, attrs, &engine);
     attrs->Release();
@@ -2471,4 +2478,8 @@ extern "C" __declspec(dllexport) uint64_t __stdcall CtmPlayReadySetRate(double r
     if (!std::isfinite(rate) || rate <= 0.0) rate = 1.0;
     g_desktopRateMilli.store((int64_t)(rate * 1000000.0), std::memory_order_release);
     return NextTransportSeq(g_desktopRateRequestSeq);
+}
+extern "C" __declspec(dllexport) void __stdcall CtmPlayReadySetVideoWindow(void* window)
+{
+    g_videoWindow.store((uint64_t)(uintptr_t)window, std::memory_order_release);
 }

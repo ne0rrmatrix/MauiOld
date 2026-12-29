@@ -1,4 +1,6 @@
 using Microsoft.Maui;
+using Microsoft.UI;
+using Microsoft.UI.Content;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
@@ -65,6 +67,17 @@ sealed partial class PlayReadyVideoView : Grid
 		Children.Add(transportControls);
 
 		SizeChanged += OnSizeChanged;
+	}
+
+	/// <summary>
+	/// Returns whether the view is in a window, and the handle of that window.
+	/// </summary>
+	public bool TryGetWindowHandle(out nint windowHandle)
+	{
+		windowHandle = XamlRoot?.ContentIslandEnvironment is ContentIslandEnvironment environment && environment.AppWindowId.Value is not 0
+			? Win32Interop.GetWindowFromWindowId(environment.AppWindowId)
+			: 0;
+		return windowHandle is not 0;
 	}
 
 	/// <summary>

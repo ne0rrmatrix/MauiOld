@@ -141,6 +141,13 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 
 		view = new PlayReadyVideoView(transportControls);
 		transportControls.ZoomRequested += (_, _) => view.ToggleZoom();
+		view.Loaded += (_, _) =>
+		{
+			if (view.TryGetWindowHandle(out var windowHandle))
+			{
+				nativePlayer.SetVideoWindow(windowHandle);
+			}
+		};
 
 		snapshotTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
 		snapshotTimer.Tick += (_, _) => ReportSnapshot();

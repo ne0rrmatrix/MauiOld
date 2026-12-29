@@ -356,4 +356,25 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 			Assert.Null(FindCaption());
 		});
 	}
+
+	[Fact]
+	public async Task TheVideoViewKnowsItsWindowOnceItIsInOne()
+	{
+		// Arrange
+		SetupWindowsBuilder();
+		var view = await InvokeOnMainThreadAsync(() => new PlayReadyVideoView(new DrmTransportOverlay("Full screen", "Exit full screen")) { Width = 480, Height = 270 });
+		var isInWindowBeforeItIsShown = await InvokeOnMainThreadAsync(() => view.TryGetWindowHandle(out _));
+
+		await HostAsync(view, window =>
+		{
+			// Act
+			var isInWindow = view.TryGetWindowHandle(out var windowHandle);
+
+			// Assert
+			Assert.False(isInWindowBeforeItIsShown);
+			Assert.True(isInWindow);
+			Assert.Equal(WinMediaWindowing.GetHandle(window), windowHandle);
+			return Task.CompletedTask;
+		});
+	}
 }
