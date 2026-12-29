@@ -184,8 +184,6 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 				Mode = 0,
 				VideoTrack = videoTrack,
 				AudioTrack = audioTrack,
-				Pssh = 0,
-				PsshLen = 0,
 				HttpHeaders = headers,
 				LicenseServerUrl = licUrl,
 				DurationMs = (long)openRequest.Duration.TotalMilliseconds,
@@ -556,8 +554,6 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 		public int Mode;
 		public NativeTrack VideoTrack;
 		public NativeTrack AudioTrack;
-		public nint Pssh;
-		public int PsshLen;
 		public nint HttpHeaders;
 		public nint LicenseServerUrl;
 		public int PersistentLicense;

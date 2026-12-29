@@ -123,14 +123,15 @@ namespace
     }
 
     // An init segment with an encrypted video track of 640 x 360: moov/trak/mdia/minf/stbl/stsd/encv with its avcC or hvcC, and sinf with `schm`
-    // and schi/tenc
-    Bytes CreateEncryptedVideoInit(const std::string& sampleEntry, const Bytes& decoderConfig, const Bytes& schm, const Bytes& tenc)
+    // and schi/tenc, then the stbl's other boxes
+    Bytes CreateEncryptedVideoInit(const std::string& sampleEntry, const Bytes& decoderConfig, const Bytes& schm, const Bytes& tenc, const Bytes& stblBoxes = {})
     {
         auto sinf = CreateBox("sinf", Join({ CreateBox("frma", Bytes(sampleEntry.begin(), sampleEntry.end())), schm, CreateBox("schi", tenc) }));
         // VisualSampleEntry: 24 bytes the parser skips, the width and the height, then 50 bytes it skips
         auto entryFields = Join({ Bytes(24, 0), Bytes{ 2, 0x80, 1, 0x68 }, Bytes(50, 0) });
         auto stsd = CreateBox("stsd", Join({ CreateUInt32s({ 0, 1 }), CreateBox("encv", Join({ entryFields, decoderConfig, sinf })) }));
-        auto mdia = CreateBox("mdia", Join({ CreateBox("mdhd", CreateUInt32s({ 0, 0, 0, 90000, 0, 0 })), CreateBox("minf", CreateBox("stbl", stsd)) }));
+        auto stbl = CreateBox("stbl", Join({ stsd, stblBoxes }));
+        auto mdia = CreateBox("mdia", Join({ CreateBox("mdhd", CreateUInt32s({ 0, 0, 0, 90000, 0, 0 })), CreateBox("minf", stbl) }));
         return CreateBox("moov", CreateBox("trak", Join({ CreateTkhdVersion0(1), mdia })));
     }
 
@@ -170,6 +171,32 @@ namespace
     Bytes CreateCbcsVideoInit()
     {
         return CreateEncryptedVideoInit("avc1", CreateAvcC(), CreateSchm("cbcs"), CreateBox("tenc", Join({ Bytes{ 1, 0, 0, 0, 0, 0x19, 1, 0 }, Bytes(16, 0x42), Bytes{ 16 }, Bytes(16, 0x24) })));
+    }
+
+    constexpr uint32_t firstGroupOfTheFragment = 0x10001;
+
+    // The encryption of a group of samples: no pattern, and a key ID that repeats one byte
+    Bytes CreateEncryptionGroup(bool isProtected, uint8_t perSampleIvSize, uint8_t keyIdByte)
+    {
+        return Join({ Bytes{ 0, 0, isProtected, perSampleIvSize }, Bytes(16, keyIdByte) });
+    }
+
+    // The smallest video sample that the parser takes: the length of its NAL unit, and the unit
+    const Bytes smallestVideoSample{ 0, 0, 0, 1, 0x65 };
+
+    // The entry of that sample in a senc with subsamples: the IV, and one range with the length clear and the unit encrypted
+    Bytes CreateSmallestSencEntry(uint8_t ivByte) { return Join({ Bytes(8, ivByte), Bytes{ 0, 1, 0, 4, 0, 0, 0, 1 } }); }
+
+    // version 1: the length of every group, their count, then the groups
+    Bytes CreateSgpd(uint32_t count, const Bytes& groups)
+    {
+        return CreateBox("sgpd", Join({ CreateUInt32s({ 0x01000000, cenc::fourcc("seig"), 20, count }), groups }));
+    }
+
+    // Runs of samples: for each one its number of samples and the index of their group, or 0 for the default of the track
+    Bytes CreateSbgp(uint32_t runCount, std::initializer_list<uint32_t> runs)
+    {
+        return CreateBox("sbgp", Join({ CreateUInt32s({ 0, cenc::fourcc("seig"), runCount }), CreateUInt32s(runs) }));
     }
 
     cenc::InitInfo CreateAudioTrack()

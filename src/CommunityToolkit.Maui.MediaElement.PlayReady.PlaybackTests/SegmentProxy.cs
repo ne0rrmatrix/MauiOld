@@ -203,6 +203,7 @@ sealed class SegmentProxy : IAsyncDisposable
 		}
 
 		var bytes = body.ToArray();
+		Vector.Edit(name, bytes);
 		cache[name] = bytes;
 		return bytes;
 	}

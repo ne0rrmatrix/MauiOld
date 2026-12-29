@@ -14,8 +14,6 @@ public class DashManifestWindowsTests
 	const string hevcSet = """<AdaptationSet contentType="video" codecs="hvc1.2.4.L120.90"><Representation id="h"><SegmentTemplate duration="4" initialization="h.mp4" media="h$Number$.m4s" /></Representation></AdaptationSet>""";
 
 	const string aacSet = """<AdaptationSet contentType="audio" codecs="mp4a.40.2"><Representation id="a"><SegmentTemplate duration="4" initialization="a.mp4" media="a$Number$.m4s" /></Representation></AdaptationSet>""";
-	const string h264SetWithKey1 = """<AdaptationSet contentType="video" codecs="avc1.640028"><ContentProtection xmlns:cenc="urn:mpeg:cenc:2013" cenc:default_KID="4060a865-8878-4267-9cbf-91ae5bae1e72" /><Representation id="v"><SegmentTemplate duration="4" initialization="i.mp4" media="$Number$.m4s" /></Representation></AdaptationSet>""";
-	const string h264SetWithKey2 = """<AdaptationSet contentType="video" codecs="avc1.640028"><ContentProtection xmlns:cenc="urn:mpeg:cenc:2013" cenc:default_KID="00000000-8878-4267-9cbf-91ae5bae1e72" /><Representation id="v"><SegmentTemplate duration="4" initialization="i.mp4" media="$Number$.m4s" /></Representation></AdaptationSet>""";
 
 	static readonly Uri manifestUri = new("https://cdn.example/movies/42/manifest.mpd");
 
@@ -178,7 +176,6 @@ public class DashManifestWindowsTests
 	[InlineData(h264Set + """<AdaptationSet contentType="audio" codecs="mp4a.40.2"><Representation id="a"><SegmentTemplate duration="4" initialization="i.mp4" media="$Bandwidth$.m4s" /></Representation></AdaptationSet>""", "audio segments are addressed by '$Bandwidth$.m4s'")]
 	[InlineData(h264Set + """</Period><Period xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="https://ads.example/period.xml">""", "remote Period")]
 	[InlineData(h264Set + """</Period><Period start="PT4S">""" + h264Set + aacSet, "audio in only some of its Periods")]
-	[InlineData(h264SetWithKey1 + """</Period><Period start="PT4S">""" + h264SetWithKey2, "encrypted with another key in each Period")]
 	public async Task MediaThePlayerCannotPlayIsNotSupportedWithAMessageThatSaysWhy(string adaptationSets, string expectedMessagePart)
 	{
 		// Arrange
@@ -232,6 +229,33 @@ public class DashManifestWindowsTests
 
 		// Assert
 		Assert.Equal([(400000, 512, 288), (2000000, 1280, 720), (4000000, 1920, 1080)], parsed.VideoTracks.Select(t => (t.Bandwidth, t.Width, t.Height)));
+	}
+
+	[Theory]
+	[InlineData("2, 4", "")]
+	[InlineData("", "1")]
+	public async Task TheVideoTracksIncludeTheQualitiesOfTheAdaptationSetsToSwitchTo(string switchableFromFirst, string switchableFromSecond)
+	{
+		// Arrange
+		const string template = """<SegmentTemplate duration="4" initialization="$RepresentationID$.mp4" media="$Number$.m4s" />""";
+		var manifest = $"""
+			<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S">
+			  <Period>
+			    <AdaptationSet id="1" contentType="video" codecs="avc1.640028">{CreateSwitchingProperty(switchableFromFirst)}{template}<Representation id="sd" bandwidth="1" /></AdaptationSet>
+			    <AdaptationSet id="2" contentType="video" codecs="avc1.640028">{CreateSwitchingProperty(switchableFromSecond)}{template}<Representation id="hd" bandwidth="3" /></AdaptationSet>
+			    <AdaptationSet id="3" contentType="video" codecs="avc1.640028">{template}<Representation id="other-camera" bandwidth="2" /></AdaptationSet>
+			  </Period>
+			</MPD>
+			""";
+
+		// Act
+		var parsed = await LoadAsync(manifest);
+
+		// Assert
+		Assert.Equal([1, 3], parsed.VideoTracks.Select(t => t.Bandwidth));
+
+		static string CreateSwitchingProperty(string ids) =>
+			$"""<SupplementalProperty schemeIdUri="urn:mpeg:dash:adaptation-set-switching:2016" value="{ids}" />""";
 	}
 
 	[Fact]

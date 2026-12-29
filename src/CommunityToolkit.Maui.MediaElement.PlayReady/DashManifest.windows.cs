@@ -11,6 +11,7 @@ sealed class DashManifest
 {
 	const string encryptionSchemeUri = "urn:mpeg:dash:mp4protection:2011";
 	const string trickModeSchemeUri = "http://dashif.org/guidelines/trickmode";
+	const string setSwitchingSchemeUri = "urn:mpeg:dash:adaptation-set-switching:2016";
 	const string emptyRemotePeriodUri = "urn:mpeg:dash:resolve-to-zero:2013";
 
 	// In the order of preference: every PlayReady license server can issue a license for cenc, but only newer ones for cbcs
@@ -20,7 +21,6 @@ sealed class DashManifest
 	static readonly VideoCodec[] supportedVideoCodecs = [new("H.264", ["avc1", "avc3"]), new("HEVC", ["hvc1", "hev1"])];
 
 	static readonly XName remoteElementAttribute = XName.Get("href", "http://www.w3.org/1999/xlink");
-	static readonly XName keyIdAttribute = XName.Get("default_KID", "urn:mpeg:cenc:2013");
 
 	sealed record VideoCodec(string Name, string[] SampleEntries);
 
@@ -121,7 +121,7 @@ sealed class DashManifest
 	static List<DashTrack> JoinVideoTracks(List<List<DashTrackPeriod>> qualitiesByPeriod, int mainIndex)
 	{
 		return qualitiesByPeriod[mainIndex].ConvertAll(quality =>
-			JoinPeriods("video", quality, qualitiesByPeriod.Select((qualities, i) => i == mainIndex ? quality : FindQuality(qualities, quality))));
+			new DashTrack(quality, [.. qualitiesByPeriod.Select((qualities, i) => i == mainIndex ? quality : FindQuality(qualities, quality))]));
 
 		static DashTrackPeriod FindQuality(List<DashTrackPeriod> qualities, DashTrackPeriod wanted) =>
 			qualities.Where(q => q.Height > 0 && q.Height == wanted.Height).MinBy(q => Math.Abs((long)q.Bandwidth - wanted.Bandwidth))
@@ -137,7 +137,7 @@ sealed class DashManifest
 		}
 
 		return tracksByPeriod[mainIndex].ConvertAll(track =>
-			JoinPeriods("audio", track, tracksByPeriod.Select((tracks, i) => i == mainIndex ? track : FindTrack(tracks, track))));
+			new DashTrack(track, [.. tracksByPeriod.Select((tracks, i) => i == mainIndex ? track : FindTrack(tracks, track))]));
 
 		static DashTrackPeriod FindTrack(List<DashTrackPeriod> tracks, DashTrackPeriod wanted) =>
 			tracks.Find(t => t.Label == wanted.Label)
@@ -151,14 +151,6 @@ sealed class DashManifest
 			.SelectMany(tracks => tracks.Select((track, i) => (Track: track, SameLabelCount: tracks.Take(i).Count(t => t.Label == track.Label))))
 			.GroupBy(t => (t.Track.Label, t.SameLabelCount), t => t.Track)
 			.Select(sameTrack => new DashTrack(sameTrack.First(), [.. sameTrack]))];
-
-	static DashTrack JoinPeriods(string kind, DashTrackPeriod mainPeriod, IEnumerable<DashTrackPeriod> periods)
-	{
-		var track = new DashTrack(mainPeriod, [.. periods]);
-		return track.Periods.Select(p => p.KeyId).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).Count() > 1
-			? throw new NotSupportedException($"The {kind} is encrypted with another key in each Period. Only one key is supported.")
-			: track;
-	}
 
 	static XElement ParseMpd(string xml)
 	{
@@ -228,7 +220,8 @@ sealed class DashManifest
 
 	static string JoinNames(IEnumerable<string> names) => string.Join(" and ", names);
 
-	// The player switches between the representations of one AdaptationSet, which show the same content, when their segments start at the same times
+	// The player switches between representations that show the same content, when their segments start at the same times: those of one
+	// AdaptationSet, and of the sets that the manifest names as switchable with it. Services put qualities with different keys in different sets.
 	static List<DashTrackPeriod> BuildVideoTracks(List<(XElement Set, XElement Representation)> representations, XNamespace ns, Period period)
 	{
 		var ascending = representations.OrderBy(v => (int?)v.Representation.Attribute("bandwidth") ?? int.MaxValue).ToList();
@@ -236,10 +229,16 @@ sealed class DashManifest
 		var first = BuildTrack("video", firstSet, firstRepresentation, ns, period);
 
 		var others = ascending.Skip(1)
-			.Where(v => v.Set == firstSet && HasAddressableSegments(v.Set, v.Representation, ns))
+			.Where(v => (v.Set == firstSet || IsSwitchable(firstSet, v.Set) || IsSwitchable(v.Set, firstSet)) && HasAddressableSegments(v.Set, v.Representation, ns))
 			.Select(v => BuildTrack("video", v.Set, v.Representation, ns, period))
 			.Where(t => t.Bandwidth > first.Bandwidth && t.SegmentStarts.SequenceEqual(first.SegmentStarts));
 		return [first, .. others];
+
+		bool IsSwitchable(XElement from, XElement to) =>
+			(string?)to.Attribute("id") is string id
+			&& from.Elements(ns + "SupplementalProperty")
+				.Where(p => (string?)p.Attribute("schemeIdUri") is setSwitchingSchemeUri)
+				.Any(p => ((string?)p.Attribute("value") ?? string.Empty).Split(',', StringSplitOptions.TrimEntries).Contains(id, StringComparer.Ordinal));
 	}
 
 	// The scheme that the manifest names, or null when it names none, also for media that is not encrypted
@@ -401,8 +400,6 @@ sealed class DashManifest
 			Height = GetSize("height"),
 			Label = GetLabel(adaptationSet, ns, trackIndex),
 			Language = (string?)adaptationSet.Attribute("lang"),
-			KeyId = (string?)adaptationSet.Elements(ns + "ContentProtection").Concat(representation.Elements(ns + "ContentProtection"))
-				.Attributes(keyIdAttribute).FirstOrDefault(),
 		};
 
 		DashUrlTemplate NewUrlTemplate(string urlTemplate) => new(trackBase, urlTemplate, (string?)representation.Attribute("id") ?? string.Empty, bandwidth);

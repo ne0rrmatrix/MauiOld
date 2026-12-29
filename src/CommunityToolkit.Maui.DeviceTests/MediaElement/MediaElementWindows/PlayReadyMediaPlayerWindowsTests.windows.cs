@@ -156,6 +156,7 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 	[Theory]
 	[InlineData(0x8004C009, "has expired")]
 	[InlineData(0x8004C084, "has expired")]
+	[InlineData(0x80041103, "one of the keys")]
 	[InlineData(0x8004C006, "does not support")]
 	[InlineData(0xC0262500, "HDCP")]
 	[InlineData(0xC00D5212, "HEVC Video Extensions")]

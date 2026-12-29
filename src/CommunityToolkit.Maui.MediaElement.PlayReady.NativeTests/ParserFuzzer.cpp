@@ -93,6 +93,11 @@ namespace
             { 9, 0, 3000 }, { 0, 0, 0, 5, 0x65, 0xAA, 0xBB, 0xCC, 0xDD }, senc);
         auto cbcsSenc = CreateBox("senc", Join({ CreateUInt32s({ sencHasSubsamples, 1 }), Bytes{ 0, 1, 0, 5, 0, 0, 0, 4 } }));
         auto cbcsVideo = CreateFragment(CreateTfhd(defaultBaseIsMoof | tfhdHasDuration, { 3000 }), trunHasSizes, 1, { 9 }, { 0, 0, 0, 5, 0x65, 0xAA, 0xBB, 0xCC, 0xDD }, cbcsSenc);
+        auto groups = Join({ CreateSgpd(2, Join({ CreateEncryptionGroup(true, 8, 0x77), CreateEncryptionGroup(false, 0, 0) })),
+            CreateSbgp(3, { 1, 1, 1, firstGroupOfTheFragment, 1, firstGroupOfTheFragment + 1 }) });
+        auto withGroups = CreateFragment(CreateTfhd(defaultBaseIsMoof | tfhdHasDuration, { 3000 }), trunHasSizes, 3, { 5, 5, 5 },
+            Join({ smallestVideoSample, smallestVideoSample, smallestVideoSample }), Join({ groups, CreateBox("senc", Join({ CreateUInt32s({ sencHasSubsamples, 3 }), CreateSmallestSencEntry(1), CreateSmallestSencEntry(2), Bytes{ 0, 0 } })) }));
+        auto initWithGroup = CreateEncryptedVideoInit("avc1", CreateAvcC(), {}, CreateTencWithSampleIvs(), CreateSgpd(1, CreateEncryptionGroup(true, 8, 0x66)));
         auto withOffsets = CreateFragment(CreateTfhd(tfhdHasBaseDataOffset | tfhdHasDuration | tfhdHasSize | tfhdHasFlags, { 0, 0, 1024, 1, sampleIsNotSync }),
             trunHasDurations | trunHasSizes, 2, { 500, 1, 700, 1 }, { 7, 8 });
         auto withSeveralRuns = CreateFragment(CreateTfhd(defaultBaseIsMoof | tfhdHasDuration, { 1024 }), trunHasSizes, 1, { 3 }, { 1, 2, 3, 4, 5, 6 },
@@ -106,6 +111,7 @@ namespace
             CreateInput(isEncryptedOption, CreateEncryptedVideoInit(), video),
             CreateInput(isEncryptedOption, CreateCbcsVideoInit(), cbcsVideo),
             CreateInput(isEncryptedOption, CreateEncryptedHevcInit(), video),
+            CreateInput(isEncryptedOption, initWithGroup, withGroups),
             CreateInput(0, init, withOffsets),
             CreateInput(isEncryptedOption, CreateEncryptedVideoInit(), Join({ video, video })),
             CreateInput(isAudioOption, {}, withSeveralRuns),

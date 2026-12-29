@@ -36,6 +36,8 @@ namespace cenc {
 // a segment, and a keyframe gets a copy of the parameter sets. Real segments stay far below these limits.
 static constexpr uint32_t kMaxSamplesPerSegment = 100'000;
 static constexpr size_t kMaxParameterSetBytesPerSegment = 16 * 1024 * 1024;
+// A key change needs one, so that a real fragment has one or two
+static constexpr size_t kMaxKeysPerFragment = 64;
 // Times are added, compared and scaled as signed and unsigned 64-bit numbers
 static constexpr uint64_t kMaxMediaTicks = 1ULL << 62;
 
@@ -110,6 +112,8 @@ struct InitInfo
     uint8_t cryptByteBlock = 0, skipByteBlock = 0; // cbcs pattern
     std::vector<uint8_t> constIv;      // tenc default constant IV (when perSampleIvSize == 0)
     std::vector<uint8_t> pssh;         // concatenated pssh box(es) — the "cenc" init data for GenerateRequest
+    std::vector<std::vector<uint8_t>> encryptionGroups;   // the 'seig' entries of stbl, which the fragments can refer to
+    bool isFromEncryptionGroup = false;                   // see ReadEncryptionGroup: pssh can then be for another key
     uint8_t nalLenSize = 4;            // NAL length prefix size (from decoderConfig)
     int64_t editMediaTime = 0;         // media time that presentation time 0 shows (edts/elst), in media timescale ticks
     uint32_t trackId = 0;              // tkhd track_ID, to pick this track's trex
@@ -322,6 +326,57 @@ static void ParseStsd(const Box& stsd, InitInfo& info)
     });
 }
 
+// Appends the entries for the encryption ('seig') of the sgpd boxes in `parent` (ISO/IEC 14496-12 8.9.3)
+static void ReadEncryptionGroups(const Box& parent, std::vector<std::vector<uint8_t>>& groups)
+{
+    constexpr size_t shortestEntry = 20;
+    ForEachBox(parent.payload, parent.payloadLen, [&](const Box& b) {
+        if (b.type != fourcc("sgpd") || b.payloadLen < 12 || rd32(b.payload + 4) != fourcc("seig")) return;
+        const uint8_t version = b.payload[0];
+        const uint8_t* const end = b.payload + b.payloadLen;
+        const uint8_t* p = b.payload + 8;
+        uint32_t defaultLength = version == 0 ? (uint32_t)shortestEntry : 0;
+        if (version >= 1) { defaultLength = rd32(p); p += 4; }
+        if (version >= 2 && end - p >= 4) p += 4;   // default_group_description_index
+        if (end - p < 4) return;
+        const uint32_t count = rd32(p); p += 4;
+        for (uint32_t i = 0; i < count; i++)
+        {
+            size_t length = defaultLength;
+            if (length == 0)
+            {
+                if (end - p < 4) return;
+                length = rd32(p); p += 4;
+            }
+            // Version 0 does not say how long an entry is: a constant IV can follow
+            if (version == 0 && (size_t)(end - p) > length && p[2] != 0 && p[3] == 0) length += 1 + p[length];
+            if (length < shortestEntry || length > (size_t)(end - p)) return;
+            groups.emplace_back(p, p + length);
+            p += length;
+        }
+    });
+}
+
+// The format of samples that an entry of ReadEncryptionGroups gives another encryption than the default of their track (ISO/IEC
+// 23001-7 6): this is how a service changes the key during a program. Null when the entry is not usable.
+static std::shared_ptr<const InitInfo> ReadEncryptionGroup(const std::vector<uint8_t>& entry, const InitInfo& info, const std::vector<uint8_t>& pssh)
+{
+    auto format = std::make_shared<InitInfo>(info);
+    // reserved(1), crypt and skip byte block(1), isProtected(1), Per_Sample_IV_Size(1), KID(16), and maybe the size of a constant IV(1) and the IV
+    format->cryptByteBlock = entry[1] >> 4;
+    format->skipByteBlock = entry[1] & 0x0F;
+    format->encrypted = entry[2] != 0;
+    format->perSampleIvSize = entry[3];
+    memcpy(format->kid, entry.data() + 4, sizeof(format->kid));
+    format->constIv.clear();
+    if (format->encrypted && format->perSampleIvSize == 0 && entry.size() > 20 && entry.size() - 21 >= entry[20])
+        format->constIv.assign(entry.begin() + 21, entry.begin() + 21 + entry[20]);
+    format->pssh = pssh;
+    format->isFromEncryptionGroup = true;
+    const size_t ivSize = format->perSampleIvSize != 0 ? format->perSampleIvSize : format->constIv.size();
+    return !format->encrypted || ivSize == 8 || ivSize == 16 ? format : nullptr;
+}
+
 // Parse the whole init segment (moov + any pssh).
 static bool ParseInit(const std::vector<uint8_t>& data, InitInfo& info)
 {
@@ -378,6 +433,7 @@ static bool ParseInit(const std::vector<uint8_t>& data, InitInfo& info)
             FindBox(stbl.payload, stbl.payloadLen, fourcc("stsd"), stsd))
         {
             ParseStsd(stsd, info);
+            ReadEncryptionGroups(stbl, info.encryptionGroups);
             // Validate against the kind actually found: a video track needs its avcC or hvcC, an audio track its
             // AudioSpecificConfig + sample rate. Validating audio against the VIDEO rule is how an audio init segment
             // gets reported as "no usable sample entry" even when it parsed perfectly.
@@ -439,7 +495,8 @@ struct Sample
     // From PlaceOnTimeline
     int segment = 0;                           // the index in the track of the segment that has the sample
     bool startsSegment = false;
-    std::shared_ptr<const InitInfo> format;    // of the Period and the representation that the sample is from
+    // Of the Period and the representation that the sample is from. ParseSegment only sets it when the sample has its own encryption.
+    std::shared_ptr<const InitInfo> format;
 };
 
 // Media Foundation's H.264 and HEVC decoders consume Annex-B access units (start-code-prefixed NALs), while ISO BMFF stores
@@ -516,6 +573,53 @@ static bool TryReadTrackRun(const Box& trun, TrackRun& run)
     return true;
 }
 
+// Finds the format of the samples in `traf` that have another encryption than the default of their track, by their index in the
+// fragment. Returns false when a sample refers to an encryption that is not there: it would be decrypted with the wrong key.
+static bool TryReadSampleFormats(const Box& moof, const Box& traf, const InitInfo& info, size_t sampleCount,
+                                 std::vector<std::shared_ptr<const InitInfo>>& formats)
+{
+    constexpr uint32_t firstLocalIndex = 0x10001;   // an index from here on counts the entries of this fragment, and a lower one those of stbl
+    Box sbgp{};
+    ForEachBox(traf.payload, traf.payloadLen, [&](const Box& b) {
+        if (b.type == fourcc("sbgp") && b.payloadLen >= 12 && rd32(b.payload + 4) == fourcc("seig")) sbgp = b;
+    });
+    if (!sbgp.payload) return true;
+
+    std::vector<std::vector<uint8_t>> localGroups;
+    ReadEncryptionGroups(traf, localGroups);
+    std::vector<uint8_t> pssh;
+    ForEachBox(moof.payload, moof.payloadLen, [&](const Box& b) {
+        if (b.type == fourcc("pssh")) pssh.insert(pssh.end(), b.boxStart, b.boxStart + b.boxLen);
+    });
+
+    const uint8_t* const end = sbgp.payload + sbgp.payloadLen;
+    const uint8_t* p = sbgp.payload + (sbgp.payload[0] == 1 ? 12 : 8);   // version 1 has a grouping_type_parameter
+    if (end - p < 4) return false;
+    const uint32_t count = rd32(p); p += 4;
+    if (count > (size_t)(end - p) / 8) return false;
+    std::map<uint32_t, std::shared_ptr<const InitInfo>> formatOfIndex;
+    for (uint32_t i = 0; i < count; i++, p += 8)
+    {
+        const size_t groupSampleCount = (std::min)((size_t)rd32(p), sampleCount - formats.size());
+        const uint32_t index = rd32(p + 4);
+        if (index != 0 && formatOfIndex.count(index) == 0)
+        {
+            const bool isLocal = index >= firstLocalIndex;
+            const auto& groups = isLocal ? localGroups : info.encryptionGroups;
+            const size_t position = index - (isLocal ? firstLocalIndex : 1);
+            const auto format = position < groups.size() ? ReadEncryptionGroup(groups[position], info, pssh) : nullptr;
+            if (!format || formatOfIndex.size() >= kMaxKeysPerFragment)
+            {
+                LogLine("[cenc] the encryption of a sample group is missing or not usable");
+                return false;
+            }
+            formatOfIndex.emplace(index, format);
+        }
+        formats.insert(formats.end(), groupSampleCount, index != 0 ? formatOfIndex[index] : nullptr);
+    }
+    return true;
+}
+
 // Append the samples of one fragment, given its moof. Returns false when it cannot be read to its end: the segment ends there,
 // because what follows a gap could play at the wrong time.
 static bool TryParseFragment(const std::vector<uint8_t>& seg, const Box& moof, const InitInfo& info, std::vector<Sample>& out,
@@ -574,6 +678,13 @@ static bool TryParseFragment(const std::vector<uint8_t>& seg, const Box& moof, c
     });
     if (!areRunsReadable) return false;
 
+    std::vector<std::shared_ptr<const InitInfo>> sampleFormats;
+    if (!TryReadSampleFormats(moof, traf, info, sampleCount, sampleFormats)) return false;
+    const auto encryptionOf = [&](size_t index) -> const InitInfo&
+    {
+        return index < sampleFormats.size() && sampleFormats[index] ? *sampleFormats[index] : info;
+    };
+
     // senc — per-sample IVs + subsample mapping (inline aux info), one list for the samples of all runs.
     struct SencEntry { std::vector<uint8_t> iv; std::vector<Subsample> subs; };
     std::vector<SencEntry> senc;
@@ -585,9 +696,9 @@ static bool TryParseFragment(const std::vector<uint8_t>& seg, const Box& moof, c
         uint32_t count = rd32(sencBox.payload + 4);
         const uint8_t* sp = sencBox.payload + 8;
         const uint8_t* send = sencBox.payload + sencBox.payloadLen;
-        uint8_t ivSize = info.perSampleIvSize ? info.perSampleIvSize : 0;
         for (uint32_t i = 0; i < count && i < sampleCount && sp <= send; i++)
         {
+            const uint8_t ivSize = encryptionOf(i).perSampleIvSize;
             SencEntry e;
             if (ivSize > 0) { if (sp + ivSize > send) break; e.iv.assign(sp, sp + ivSize); sp += ivSize; }
             if (sflags & 0x000002)
@@ -655,7 +766,9 @@ static bool TryParseFragment(const std::vector<uint8_t>& seg, const Box& moof, c
             // trun flags happen to say (some muxers set the non-sync bit on audio, which would leave a seek with no
             // reposition target and — worse — make the first delivered sample look like a non-clean point).
             s.keyframe = info.kind == TrackKind::Audio || (flags & 0x00010000) == 0;
-            s.encrypted = info.encrypted;
+            const InitInfo& encryption = encryptionOf(sampleIndex);
+            s.encrypted = encryption.encrypted;
+            if (sampleIndex < sampleFormats.size()) s.format = sampleFormats[sampleIndex];
 
             // IV: per-sample from senc, else constant IV (cbcs). Preserve the declared byte length exactly.
             // MFSampleExtension_Encryption_SampleID expects m_bIVSize bytes; padding an 8-byte CENC IV to 16 changes
@@ -663,7 +776,7 @@ static bool TryParseFragment(const std::vector<uint8_t>& seg, const Box& moof, c
             std::vector<uint8_t> iv;
             const std::vector<uint8_t>* src = nullptr;
             if (sampleIndex < senc.size() && !senc[sampleIndex].iv.empty()) src = &senc[sampleIndex].iv;
-            else if (!info.constIv.empty()) src = &info.constIv;
+            else if (!encryption.constIv.empty()) src = &encryption.constIv;
             if (src) iv = *src;
             s.iv = std::move(iv);
             if (sampleIndex < senc.size()) s.subsamples = senc[sampleIndex].subs;
@@ -800,7 +913,7 @@ static void PlaceOnTimeline(std::vector<Sample>& samples, const std::shared_ptr<
         s.decodeTicks = (uint64_t)(std::max)(To100ns(s.decodeTicks, format->timescale) + timeOffset, 0LL);
         s.segment = segment;
         s.startsSegment = placed.empty();
-        s.format = format;
+        if (!s.format) s.format = format;
         placed.push_back(std::move(s));
     }
     samples = std::move(placed);
@@ -1441,7 +1554,7 @@ struct CencMediaSource : winrt::implements<CencMediaSource, IMFMediaSource, IMFT
     {
         if (!value) return E_POINTER;
         *value = nullptr;
-        if (!m_trustedInput) return MF_E_NOT_INITIALIZED;
+        if (!m_trustedInput) return MF_E_NOT_PROTECTED;   // no Period is encrypted
         std::lock_guard<std::mutex> g(m_mx);
 
         // The topology loader asks repeatedly while resolving each protected branch, and with two streams it ALTERNATES
@@ -1567,18 +1680,30 @@ static std::string CencBase64(const uint8_t* data, size_t n)
     return out;
 }
 
-// Build a PlayReady 'pssh' box (system id 9A04F079-9840-4286-AB92-E65BE0885F95) wrapping a WRMHEADER for the given KID
-// + license URL. Fallback init data for GenerateRequest when the DASH init segment carries no pssh box. The KID in the
-// WRMHEADER VALUE is the GUID-ordered (mixed-endian) form of the big-endian tenc KID.
-static std::vector<uint8_t> BuildPlayReadyPssh(const uint8_t kidBE[16], cenc::EncryptionScheme scheme, const std::wstring& laUrl)
+// A key ID as a PlayReady header has it: the big-endian ID of the media in the byte order of a GUID, as base64
+static std::string KeyIdText(const uint8_t kidBE[16])
 {
-    // tenc KID is big-endian; PlayReady KID VALUE uses GUID byte order (first 3 fields little-endian).
     uint8_t g[16];
     g[0] = kidBE[3]; g[1] = kidBE[2]; g[2] = kidBE[1]; g[3] = kidBE[0];
     g[4] = kidBE[5]; g[5] = kidBE[4];
     g[6] = kidBE[7]; g[7] = kidBE[6];
     memcpy(g + 8, kidBE + 8, 8);
-    std::string kidB64 = CencBase64(g, 16);
+    return CencBase64(g, 16);
+}
+
+// Whether a PlayReady header in these pssh boxes names the key
+static bool IsPlayReadyPsshFor(const std::vector<uint8_t>& pssh, const uint8_t kidBE[16])
+{
+    std::vector<uint8_t> utf16;
+    for (char c : KeyIdText(kidBE)) { utf16.push_back((uint8_t)c); utf16.push_back(0); }
+    return std::search(pssh.begin(), pssh.end(), utf16.begin(), utf16.end()) != pssh.end();
+}
+
+// Build a PlayReady 'pssh' box (system id 9A04F079-9840-4286-AB92-E65BE0885F95) wrapping a WRMHEADER for the given KID
+// + license URL. Fallback init data for GenerateRequest when the media carries no pssh box.
+static std::vector<uint8_t> BuildPlayReadyPssh(const uint8_t kidBE[16], cenc::EncryptionScheme scheme, const std::wstring& laUrl)
+{
+    const std::string kidB64 = KeyIdText(kidBE);
 
     std::wstring xml = std::wstring(L"<WRMHEADER xmlns=\"http://schemas.microsoft.com/DRM/2007/03/PlayReadyHeader\" version=\"4.3.0.0\">")
                        + L"<DATA><PROTECTINFO><KIDS><KID ALGID=\"" + (scheme == cenc::EncryptionScheme::Cbcs ? L"AESCBC" : L"AESCTR") + L"\" VALUE=\"" +

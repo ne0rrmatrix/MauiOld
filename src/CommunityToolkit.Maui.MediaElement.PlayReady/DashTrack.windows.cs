@@ -38,9 +38,6 @@ sealed record DashTrackPeriod
 	/// <summary>The language that the manifest states.</summary>
 	public string? Language { get; init; }
 
-	/// <summary>The ID of the content key that the manifest states, or <see langword="null"/> when it states none or the media is not encrypted.</summary>
-	public string? KeyId { get; init; }
-
 	/// <summary>The name in the transport controls' menu.</summary>
 	public required string Label { get; init; }
 

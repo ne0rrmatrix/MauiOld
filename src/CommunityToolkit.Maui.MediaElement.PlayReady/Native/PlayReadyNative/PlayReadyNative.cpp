@@ -41,6 +41,10 @@
 #include <new>          // placement-new for the never-destroyed session HttpClient
 #include <functional>   // the feeder's cancel predicate (a seek or shutdown must not wait out an in-flight segment GET)
 #include <algorithm>
+#include <array>
+#include <map>
+#include <memory>
+#include <set>
 #include <vector>
 
 #include <winrt/Windows.Foundation.h>
@@ -162,9 +166,7 @@ struct CtmPlayReadyOpenDesc
     uint32_t       structSize;      // sizeof(CtmPlayReadyOpenDesc) as the caller knows it
     int32_t        mode;            // must be 0 (protected CENC source); other values are rejected
     CtmPlayReadyTrack video;
-    CtmPlayReadyTrack audio;        // under the SAME content key as the video, so it needs no separate license. No periods => video only.
-    const uint8_t* pssh;            // optional explicit PlayReady PSSH init data (null => parse from init)
-    int32_t        psshLen;
+    CtmPlayReadyTrack audio;        // no periods => video only
     const wchar_t* httpHeaders;     // optional "Name: Value\n" lines applied to segment fetches (null => none)
     const wchar_t* licenseServerUrl;// license server; only used as LA_URL when a PSSH has to be synthesized
     // The CDM session type that is tried first (the other one follows when the server issues a license of the other type).
@@ -182,13 +184,11 @@ struct CtmPlayReadyOpenDesc
 // The active open descriptor (deep-copied by CtmPlayReadyRunEx) + the managed license callback.
 static std::wstring       g_openHeaders, g_openLicenseUrl;
 static SegmentTimeline    g_openVideoSegments, g_openAudioSegments;   // no audio segments => video only
-static std::vector<uint8_t> g_openPssh;
 static bool                g_openPersistentLicense = false;
 static int64_t             g_openDurationMs = 0;
 static int                 g_openSurfaceWidth = 0, g_openSurfaceHeight = 0;
 static CtmLicenseCallback  g_licenseCallback = nullptr;
 static void*              g_licenseCtx = nullptr;
-static std::wstring       g_kidHex;   // hex of the content KID (parsed from init), passed to the license callback
 
 // Diagnostics go to OutputDebugString and stderr only; the library writes no files.
 static void LogLine(const std::string& s)
@@ -387,18 +387,42 @@ static std::wstring DefaultDir()
 }
 
 // ── CDM session and license relay ──────────────────────────────────────────────────────────────────────────────────
-static std::atomic<bool> g_cdmUsable{false};
-// The license callback runs on a Media Foundation thread while the session thread can release the CDM session: the
-// pointer and the key status it reads are only touched under this lock
-static std::mutex        g_cdmSessionMx;
-static IMFContentDecryptionModuleSession* g_cdmSession = nullptr;
-static std::string       g_cdmKeyStatus = "<none>";
+// A key ID in the byte order of a Windows GUID, in which the CDM reports it. The media has the same ID in big-endian order.
+using KeyId = std::array<uint8_t, 16>;
+
+static KeyId ToKeyId(const uint8_t bigEndian[16])
+{
+    static constexpr size_t order[16] = { 3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15 };
+    KeyId keyId;
+    for (size_t i = 0; i < keyId.size(); i++) keyId[i] = bigEndian[order[i]];
+    return keyId;
+}
+
+// The license request for one key, and the CDM session that it was made in. The session keeps the keys of its license usable, so
+// all of them live until the end of the playback session.
+struct LicenseRequest
+{
+    KeyId keyId{};
+    winrt::com_ptr<IMFContentDecryptionModuleSession> session;   // under g_licenseMx
+    std::atomic<HRESULT> error{ S_OK };
+    // Set while the other session type can still be tried: a type error then sets isTypeRejected instead of failing the request
+    std::atomic<bool> canTryOtherType{ false };
+    std::atomic<bool> isTypeRejected{ false };
+    // Whether EnsureKey still waits for the outcome. An error that comes later is reported right away.
+    std::atomic<bool> isAwaited{ true };
+};
+
+// The license callback runs on a Media Foundation thread while the session thread can release the CDM sessions: they and the
+// keys are only touched under this lock
+static std::mutex g_licenseMx;
+static std::vector<std::shared_ptr<LicenseRequest>> g_licenseRequests;
+static std::set<KeyId> g_usableKeys;
+static std::map<KeyId, HRESULT> g_refusedKeys;
 
 // What Update() returns for a license whose persistence does not match its session's type (the TypeError of EME)
 static constexpr HRESULT kLicenseTypeError = (HRESULT)0x80704005;
-// Set while the other session type can still be tried: a type error then sets g_isLicenseTypeRejected instead of failing the session
-static std::atomic<bool> g_canTryOtherLicenseType{false};
-static std::atomic<bool> g_isLicenseTypeRejected{false};
+// PlayReady's own error when it has no license for a key
+static constexpr HRESULT kLicenseNotFound = (HRESULT)0x80041103;
 
 // The license callback calls into the managed player, whose callback context is freed once CtmPlayReadyRunEx returns,
 // and its HTTP request can outlast the session. CtmPlayReadyRunEx closes the session to license requests and waits for
@@ -415,56 +439,67 @@ static std::vector<uint8_t> Base64Decode(const std::wstring& b64)
     return out;
 }
 
-// Returns the key status it read, for the log
-static std::string QueryCdmKeyStatus()
+static bool IsKeyUsable(const KeyId& keyId)
+{
+    std::lock_guard<std::mutex> lock(g_licenseMx);
+    return g_usableKeys.count(keyId) > 0;
+}
+
+static winrt::com_ptr<IMFContentDecryptionModuleSession> SessionOf(const LicenseRequest& request)
+{
+    std::lock_guard<std::mutex> lock(g_licenseMx);
+    return request.session;
+}
+
+// Notes which keys the license made usable. One license can be for more keys than the one that was asked for, and also only for
+// others: `isOnlyForOtherKeys` tells. Returns the status of each key, for the log.
+static std::string ReadKeyStatuses(const LicenseRequest& request, bool* isOnlyForOtherKeys = nullptr)
 {
     // The CDM is not called under the lock: it raises KeyStatusChanged, which takes it, from its own threads
-    winrt::com_ptr<IMFContentDecryptionModuleSession> session;
+    const auto session = SessionOf(request);
+    MFMediaKeyStatus* statuses = nullptr; UINT count = 0;
+    if (!session || FAILED(session->GetKeyStatuses(&statuses, &count)) || !statuses) return "<none>";
+    std::string text;
+    if (isOnlyForOtherKeys) *isOnlyForOtherKeys = count > 0;
     {
-        std::lock_guard<std::mutex> lock(g_cdmSessionMx);
-        if (!g_cdmSession) return g_cdmKeyStatus;
-        session.copy_from(g_cdmSession);
+        std::lock_guard<std::mutex> lock(g_licenseMx);
+        for (UINT i = 0; i < count; i++)
+        {
+            text += (i ? "," : "") + std::to_string((int)statuses[i].eMediaKeyStatus);
+            KeyId keyId;
+            if (statuses[i].cbKeyId != keyId.size() || !statuses[i].pbKeyId) continue;
+            std::copy_n(statuses[i].pbKeyId, keyId.size(), keyId.begin());
+            if (statuses[i].eMediaKeyStatus == MF_MEDIAKEY_STATUS_USABLE) g_usableKeys.insert(keyId);
+            if (isOnlyForOtherKeys && keyId == request.keyId) *isOnlyForOtherKeys = false;
+        }
     }
-    MFMediaKeyStatus* st = nullptr; UINT n = 0;
-    if (SUCCEEDED(session->GetKeyStatuses(&st, &n)) && st)
-    {
-        std::string s;
-        for (UINT i = 0; i < n; i++) { if (i) s += ","; s += std::to_string((int)st[i].eMediaKeyStatus); }
-        // MF_MEDIAKEY_STATUS_USABLE == 0
-        for (UINT i = 0; i < n; i++) if (st[i].eMediaKeyStatus == MF_MEDIAKEY_STATUS_USABLE) g_cdmUsable = true;
-        CoTaskMemFree(st);
-        std::lock_guard<std::mutex> lock(g_cdmSessionMx);
-        g_cdmKeyStatus = n ? s : "<empty>";
-    }
-    std::lock_guard<std::mutex> lock(g_cdmSessionMx);
-    return g_cdmKeyStatus;
+    for (UINT i = 0; i < count; i++) CoTaskMemFree(statuses[i].pbKeyId);
+    CoTaskMemFree(statuses);
+    return count ? text : "<empty>";
 }
 
-static void SetCdmSession(IMFContentDecryptionModuleSession* session)
+static void FailLicenseRequest(LicenseRequest& request, HRESULT hr)
 {
-    std::lock_guard<std::mutex> lock(g_cdmSessionMx);
-    g_cdmSession = session;
+    request.error.store(hr);
+    // Nobody waits any more: the media would stay without a picture and without an error
+    if (!request.isAwaited.load() && !IsKeyUsable(request.keyId)) SurfaceSessionError(hr);
 }
 
-static void SurfaceLicenseError(HRESULT hr)
+// Every exit of the playback session releases the sessions of its licenses
+static void ReleaseLicenseSessions()
 {
-    SurfaceSessionError(hr);
+    std::vector<std::shared_ptr<LicenseRequest>> requests;
+    std::vector<winrt::com_ptr<IMFContentDecryptionModuleSession>> sessions;   // released outside the lock
+    std::lock_guard<std::mutex> lock(g_licenseMx);
+    std::swap(requests, g_licenseRequests);
+    for (auto const& request : requests) sessions.push_back(std::exchange(request->session, nullptr));
+    g_usableKeys.clear();
+    g_refusedKeys.clear();
 }
 
-// The license session is kept alive through decode (DriveCdmLicenseProactive); every exit of the session releases it.
-static void ReleaseCdmSession()
-{
-    IMFContentDecryptionModuleSession* session = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(g_cdmSessionMx);
-        std::swap(session, g_cdmSession);
-    }
-    if (session) session->Release();
-}
-
-// The session's KeyMessage: hand the challenge to the managed license callback and Update() the session with the
-// license it returns.
-static void HandleCdmKeyMessage(const BYTE* msg, DWORD cb)
+// The KeyMessage of a license session: hand the challenge to the managed license callback and Update() the session with the
+// license it returns. A renewal, which PlayReady asks for in the same way, takes this path too.
+static void HandleCdmKeyMessage(LicenseRequest& request, const BYTE* msg, DWORD cb)
 {
     // Counted before the relay is checked: CtmPlayReadyRunEx closes the relay before it waits, so either this request
     // sees it closed or the wait sees this request
@@ -497,13 +532,15 @@ static void HandleCdmKeyMessage(const BYTE* msg, DWORD cb)
         if (!licenseCallback)
         {
             LogLine("[cdm] no license callback; the key cannot become usable");
-            SurfaceLicenseError(kLicenseTypeError);
+            FailLicenseRequest(request, kLicenseTypeError);
             return;
         }
 
+        std::wstringstream keyIdHex;
+        for (uint8_t b : ToKeyId(request.keyId.data())) keyIdHex << std::hex << std::setw(2) << std::setfill(L'0') << (int)b;
         std::vector<uint8_t> license;
         int32_t rc = licenseCallback(licenseCtx, challenge.data(), (int32_t)challenge.size(),
-                                     g_kidHex.empty() ? nullptr : g_kidHex.c_str(),
+                                     keyIdHex.str().c_str(),
                                      [](void* ctx, const uint8_t* lic, int32_t n)
                                      { auto* v = (std::vector<uint8_t>*)ctx; v->assign(lic, lic + (size_t)n); },
                                      &license);
@@ -514,28 +551,31 @@ static void HandleCdmKeyMessage(const BYTE* msg, DWORD cb)
             LogLine("[cdm] the license request ended after the session was stopped; its result is dropped");
             return;
         }
-        winrt::com_ptr<IMFContentDecryptionModuleSession> session;
-        {
-            std::lock_guard<std::mutex> lock(g_cdmSessionMx);
-            session.copy_from(g_cdmSession);
-        }
-        if (rc == 0 && !license.empty() && session)
+        const auto session = SessionOf(request);
+        if (!session) return;   // EnsureKey gave the request up
+        if (rc == 0 && !license.empty())
         {
             // Outside the lock: Update can raise KeyStatusChanged on this thread, which takes it
             HRESULT hu = session->Update(license.data(), (DWORD)license.size());
             LogLine("[cdm] license received (" + std::to_string(license.size()) + " bytes), Update hr=" + HrText(hu));
-            QueryCdmKeyStatus();
+            bool isOnlyForOtherKeys = false;
+            const std::string keyStatuses = ReadKeyStatuses(request, &isOnlyForOtherKeys);
             // Surface an error only when Update() itself failed: a rejected license would otherwise leave every layer
-            // above waiting in Loading. Do not gate on g_cdmUsable here: the key status settles asynchronously
+            // above waiting in Loading. Do not look at the usable keys here: the key status settles asynchronously
             // (KeyStatusChanged fires a moment later), so right after a successful Update() it is still false.
-            if (hu == kLicenseTypeError && g_canTryOtherLicenseType.load()) g_isLicenseTypeRejected.store(true);
-            else if (FAILED(hu)) SurfaceLicenseError(hu);
+            if (hu == kLicenseTypeError && request.canTryOtherType.load()) request.isTypeRejected.store(true);
+            else if (FAILED(hu)) FailLicenseRequest(request, hu);
+            else if (isOnlyForOtherKeys)
+            {
+                LogLine("[cdm] the license is for other keys (status " + keyStatuses + ")");
+                FailLicenseRequest(request, kLicenseNotFound);
+            }
         }
         else
         {
             LogLine("[cdm] license callback failed rc=" + HrText((HRESULT)rc) + " (" + std::to_string(license.size()) +
                     " bytes); the key cannot become usable");
-            SurfaceLicenseError(kLicenseTypeError);
+            FailLicenseRequest(request, kLicenseTypeError);
         }
     }
     catch (winrt::hresult_error const& e) { LogLine("[cdm] KeyMessage failed hr=" + HrText(e.code().value)); }
@@ -544,6 +584,8 @@ static void HandleCdmKeyMessage(const BYTE* msg, DWORD cb)
 struct CdmSessionCallbacks : public IMFContentDecryptionModuleSessionCallbacks
 {
     std::atomic<long> rc{1};
+    const std::shared_ptr<LicenseRequest> request;
+    explicit CdmSessionCallbacks(std::shared_ptr<LicenseRequest> licenseRequest) : request(std::move(licenseRequest)) {}
     HRESULT __stdcall QueryInterface(REFIID riid, void** ppv) override
     {
         if (!ppv) return E_POINTER;
@@ -553,8 +595,8 @@ struct CdmSessionCallbacks : public IMFContentDecryptionModuleSessionCallbacks
     ULONG __stdcall AddRef() override { return (ULONG)++rc; }
     ULONG __stdcall Release() override { long v = --rc; if (!v) delete this; return (ULONG)v; }
     HRESULT __stdcall KeyMessage(MF_MEDIAKEYSESSION_MESSAGETYPE, const BYTE* msg, DWORD cb, LPCWSTR) override
-    { HandleCdmKeyMessage(msg, cb); return S_OK; }
-    HRESULT __stdcall KeyStatusChanged() override { LogLine("[cdm] key status " + QueryCdmKeyStatus()); return S_OK; }
+    { HandleCdmKeyMessage(*request, msg, cb); return S_OK; }
+    HRESULT __stdcall KeyStatusChanged() override { LogLine("[cdm] key status " + ReadKeyStatuses(*request)); return S_OK; }
 };
 
 // ── CDM creation and the Protected Media Path host ─────────────────────────────────────────────────────────────────
@@ -564,6 +606,14 @@ struct CdmSessionCallbacks : public IMFContentDecryptionModuleSessionCallbacks
 // IMFMediaEngineProtectedContent::SetContentProtectionManager with a protection manager that exposes the CDM's PMP
 // server and routes content-enabler requests to the CDM.
 static IMFContentDecryptionModule* g_emeCdm = nullptr;   // the CDM shared by the protection manager + the media engine
+
+// Releases the CDM, when the media needed one, with the licenses that it holds
+static void ReleaseCdm()
+{
+    ReleaseLicenseSessions();
+    if (g_emeCdm) g_emeCdm->Release();
+    g_emeCdm = nullptr;
+}
 
 // Missing from the Windows SDK (confirmed by Microsoft in microsoft/media-foundation#37), but required by the Win32
 // IMFPMPHost -> IMFPMPHostApp bridge (the same bridge Firefox and Chromium use).
@@ -654,7 +704,7 @@ static IMFContentDecryptionModule* CreateAndPrepareCdm(const wchar_t* keySystem,
         setEmptyVec(MF_EME_VIDEOCAPABILITIES);
         setUI4(MF_EME_DISTINCTIVEID, MF_MEDIAKEYS_REQUIREMENT_OPTIONAL);
         setUI4(MF_EME_PERSISTEDSTATE, MF_MEDIAKEYS_REQUIREMENT_OPTIONAL);
-        // Both session types: the license session may be persistent-license (see DriveCdmLicenseProactive), and a
+        // Both session types: the license session may be persistent-license (see EnsureKey), and a
         // persistent session MUST be declared here or CreateSession rejects it.
         setVecUI4x2(MF_EME_SESSIONTYPES,
                     (ULONG)MF_MEDIAKEYSESSION_TYPE_TEMPORARY, (ULONG)MF_MEDIAKEYSESSION_TYPE_PERSISTENT_LICENSE);
@@ -766,8 +816,8 @@ struct MediaEngineProtectionManager
     winrt::Windows::Foundation::Collections::PropertySet Properties() { return m_props; }
 };
 
-// The engine's NeedKey callback. The license session is opened up front by DriveCdmLicenseProactive, so this only acts
-// if the engine raises NeedKey before a session exists.
+// The engine's NeedKey callback, which the engine needs to have. It has nothing to do: the player requests the license of every
+// key itself, before the engine gets media with it (EnsureKey).
 struct EmeNeedKeyNotify : public IMFMediaEngineNeedKeyNotify
 {
     std::atomic<long> rc{1};
@@ -779,24 +829,7 @@ struct EmeNeedKeyNotify : public IMFMediaEngineNeedKeyNotify
     }
     ULONG __stdcall AddRef() override { return (ULONG)++rc; }
     ULONG __stdcall Release() override { long v = --rc; if (!v) delete this; return (ULONG)v; }
-    void __stdcall NeedKey(const BYTE* initData, DWORD cb) override
-    {
-        {
-            std::lock_guard<std::mutex> lock(g_cdmSessionMx);
-            if (!g_emeCdm || g_cdmSession) return;
-        }
-        CdmSessionCallbacks* cb2 = new CdmSessionCallbacks();
-        IMFContentDecryptionModuleSession* session = nullptr;
-        HRESULT hr = g_emeCdm->CreateSession(MF_MEDIAKEYSESSION_TYPE_TEMPORARY, cb2, &session);
-        if (FAILED(hr)) LogLine("[cdm] NeedKey CreateSession failed hr=" + HrText(hr));
-        if (SUCCEEDED(hr) && session)
-        {
-            SetCdmSession(session);
-            HRESULT hrg = session->GenerateRequest(L"cenc", initData, cb);   // fires KeyMessage -> HandleCdmKeyMessage
-            if (FAILED(hrg)) LogLine("[cdm] NeedKey GenerateRequest failed hr=" + HrText(hrg));
-        }
-        cb2->Release();
-    }
+    void __stdcall NeedKey(const BYTE*, DWORD) override {}
 };
 
 // ── HTTP ───────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -943,8 +976,6 @@ struct CustomSourceEngineExtension : public IMFMediaEngineExtension
 // ════════════════════════════════════════════════════════════════════════════════════════════════════════════════
 #include "CencMediaSource.h"
 
-// Requests a license in a session of `sessionType` and waits until its key is usable, the license is rejected or the
-// session stops. The session is kept in g_cdmSession, so that the key stays usable during decode.
 // PlayReady keeps its data in one store per folder. Processes that open it at the same moment fail in turn: the CDM is not
 // created, the license is not requested, or it is not stored. So they take turns from there until the key is usable, which
 // takes about a second. A process that does not get its turn goes on without it: most likely it works.
@@ -976,59 +1007,99 @@ struct DataStoreTurn
     DataStoreTurn& operator=(const DataStoreTurn&) = delete;
 };
 
-static void RequestLicense(MF_MEDIAKEYSESSION_TYPE sessionType, const std::vector<uint8_t>& initData)
+// Requests a license in a session of `sessionType` and waits until its key is usable, the license is rejected or the playback
+// session stops.
+static std::shared_ptr<LicenseRequest> RequestLicense(MF_MEDIAKEYSESSION_TYPE sessionType, bool canTryOtherType, const KeyId& keyId,
+                                                      const std::vector<uint8_t>& initData, std::chrono::seconds timeout)
 {
+    auto request = std::make_shared<LicenseRequest>();
+    request->keyId = keyId;
+    request->canTryOtherType.store(canTryOtherType);
     winrt::com_ptr<IMFContentDecryptionModuleSessionCallbacks> callbacks;
-    callbacks.attach(new CdmSessionCallbacks());
-    IMFContentDecryptionModuleSession* session = nullptr;
-    HRESULT hr = g_emeCdm->CreateSession(sessionType, callbacks.get(), &session);
+    callbacks.attach(new CdmSessionCallbacks(request));
+    winrt::com_ptr<IMFContentDecryptionModuleSession> session;
+    HRESULT hr = g_emeCdm->CreateSession(sessionType, callbacks.get(), session.put());
     if (SUCCEEDED(hr) && session)
     {
-        SetCdmSession(session);   // kept alive (not released here) so the key persists through decode
+        {
+            std::lock_guard<std::mutex> lock(g_licenseMx);
+            request->session = session;
+            g_licenseRequests.push_back(request);
+        }
         hr = session->GenerateRequest(L"cenc", initData.data(), (DWORD)initData.size());
     }
     if (FAILED(hr))
     {
-        // No license will arrive: the media fails now instead of waiting for one
+        // No license will arrive
         LogLine("[cdm] the license could not be requested, hr=" + HrText(hr));
-        SurfaceSessionError(hr);
-        return;
+        request->error.store(hr);
+        return request;
     }
 
-    auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    while (!g_cdmUsable && !StopRequested() && !g_sessionFailed.load(std::memory_order_acquire) &&
-           !g_isLicenseTypeRejected.load() && std::chrono::steady_clock::now() < dl)
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!IsKeyUsable(keyId) && !StopRequested() && !g_sessionFailed.load(std::memory_order_acquire) && SUCCEEDED(request->error.load()) &&
+           !request->isTypeRejected.load() && std::chrono::steady_clock::now() < deadline)
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    return request;
 }
 
-// Acquires the license into the CDM before playback (the custom source does not surface a PSSH for the engine's NeedKey,
-// so the session is driven directly with the content's init data). Returns true once the key reaches USABLE.
-static bool DriveCdmLicenseProactive(const std::vector<uint8_t>& initData)
+static void ForgetLicenseRequest(const std::shared_ptr<LicenseRequest>& request)
 {
-    if (!g_emeCdm) return false;
-    if (initData.empty()) { LogLine("[cdm] no PSSH init data for GenerateRequest"); return false; }
+    winrt::com_ptr<IMFContentDecryptionModuleSession> session;   // released outside the lock
+    std::lock_guard<std::mutex> lock(g_licenseMx);
+    session = std::exchange(request->session, nullptr);
+    g_licenseRequests.erase(std::remove(g_licenseRequests.begin(), g_licenseRequests.end(), request), g_licenseRequests.end());
+}
+
+// Requests the license for the key of `format`, unless the key is usable already. The engine cannot ask for it itself, because
+// the custom source does not surface a PSSH for its NeedKey. Returns the error when the license was refused.
+// A required key that does not become usable without an error counts as no error: its status can settle late, and otherwise the
+// engine says why it cannot play. The key of a better quality is not required: the media plays on without it.
+static HRESULT EnsureKey(const cenc::InitInfo& format, bool isRequired)
+{
+    const KeyId keyId = ToKeyId(format.kid);
+    {
+        std::lock_guard<std::mutex> lock(g_licenseMx);
+        if (g_usableKeys.count(keyId) > 0) return S_OK;
+        const auto refused = g_refusedKeys.find(keyId);
+        if (refused != g_refusedKeys.end()) return refused->second;
+        const auto isForKey = [&](auto const& request) { return request->keyId == keyId; };
+        if (std::any_of(g_licenseRequests.begin(), g_licenseRequests.end(), isForKey)) return S_OK;
+    }
+
+    // A better quality is only tried with 8 s of video in the buffer, which must not run out meanwhile
+    const auto timeout = std::chrono::seconds(isRequired ? 30 : 5);
+    DataStoreTurn dataStoreTurn;
+    if (StopRequested()) return S_OK;
+    // The PSSH of a segment can announce the next key instead
+    const bool hasPssh = !format.pssh.empty() && (!format.isFromEncryptionGroup || IsPlayReadyPsshFor(format.pssh, format.kid));
+    const auto initData = hasPssh ? format.pssh : BuildPlayReadyPssh(format.kid, format.scheme, g_openLicenseUrl);
 
     // The session type must match the license's persistence, which only the license server knows: Update() rejects a
     // persistent license in a TEMPORARY session and the other way round. Browsers always use temporary sessions, so a
-    // service that also plays in a browser issues non-persistent licenses.
-    const MF_MEDIAKEYSESSION_TYPE firstType = g_openPersistentLicense
-        ? MF_MEDIAKEYSESSION_TYPE_PERSISTENT_LICENSE : MF_MEDIAKEYSESSION_TYPE_TEMPORARY;
-    const MF_MEDIAKEYSESSION_TYPE otherType = g_openPersistentLicense
-        ? MF_MEDIAKEYSESSION_TYPE_TEMPORARY : MF_MEDIAKEYSESSION_TYPE_PERSISTENT_LICENSE;
-    g_isLicenseTypeRejected.store(false);
-    g_canTryOtherLicenseType.store(true);
-    RequestLicense(firstType, initData);
-    g_canTryOtherLicenseType.store(false);
-    if (g_isLicenseTypeRejected.exchange(false) && !StopRequested())
+    // service that also plays in a browser issues non-persistent licenses. The licenses of one service are of one type, so the
+    // type that worked is tried first for the next key.
+    const bool isPersistentFirst = g_openPersistentLicense;
+    const auto typeOf = [](bool isPersistent) { return isPersistent ? MF_MEDIAKEYSESSION_TYPE_PERSISTENT_LICENSE : MF_MEDIAKEYSESSION_TYPE_TEMPORARY; };
+    auto request = RequestLicense(typeOf(isPersistentFirst), true, keyId, initData, timeout);
+    if (request->isTypeRejected.load() && !StopRequested())
     {
         LogLine("[cdm] the license is of the other type (persistent or temporary); requesting it again in a session of that type");
-        ReleaseCdmSession();
-        RequestLicense(otherType, initData);
+        ForgetLicenseRequest(request);
+        g_openPersistentLicense = !isPersistentFirst;
+        request = RequestLicense(typeOf(!isPersistentFirst), false, keyId, initData, timeout);
     }
+    request->canTryOtherType.store(false);
+    request->isAwaited.store(false);
 
-    std::string keyStatus = QueryCdmKeyStatus();
-    LogLine(std::string("[cdm] key ") + (g_cdmUsable ? "usable" : "NOT usable") + " (status " + keyStatus + ")");
-    return g_cdmUsable;
+    LogLine(std::string("[cdm] key ") + (IsKeyUsable(keyId) ? "usable" : "NOT usable") + " (status " + ReadKeyStatuses(*request) + ")");
+    HRESULT error = request->error.load();
+    if (IsKeyUsable(keyId) || (SUCCEEDED(error) && isRequired)) return S_OK;
+    if (SUCCEEDED(error)) error = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    ForgetLicenseRequest(request);
+    std::lock_guard<std::mutex> lock(g_licenseMx);
+    g_refusedKeys.emplace(keyId, error);
+    return error;
 }
 
 // ── Fetching a track ────────────────────────────────────────────────────────────────────────────────────────────────
@@ -1038,7 +1109,8 @@ struct FetchedTrack
     cenc::TrackKind kind = cenc::TrackKind::Video;
     SegmentTimeline segments;
     std::vector<std::shared_ptr<const cenc::InitInfo>> formats;   // what the init segment of each Period says, null until it is needed
-    std::shared_ptr<const cenc::InitInfo> encryptedFormat;        // the first encrypted one: the license is for its key
+    std::shared_ptr<const cenc::InitInfo> encryptedFormat;        // the first encrypted one: the others must have its scheme
+    HRESULT licenseError = S_OK;                                  // why the license for the segment fetched last was refused
 
     FetchedTrack() = default;
     FetchedTrack(cenc::TrackKind trackKind, SegmentTimeline timeline)
@@ -1047,9 +1119,13 @@ struct FetchedTrack
     const char* Name() const { return kind == cenc::TrackKind::Video ? "video" : "audio"; }
 };
 
-enum class FetchResult { Fetched, Failed, Unsupported };   // Failed also when it was cancelled
+enum class FetchResult { Fetched, Failed, Unsupported, NoLicense };   // Failed also when it was cancelled
 
-static HRESULT ErrorOf(FetchResult result) { return result == FetchResult::Unsupported ? MF_E_UNSUPPORTED_FORMAT : MF_E_NET_READ; }
+static HRESULT ErrorOf(const FetchedTrack& track, FetchResult result)
+{
+    if (result == FetchResult::NoLicense) return track.licenseError;
+    return result == FetchResult::Unsupported ? MF_E_UNSUPPORTED_FORMAT : MF_E_NET_READ;
+}
 
 // Why the pipeline cannot play a Period with this init segment, or null when it can
 static const char* DescribeUnsupported(const FetchedTrack& track, const cenc::InitInfo& format)
@@ -1061,8 +1137,6 @@ static const char* DescribeUnsupported(const FetchedTrack& track, const cenc::In
     if (format.kind == cenc::TrackKind::Video && other != track.formats.end() && (*other)->videoCodec != format.videoCodec)
         return "it is encoded with another codec than the rest, and Windows does not change the decoder during playback";
     if (format.encrypted && track.encryptedFormat && format.scheme != track.encryptedFormat->scheme) return "it is encrypted with another scheme than the rest";
-    if (format.encrypted && track.encryptedFormat && memcmp(format.kid, track.encryptedFormat->kid, sizeof(format.kid)) != 0)
-        return "it is encrypted with another key";
     return nullptr;
 }
 
@@ -1125,14 +1199,27 @@ static FetchResult FetchSegment(FetchedTrack& track, int segment, const std::fun
     return FetchResult::Fetched;
 }
 
+// Requests the licenses for the keys of these samples that have none yet. Samples whose key is not usable must not reach the engine:
+// it would stop at them.
+static FetchResult EnsureKeysOf(FetchedTrack& track, const std::vector<cenc::Sample>& samples, bool areRequired = true)
+{
+    const cenc::InitInfo* ensuredFormat = nullptr;
+    for (auto const& sample : samples)
+    {
+        if (!sample.encrypted || sample.format.get() == ensuredFormat) continue;
+        ensuredFormat = sample.format.get();
+        track.licenseError = EnsureKey(*ensuredFormat, areRequired);
+        if (FAILED(track.licenseError)) return FetchResult::NoLicense;
+    }
+    return FetchResult::Fetched;
+}
+
 // The session: demux the descriptor's CENC representation(s), build the custom IMFMediaSource, wire it to the
 // CDM-backed media engine, publish the swap-chain handle and run the transport loop until the session is stopped or fails. Returns true
 // if playback started (a usable swap-chain handle was published).
 // `dataFolder` is where the CDM keeps its PlayReady data
 static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
 {
-    g_cdmUsable = false; SetCdmSession(nullptr);
-
     // ── 1. Demux: fetch the init segment(s) and a short burst of media segments, parse CENC. ───────────────────────
     // A player disposed while its session opens (the app sets another source, or leaves the page) stops the session: the
     // next one cannot start before this one has ended
@@ -1143,11 +1230,11 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
     if (StopRequested()) return false;
     if (videoResult != FetchResult::Fetched)
     {
-        SurfaceSessionError(ErrorOf(videoResult));
+        SurfaceSessionError(ErrorOf(video, videoResult));
         return false;
     }
 
-    // The audio: separate single-track files under the same key. The session plays video only when their init segment cannot
+    // The audio: separate single-track files. The session plays video only when their init segment cannot
     // be downloaded, and fails when it describes audio that cannot play.
     FetchedTrack audio(cenc::TrackKind::Audio, g_openAudioSegments);
     bool haveAudio = audio.segments.Count() > 0;
@@ -1167,9 +1254,8 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
         }
     }
 
-    const std::shared_ptr<const cenc::InitInfo> licenseFormat = video.encryptedFormat ? video.encryptedFormat : video.formats[0];
-    // The KID (hex) for the managed license callback.
-    { std::wstringstream ks; for (int i = 0; i < 16; i++) ks << std::hex << std::setw(2) << std::setfill(L'0') << (int)licenseFormat->kid[i]; g_kidHex = ks.str(); }
+    // Null when nothing is encrypted: no license is needed then
+    const std::shared_ptr<const cenc::InitInfo> licenseFormat = video.encryptedFormat ? video.encryptedFormat : audio.encryptedFormat;
 
     // Fetch a SHORT initial burst, then let the rest stream in behind playback: downloading the whole track first
     // would keep the first frame waiting for every segment.
@@ -1237,31 +1323,39 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
     if (FAILED(hr = dxgiMgr->ResetDevice((::IUnknown*)d3d, resetToken))) { LogLine("[cenc] IMFDXGIDeviceManager::ResetDevice failed hr=" + HrText(hr)); dxgiMgr->Release(); d3d->Release(); return false; }
 
     // ── 3. CDM + license (to USABLE) + protection manager. ─────────────────────────────────────────────────────────
-    DataStoreTurn dataStoreTurn;
-    if (StopRequested()) { dxgiMgr->Release(); d3d->Release(); return false; }
-    // A license that the server marks as persistent stays in the store, and is for one scheme. Services often encrypt the same media
-    // with both schemes and one key: in the same store, PlayReady would find the license for the other scheme and refuse to decrypt.
-    const std::wstring storePath = dataFolder + (licenseFormat->scheme == cenc::EncryptionScheme::Cbcs ? L"\\PRStoreCbcs" : L"\\PRStore");
-    CreateDirectoryW(storePath.c_str(), nullptr);
-    g_emeCdm = CreateAndPrepareCdm(L"com.microsoft.playready.recommendation", storePath);
-    if (!g_emeCdm) { LogLine("[cdm] PlayReady CDM could not be created"); dxgiMgr->Release(); d3d->Release(); return false; }
-
-    std::vector<uint8_t> initData = licenseFormat->pssh;
-    if (!g_openPssh.empty()) initData = g_openPssh;
-    if (initData.empty()) initData = BuildPlayReadyPssh(licenseFormat->kid, licenseFormat->scheme, g_openLicenseUrl);
-    // A key that is not usable without a reported error still gets its chance with the engine (its status can settle
-    // late), but a rejected license, or a stop, ends the session here: publishing a surface would report the media as
-    // playing over the error, and show nothing.
-    DriveCdmLicenseProactive(initData);
-    dataStoreTurn.End();
-    if (StopRequested() || g_sessionFailed.load(std::memory_order_acquire))
-    {
-        ReleaseCdmSession(); g_emeCdm->Release(); g_emeCdm = nullptr; dxgiMgr->Release(); d3d->Release(); return false;
-    }
-
+    // Media without any encryption, such as a trailer that the app opens like its movies, plays without them: the decryptor of
+    // Windows ends the process when it has no license session.
     winrt::com_ptr<MediaEngineProtectionManager> pm;
-    try { pm = winrt::make_self<MediaEngineProtectionManager>(g_emeCdm); }
-    catch (winrt::hresult_error const& e) { LogLine("[pmp] protection manager failed hr=" + HrText(e.code().value)); ReleaseCdmSession(); g_emeCdm->Release(); g_emeCdm=nullptr; dxgiMgr->Release(); d3d->Release(); return false; }
+    if (licenseFormat)
+    {
+        DataStoreTurn dataStoreTurn;
+        if (StopRequested()) { dxgiMgr->Release(); d3d->Release(); return false; }
+        // A license that the server marks as persistent stays in the store, and is for one scheme. Services often encrypt the same media
+        // with both schemes and one key: in the same store, PlayReady would find the license for the other scheme and refuse to decrypt.
+        const std::wstring storePath = dataFolder + (licenseFormat->scheme == cenc::EncryptionScheme::Cbcs ? L"\\PRStoreCbcs" : L"\\PRStore");
+        CreateDirectoryW(storePath.c_str(), nullptr);
+        g_emeCdm = CreateAndPrepareCdm(L"com.microsoft.playready.recommendation", storePath);
+        if (!g_emeCdm) { LogLine("[cdm] PlayReady CDM could not be created"); dxgiMgr->Release(); d3d->Release(); return false; }
+
+        // The first encrypted Period can come after a clear one, such as an ad, and is not fetched yet: its key is requested now, so
+        // that media without a license fails before the ad plays.
+        // A key that is not usable without a reported error still gets its chance with the engine (its status can settle
+        // late), but a rejected license, or a stop, ends the session here: publishing a surface would report the media as
+        // playing over the error, and show nothing.
+        HRESULT licenseError = EnsureKey(*licenseFormat, true);
+        if (SUCCEEDED(licenseError) && haveAudio && audio.encryptedFormat) licenseError = EnsureKey(*audio.encryptedFormat, true);
+        if (SUCCEEDED(licenseError) && EnsureKeysOf(video, videoSamples) == FetchResult::NoLicense) licenseError = video.licenseError;
+        if (SUCCEEDED(licenseError) && EnsureKeysOf(audio, audioSamples) == FetchResult::NoLicense) licenseError = audio.licenseError;
+        if (FAILED(licenseError)) SurfaceSessionError(licenseError);
+        dataStoreTurn.End();
+        if (StopRequested() || g_sessionFailed.load(std::memory_order_acquire))
+        {
+            ReleaseCdm(); dxgiMgr->Release(); d3d->Release(); return false;
+        }
+
+        try { pm = winrt::make_self<MediaEngineProtectionManager>(g_emeCdm); }
+        catch (winrt::hresult_error const& e) { LogLine("[pmp] protection manager failed hr=" + HrText(e.code().value)); ReleaseCdm(); dxgiMgr->Release(); d3d->Release(); return false; }
+    }
 
     // ── 4. Build the custom source and wire it to the media engine through MF_MEDIA_ENGINE_EXTENSION. ─────────────
     // The WHOLE track's duration: the manifest's, or where the last segment ends. Without either the presentation would claim
@@ -1428,7 +1522,7 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
                         requestedRepresentation = g_videoSwitch;
                     }
                     requestedVideo = FetchedTrack(cenc::TrackKind::Video, std::move(requestedRepresentation.segments));
-                    requestedVideo.encryptedFormat = video.encryptedFormat;   // the one license is for this key
+                    requestedVideo.encryptedFormat = video.encryptedFormat;   // it must have the same scheme
 
                     // THE SWITCH BOUNDARY. A switch that keeps the buffer continues at the feeder's own cursor, where
                     // the buffer ends. Any other one replaces what is buffered, so that the better video shows soon, but
@@ -1438,10 +1532,12 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
                     int boundary = nextVideo;
                     if (!requestedRepresentation.keepsBuffer && videoStream->Ahead() > 0)
                         boundary = (std::min)(nextVideo, video.segments.FirstFrom((videoStream->NextSampleTimeMs() + kKeptMs) * 10000));
+                    // Windows is told at the start whether the video is encrypted
+                    const auto isDecryptable = [&]() { return !requestedVideo.encryptedFormat || video.encryptedFormat; };
                     const bool hasSameSegments = requestedVideo.segments.Count() == video.segments.Count() &&
                                                  requestedVideo.segments.periods.size() == video.segments.periods.size();
                     if (hasSameSegments &&
-                        FetchFormat(requestedVideo, requestedVideo.segments.PeriodOf(boundary), cancelFetch) == FetchResult::Fetched)
+                        FetchFormat(requestedVideo, requestedVideo.segments.PeriodOf(boundary), cancelFetch) == FetchResult::Fetched && isDecryptable())
                     {
                         nextVideo = boundary;
                         switching = true;
@@ -1488,6 +1584,8 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
                     if (aborting()) break;
                     // Cancelled mid-flight because a NEWER seek landed: drop this segment and let the loop top retarget.
                     if (hasNewerSeek()) continue;
+                    if (result == FetchResult::Fetched) result = EnsureKeysOf(switching ? requestedVideo : video, more, !switching);
+                    if (aborting()) break;
                     // Cancelled for a smaller representation, which the loop top now fetches instead
                     if (!switching && !seeking && result == FetchResult::Failed && isDownSwitchPending()) continue;
                     if (switching)
@@ -1506,10 +1604,12 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
                             // cursor, so fetch the original cursor rather than appending target samples or skipping an
                             // old-representation segment.
                             LogLine("[cenc-feed] representation switch rejected: segment " + std::to_string(nextVideo) +
-                                    (result == FetchResult::Fetched ? " does not start with a keyframe" : " cannot be used"));
+                                    (result == FetchResult::Fetched ? " does not start with a keyframe" :
+                                     result == FetchResult::NoLicense ? " has a key whose license was refused" : " cannot be used"));
                             nextVideo = feederIndex;
                             more.clear();
                             result = FetchSegment(video, nextVideo, cancelFetch, more);
+                            if (result == FetchResult::Fetched) result = EnsureKeysOf(video, more);
                         }
                         seenSwitch = requestedSwitch;
                         g_videoSwitchAppliedSeq.store(requestedSwitch, std::memory_order_release);
@@ -1519,7 +1619,7 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
                     if (result != FetchResult::Fetched)
                     {
                         LogLine("[cenc-feed] the session fails");
-                        SurfaceSessionError(ErrorOf(result));
+                        SurfaceSessionError(ErrorOf(video, result));
                         break;
                     }
                     videoStream->AppendSamples(std::move(more));   // none after a switch, which has added them
@@ -1531,15 +1631,16 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
                 {
                     // Retried like a video segment: one failed request would otherwise silence the rest of the media
                     std::vector<cenc::Sample> moreAudio;
-                    const FetchResult audioResult = fetchWithRetries(audio, nextAudio, cancelFetch, moreAudio);
+                    FetchResult audioResult = fetchWithRetries(audio, nextAudio, cancelFetch, moreAudio);
+                    if (audioResult == FetchResult::Fetched) audioResult = EnsureKeysOf(audio, moreAudio);
                     if (audioResult == FetchResult::Fetched)
                     {
                         audioStream->AppendSamples(std::move(moreAudio));
                         nextAudio++;
                     }
-                    else if (audioResult == FetchResult::Unsupported)
+                    else if (audioResult == FetchResult::Unsupported || audioResult == FetchResult::NoLicense)
                     {
-                        SurfaceSessionError(MF_E_UNSUPPORTED_FORMAT);
+                        SurfaceSessionError(ErrorOf(audio, audioResult));
                         feedStop.store(true, std::memory_order_release);
                     }
                     else if (!cancelFetch())
@@ -1586,21 +1687,24 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
 
     // The protected source exposes the CDM's trusted input so Media Foundation can obtain the per-stream Input Trust
     // Authority (decrypter + output policy) inside Windows' protected process.
-    IMFTrustedInput* trustedInput = nullptr;
-    // The license session above already supplied the PSSH. Let the CDM associate that session with the trusted input
-    // (as Firefox's desktop MFCDM path does): passing the same PSSH again creates a second content binding whose ITA
-    // proxy some PlayReady implementations reject during protected-topology negotiation.
-    hr = g_emeCdm->CreateTrustedInput(nullptr, 0, &trustedInput);
-    if (FAILED(hr) || !trustedInput)
+    if (g_emeCdm)
     {
-        LogLine("[cenc] CreateTrustedInput failed hr=" + HrText(hr));
-        ReleaseCdmSession(); g_emeCdm->Release(); g_emeCdm = nullptr; dxgiMgr->Release(); d3d->Release(); return false;
+        IMFTrustedInput* trustedInput = nullptr;
+        // The license session above already supplied the PSSH. Let the CDM associate that session with the trusted input
+        // (as Firefox's desktop MFCDM path does): passing the same PSSH again creates a second content binding whose ITA
+        // proxy some PlayReady implementations reject during protected-topology negotiation.
+        hr = g_emeCdm->CreateTrustedInput(nullptr, 0, &trustedInput);
+        if (FAILED(hr) || !trustedInput)
+        {
+            LogLine("[cenc] CreateTrustedInput failed hr=" + HrText(hr));
+            ReleaseCdm(); dxgiMgr->Release(); d3d->Release(); return false;
+        }
+        source->m_trustedInput.attach(trustedInput);
     }
-    source->m_trustedInput.attach(trustedInput);
 
     IMFMediaEngineClassFactory* factory = nullptr;
     if (FAILED(hr = CoCreateInstance(CLSID_MFMediaEngineClassFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))))
-    { LogLine("[cenc] CoCreateInstance(MFMediaEngineClassFactory) failed hr=" + HrText(hr)); ReleaseCdmSession(); g_emeCdm->Release(); g_emeCdm=nullptr; dxgiMgr->Release(); d3d->Release(); return false; }
+    { LogLine("[cenc] CoCreateInstance(MFMediaEngineClassFactory) failed hr=" + HrText(hr)); ReleaseCdm(); dxgiMgr->Release(); d3d->Release(); return false; }
 
     CustomSourceEngineExtension* ext = new CustomSourceEngineExtension();
     source->QueryInterface(__uuidof(::IUnknown), (void**)&ext->m_source);   // the engine resolves SetSource to it
@@ -1614,7 +1718,7 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
     attrs->SetUnknown(MF_MEDIA_ENGINE_NEEDKEY_CALLBACK, (::IUnknown*)needKey);
     // As in Firefox's desktop MFCDM path: the creation attributes carry ONLY MF_MEDIA_ENGINE_ENABLE_PROTECTED_CONTENT;
     // the protection manager is attached after creation through IMFMediaEngineProtectedContent (below).
-    attrs->SetUINT32(MF_MEDIA_ENGINE_CONTENT_PROTECTION_FLAGS, MF_MEDIA_ENGINE_ENABLE_PROTECTED_CONTENT);
+    if (g_emeCdm) attrs->SetUINT32(MF_MEDIA_ENGINE_CONTENT_PROTECTION_FLAGS, MF_MEDIA_ENGINE_ENABLE_PROTECTED_CONTENT);
     attrs->SetUINT32(MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM);
     IMFMediaEngine* engine = nullptr;
     hr = factory->CreateInstance(0, attrs, &engine);
@@ -1622,17 +1726,17 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
     if (FAILED(hr) || !engine)
     {
         LogLine("[cenc] IMFMediaEngine CreateInstance failed hr=" + HrText(hr));
-        needKey->Release(); notify->Release(); ext->Release(); factory->Release(); ReleaseCdmSession(); if (g_emeCdm){g_emeCdm->Release();g_emeCdm=nullptr;} dxgiMgr->Release(); d3d->Release(); return false;
+        needKey->Release(); notify->Release(); ext->Release(); factory->Release(); ReleaseCdm(); dxgiMgr->Release(); d3d->Release(); return false;
     }
 
     IMFMediaEngineProtectedContent* prot = nullptr;
-    if (SUCCEEDED(engine->QueryInterface(IID_PPV_ARGS(&prot))) && prot)
+    if (pm && SUCCEEDED(engine->QueryInterface(IID_PPV_ARGS(&prot))) && prot)
     {
         auto cpm = pm.as<IMFContentProtectionManager>();
         HRESULT hs = prot->SetContentProtectionManager(cpm.get());
         if (FAILED(hs)) LogLine("[cenc] SetContentProtectionManager failed hr=" + HrText(hs));
     }
-    else LogLine("[cenc] the media engine has no IMFMediaEngineProtectedContent");
+    else if (pm) LogLine("[cenc] the media engine has no IMFMediaEngineProtectedContent");
 
     IMFMediaEngineEx* engineEx = nullptr;
     engine->QueryInterface(IID_PPV_ARGS(&engineEx));
@@ -1753,7 +1857,7 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
     if (feeder.joinable()) feeder.join();
 
     engine->Shutdown();
-    ReleaseCdmSession();
+    ReleaseLicenseSessions();
     if (engineEx) engineEx->Release();
     if (prot) prot->Release();
     engine->Release();
@@ -1762,7 +1866,7 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
     factory->Release();
     source = nullptr;
     pm = nullptr;
-    if (g_emeCdm) { g_emeCdm->Release(); g_emeCdm = nullptr; }
+    ReleaseCdm();
     dxgiMgr->Release(); d3d->Release();
     return ok;
 }
@@ -1814,7 +1918,7 @@ extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyRunEx(const wchar_t* 
     // Published after the reset above: a snapshot with this id never shows the previous session's values
     g_activeSessionId.store(sessionId, std::memory_order_release);
 
-    g_openHeaders.clear(); g_openLicenseUrl.clear(); g_openPssh.clear(); g_kidHex.clear();
+    g_openHeaders.clear(); g_openLicenseUrl.clear();
     g_openVideoSegments = {}; g_openAudioSegments = {};
     if (!isKnownDesc || desc->mode != 0 || !SegmentTimeline::TryCreate(desc->video, g_openVideoSegments) ||
         (desc->audio.periods && !SegmentTimeline::TryCreate(desc->audio, g_openAudioSegments)))
@@ -1831,7 +1935,6 @@ extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyRunEx(const wchar_t* 
     g_openPersistentLicense = desc->persistentLicense != 0;
     if (desc->httpHeaders)      g_openHeaders     = desc->httpHeaders;
     if (desc->licenseServerUrl) g_openLicenseUrl  = desc->licenseServerUrl;
-    if (desc->pssh && desc->psshLen > 0) g_openPssh.assign(desc->pssh, desc->pssh + desc->psshLen);
     g_licenseCallback = licenseCallback;
     g_licenseCtx = licenseCtx;
     g_isLicenseRelayOpen.store(true);
@@ -1942,8 +2045,8 @@ extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyGetSnapshotV2(CtmPlay
     return S_OK;
 }
 
-// Asks for another representation of the video, with as many segments that start at the same times in the same Periods, and
-// the same key. `keepsBuffer` plays what is buffered first (the connection became too slow); otherwise the new representation replaces it from a few seconds ahead. The returned
+// Asks for another representation of the video, with as many segments that start at the same times in the same Periods.
+// It can have another key. `keepsBuffer` plays what is buffered first (the connection became too slow); otherwise the new representation replaces it from a few seconds ahead. The returned
 // sequence appears in representationAppliedSeq when the switch was made or refused: activeVideoRepresentation tells which.
 extern "C" __declspec(dllexport) uint64_t __stdcall CtmPlayReadySelectVideoRepresentation(
     int32_t index, const CtmPlayReadyTrack* track, int32_t keepsBuffer)

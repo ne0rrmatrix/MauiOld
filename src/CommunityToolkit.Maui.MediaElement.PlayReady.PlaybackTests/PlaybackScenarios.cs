@@ -68,6 +68,14 @@ static class PlaybackScenarios
 		new("hevcseek", "HEVC video: a seek to 10 min fetches the segments that contain it and plays on", SeekFarAhead_FetchesTheSegmentsOfBothTracksThatContainIt) { Vector = new AxinomTestVector(isHevc: true) },
 		new("hevcquality", "HEVC video with 10 bits per color becomes 1080p without standing still", FastConnection_PlaysTheBestQuality) { Vector = new AxinomTenBitTestVector(unrestrictedLicense) },
 		new("hevcperiods", "HEVC video with a clear Period between two protected ones: plays through all of them, each in time, and ends", SeveralPeriods_PlayOneAfterTheOther) { Vector = new MultiPeriodTestVector(new(PeriodSource.ProtectedHevc, 0, 10), new(PeriodSource.ClearHevc, 100, 10), new(PeriodSource.ProtectedHevc, 10, 10)) },
+		new("keys", "media whose audio and video have different keys plays 8 s", ProtectedMedia_GetsALicenseAndPlays) { Vector = new AxinomTestVector(hasSeveralKeys: true) },
+		new("keysseek", "media whose audio and video have different keys: a seek to 10 min fetches the segments that contain it and plays on", SeekFarAhead_FetchesTheSegmentsOfBothTracksThatContainIt) { Vector = new AxinomTestVector(hasSeveralKeys: true) },
+		new("keysquality", "media whose 1080p video has another key than the video that opens becomes 1080p without standing still", FastConnection_PlaysTheBestQuality) { Vector = new AxinomTestVector(hasSeveralKeys: true) },
+		new("clear", "media that is not encrypted plays without a license", ProtectedMedia_GetsALicenseAndPlays) { Vector = new MultiPeriodTestVector(new PeriodCut(PeriodSource.Clear, 0, 30)) },
+		new("keysperiods", "media whose second Period has other keys plays through both, each in time, and ends", SeveralPeriods_PlayOneAfterTheOther) { Vector = new AxinomKeyPerPeriodTestVector(unrestrictedLicense, is720pLicensed: true) },
+		new("keysrefused", "when the license server refuses the key of a better quality, the video plays on as it is", BetterQualityWithoutALicense_IsNotPlayed) { Vector = new AxinomKeyPerPeriodTestVector(unrestrictedLicense, is720pLicensed: false) },
+		new("keyrotation", "media whose key changes every 8 s plays to its end", KeyRotation_PlaysToTheEnd) { Vector = new KeyRotationTestVector(unrestrictedLicense) },
+		new("keymissing", "when the license server has no license for a later key of the media, it fails with a message that says so", LaterKeyWithoutALicense_FailsWithAMessageThatSaysSo) { Vector = new KeyRotationTestVector(unrestrictedLicense, licensedKeyCount: 3) },
 		new("timeseek", "audio and video that are cut at different times: a seek to 10 min fetches the segments that contain it and plays on", SeekFarAhead_FetchesTheSegmentsOfBothTracksThatContainIt) { Vector = new MicrosoftTestVector(unrestrictedLicense) },
 		new("timeend", "audio and video that are cut at different times: plays to the end, fetching both last segments, then Play restarts from 0", PlayToTheEndThenPlay_FetchesBothLastSegmentsAndRestartsFromTheStart) { Vector = new MicrosoftTestVector(unrestrictedLicense) },
 		new("timequality", "audio and video that are cut at different times: the video becomes sharper without standing still", FastConnection_PlaysABetterQuality) { Vector = new MicrosoftTestVector(unrestrictedLicense) },
@@ -267,6 +275,40 @@ static class PlaybackScenarios
 		session.AssertLastSegmentsWereFetched();
 		var repeatedCount = session.Proxy.GetSegmentEvents().Where(e => e.Kind is SegmentEventKind.Started).GroupBy(e => (e.Track, e.Number)).Count(g => g.Count() > 1);
 		PlaybackSession.AssertTrue(repeatedCount is 0, $"{repeatedCount} segments were fetched more than once");
+	}
+
+	static async Task BetterQualityWithoutALicense_IsNotPlayed(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+
+		// Act
+		var sequence = session.Player.SelectVideoTrack(1, keepsBuffer: false);
+		await session.PlaySmoothlyToAsync(24_000, TimeSpan.FromSeconds(28), "playback never reached 24 s");
+
+		// Assert
+		PlaybackSession.AssertTrue(session.Player.TryGetQualitySnapshot(out var snapshot) && snapshot.VideoTrackAppliedSeq >= sequence, "the switch was neither made nor refused");
+		PlaybackSession.AssertTrue(snapshot.VideoTrackIndex is 0 && snapshot.DecodedHeight == session.Video.Height, $"the video is {snapshot.DecodedHeight} pixels high");
+	}
+
+	static async Task KeyRotation_PlaysToTheEnd(PlaybackSession session)
+	{
+		// Act
+		await session.PlayFromStartAsync();
+		await session.PlaySmoothlyToAsync(long.MaxValue, session.Duration + TimeSpan.FromSeconds(4), "the media never ended");
+
+		// Assert
+		session.AssertLastSegmentsWereFetched();
+	}
+
+	static async Task LaterKeyWithoutALicense_FailsWithAMessageThatSaysSo(PlaybackSession session)
+	{
+		// Act
+		var message = PlayReadyMediaPlayer.GetErrorMessage(await session.WaitForErrorAsync());
+
+		// Assert
+		Console.WriteLine($"  {message}");
+		PlaybackSession.AssertTrue(message.Contains("no PlayReady license for one of the keys", StringComparison.Ordinal), $"the message is '{message}'");
 	}
 
 	static async Task SeekIntoTheLastFragmentOfASegment_PlaysOnFromThere(PlaybackSession session)

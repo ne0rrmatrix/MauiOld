@@ -301,6 +301,71 @@ namespace
         ExpectTrue(audio.samples.at(0).keyframe, "every audio sample is a keyframe");
     }
 
+    void TheSamplesOfAGroupHaveItsEncryption()
+    {
+        // Arrange: one sample as the track says, one with another key, and one that is not encrypted and so has no IV
+        cenc::InitInfo info;
+        cenc::ParseInit(CreateEncryptedVideoInit(), info);
+        auto sgpd = CreateSgpd(2, Join({ CreateEncryptionGroup(true, 8, 0x77), CreateEncryptionGroup(false, 0, 0) }));
+        auto sbgp = CreateSbgp(3, { 1, 0, 1, firstGroupOfTheFragment, 1, firstGroupOfTheFragment + 1 });
+        auto senc = CreateBox("senc", Join({ CreateUInt32s({ sencHasSubsamples, 3 }), CreateSmallestSencEntry(1), CreateSmallestSencEntry(2), Bytes{ 0, 0 } }));
+        auto segment = CreateFragment(CreateTfhd(defaultBaseIsMoof | tfhdHasDuration, { 3000 }), trunHasSizes, 3, { 5, 5, 5 },
+            Join({ smallestVideoSample, smallestVideoSample, smallestVideoSample }), Join({ sgpd, sbgp, senc }));
+
+        // Act
+        auto parsed = ParseSegment(segment, info);
+
+        // Assert
+        ExpectEqual(3, parsed.sampleCount, "samples");
+        ExpectTrue(parsed.samples.at(0).format == nullptr && parsed.samples.at(0).encrypted, "the first sample is encrypted as the track says");
+        ExpectBytes(Bytes(8, 1), parsed.samples.at(0).iv, "IV of the first sample");
+        auto& otherKey = parsed.samples.at(1);
+        ExpectTrue(otherKey.encrypted && otherKey.format != nullptr, "the second sample is encrypted in its own way");
+        ExpectBytes(Bytes(8, 2), otherKey.iv, "IV of the second sample");
+        if (otherKey.format) ExpectBytes(Bytes(16, 0x77), Bytes(std::begin(otherKey.format->kid), std::end(otherKey.format->kid)), "key of the second sample");
+        ExpectTrue(!parsed.samples.at(2).encrypted, "the third sample is not encrypted");
+        ExpectBytes({}, parsed.samples.at(2).iv, "IV of the third sample");
+    }
+
+    void AGroupOfTheInitSegmentIsUsedByItsFragments()
+    {
+        // Arrange
+        auto init = CreateEncryptedVideoInit("avc1", CreateAvcC(), {}, CreateTencWithSampleIvs(), CreateSgpd(1, CreateEncryptionGroup(true, 8, 0x77)));
+        cenc::InitInfo info;
+        cenc::ParseInit(init, info);
+        auto senc = CreateBox("senc", Join({ CreateUInt32s({ sencHasSubsamples, 1 }), CreateSmallestSencEntry(1) }));
+        auto segment = CreateFragment(CreateTfhd(defaultBaseIsMoof | tfhdHasDuration, { 3000 }), trunHasSizes, 1, { 5 }, smallestVideoSample,
+            Join({ CreateSbgp(1, { 1, 1 }), senc }));
+
+        // Act
+        auto parsed = ParseSegment(segment, info);
+
+        // Assert
+        auto format = parsed.samples.at(0).format;
+        ExpectTrue(format != nullptr, "the sample has the encryption of its group");
+        if (format) ExpectBytes(Bytes(16, 0x77), Bytes(std::begin(format->kid), std::end(format->kid)), "key of the sample");
+    }
+
+    void ASampleWhoseGroupIsMissingRejectsTheSegment()
+    {
+        // Arrange
+        cenc::InitInfo info;
+        cenc::ParseInit(CreateEncryptedVideoInit(), info);
+        auto sgpd = CreateSgpd(1, CreateEncryptionGroup(true, 8, 0x77));
+        auto senc = CreateBox("senc", Join({ CreateUInt32s({ sencHasSubsamples, 1 }), CreateSmallestSencEntry(1) }));
+        for (uint32_t missingGroup : { 1u, firstGroupOfTheFragment + 1, 0xFFFFFFFFu })
+        {
+            auto segment = CreateFragment(CreateTfhd(defaultBaseIsMoof | tfhdHasDuration, { 3000 }), trunHasSizes, 1, { 5 }, smallestVideoSample,
+                Join({ sgpd, CreateSbgp(1, { 1, missingGroup }), senc }));
+
+            // Act
+            auto parsed = ParseSegment(segment, info);
+
+            // Assert
+            ExpectEqual(0, parsed.samples.size(), "samples");
+        }
+    }
+
     // ── Several fragments and runs ───────────────────────────────────────────────────────────────────────────────────
 
     void EveryFragmentOfASegmentIsRead()
@@ -677,6 +742,22 @@ namespace
         ExpectTrue(ContainsUtf16(cbcsPssh, L"ALGID=\"AESCBC\""), "cbcs is AES-CBC");
     }
 
+    void APlayReadyHeaderIsOnlyForTheKeyThatItNames()
+    {
+        // Arrange
+        const uint8_t keyId[16] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+        const uint8_t otherKeyId[16] = { 15 };
+        auto pssh = BuildPlayReadyPssh(keyId, cenc::EncryptionScheme::Cenc, L"https://license.example/");
+
+        // Act
+        auto isForItsKey = IsPlayReadyPsshFor(pssh, keyId);
+        auto isForAnotherKey = IsPlayReadyPsshFor(pssh, otherKeyId);
+
+        // Assert
+        ExpectTrue(isForItsKey, "the header is for its key");
+        ExpectTrue(!isForAnotherKey, "the header is not for another key");
+    }
+
     constexpr int64_t second = 10'000'000;
 
     // Video segments of 2 s, and audio ones that are a little longer, as an encoder cuts them on whole audio frames
@@ -1027,6 +1108,9 @@ namespace
         { "AnEncryptedKeyframeCarriesItsParameterSetsInItsFirstClearRange", AnEncryptedKeyframeCarriesItsParameterSetsInItsFirstClearRange },
         { "ATrackWithoutPerSampleIvsUsesItsConstantIv", ATrackWithoutPerSampleIvsUsesItsConstantIv },
         { "OnlyVideoTakesTheNonSyncFlag", OnlyVideoTakesTheNonSyncFlag },
+        { "TheSamplesOfAGroupHaveItsEncryption", TheSamplesOfAGroupHaveItsEncryption },
+        { "AGroupOfTheInitSegmentIsUsedByItsFragments", AGroupOfTheInitSegmentIsUsedByItsFragments },
+        { "ASampleWhoseGroupIsMissingRejectsTheSegment", ASampleWhoseGroupIsMissingRejectsTheSegment },
         { "EveryFragmentOfASegmentIsRead", EveryFragmentOfASegmentIsRead },
         { "EveryRunOfAFragmentIsReadWithItsIvs", EveryRunOfAFragmentIsReadWithItsIvs },
         { "AFragmentThatCannotBeReadEndsTheSegmentBeforeIt", AFragmentThatCannotBeReadEndsTheSegmentBeforeIt },
@@ -1051,6 +1135,7 @@ namespace
         { "AnHevcConfigurationThatIsCutOffIsReadUpToTheCut", AnHevcConfigurationThatIsCutOffIsReadUpToTheCut },
         { "APeriodInAnotherCodecCannotPlay", APeriodInAnotherCodecCannotPlay },
         { "TheLicenseIsRequestedForTheAlgorithmOfTheScheme", TheLicenseIsRequestedForTheAlgorithmOfTheScheme },
+        { "APlayReadyHeaderIsOnlyForTheKeyThatItNames", APlayReadyHeaderIsOnlyForTheKeyThatItNames },
         { "ATimeIsInTheSegmentThatStartsAtOrBeforeIt", ATimeIsInTheSegmentThatStartsAtOrBeforeIt },
         { "TheFirstSegmentFromATimeStartsAtOrAfterIt", TheFirstSegmentFromATimeStartsAtOrAfterIt },
         { "AudioFollowsVideoUpToWhereTheVideoEnds", AudioFollowsVideoUpToWhereTheVideoEnds },

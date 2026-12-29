@@ -27,6 +27,11 @@ abstract class TestVector
 	/// <summary>Where the file is that the player requests as <paramref name="name"/>, or the files that are joined to make it.</summary>
 	public virtual IReadOnlyList<Uri> GetUpstreamUrls(string name) => [new(ManifestUrl, name)];
 
+	/// <summary>Changes a downloaded file before the player gets it.</summary>
+	public virtual void Edit(string name, Span<byte> content)
+	{
+	}
+
 	/// <summary>The track and the number of the media segment that the player requests as <paramref name="name"/>, counted from the
 	/// track's start number, or <see langword="null"/> for any other file.</summary>
 	public virtual (string Track, int Number)? FindSegment(string name) => null;
@@ -34,25 +39,34 @@ abstract class TestVector
 
 /// <summary>
 /// Axinom's public "DASH H.264 Single Key" vector (https://github.com/Axinom/public-test-vectors), which the Sample plays on Windows, or the
-/// "DASH H.265 Single Key" one.
+/// "DASH H.265 Single Key" one, or one of the "Multi Key" ones.
 /// </summary>
-sealed partial class AxinomTestVector(bool isHevc = false) : TestVector
+/// <param name="hasSeveralKeys">Whether the audio, the video up to 480p and the better video each have another key.</param>
+sealed partial class AxinomTestVector(bool isHevc = false, bool hasSeveralKeys = false) : TestVector
 {
-	// Axinom publishes these tokens with the vectors; each only unlocks the test key of its vector
+	// Axinom publishes these tokens with the vectors; each only unlocks the test keys of its vector
 	const string h264LicenseToken = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.ewogICJ2ZXJzaW9uIjogMSwKICAiY29tX2tleV9pZCI6ICI2OWU1NDA4OC1lOWUwLTQ1MzAtOGMxYS0xZWI2ZGNkMGQxNGUiLAogICJtZXNzYWdlIjogewogICAgInR5cGUiOiAiZW50aXRsZW1lbnRfbWVzc2FnZSIsCiAgICAidmVyc2lvbiI6IDIsCiAgICAibGljZW5zZSI6IHsKICAgICAgImFsbG93X3BlcnNpc3RlbmNlIjogdHJ1ZQogICAgfSwKICAgICJjb250ZW50X2tleXNfc291cmNlIjogewogICAgICAiaW5saW5lIjogWwogICAgICAgIHsKICAgICAgICAgICJpZCI6ICI0MDYwYTg2NS04ODc4LTQyNjctOWNiZi05MWFlNWJhZTFlNzIiLAogICAgICAgICAgImVuY3J5cHRlZF9rZXkiOiAid3QzRW51dVI1UkFybjZBRGYxNkNCQT09IiwKICAgICAgICAgICJ1c2FnZV9wb2xpY3kiOiAiUG9saWN5IEEiCiAgICAgICAgfQogICAgICBdCiAgICB9LAogICAgImNvbnRlbnRfa2V5X3VzYWdlX3BvbGljaWVzIjogWwogICAgICB7CiAgICAgICAgIm5hbWUiOiAiUG9saWN5IEEiLAogICAgICAgICJwbGF5cmVhZHkiOiB7CiAgICAgICAgICAibWluX2RldmljZV9zZWN1cml0eV9sZXZlbCI6IDE1MCwKICAgICAgICAgICJwbGF5X2VuYWJsZXJzIjogWwogICAgICAgICAgICAiNzg2NjI3RDgtQzJBNi00NEJFLThGODgtMDhBRTI1NUIwMUE3IgogICAgICAgICAgXQogICAgICAgIH0KICAgICAgfQogICAgXQogIH0KfQ.l8PnZznspJ6lnNmfAE9UQV532Ypzt1JXQkvrk8gFSRw";
 	const string hevcLicenseToken = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ2ZXJzaW9uIjogMSwKImNvbV9rZXlfaWQiOiAiZjM0ZjgzZWMtZTQyNS00OTYzLWExODMtYjRkNDAwYmNlNDQ0IiwKIm1lc3NhZ2UiOiB7CiAgInR5cGUiOiAiZW50aXRsZW1lbnRfbWVzc2FnZSIsCiAgInZlcnNpb24iOiAyLAogICJsaWNlbnNlIjogewogICAgImFsbG93X3BlcnNpc3RlbmNlIjogdHJ1ZQogIH0sCiAgImNvbnRlbnRfa2V5c19zb3VyY2UiOiB7CiAgICAiaW5saW5lIjogWwogICAgICB7CiAgICAgICAgImlkIjogIjlmZDM4NWQ1LWYzODktNDhiNS1iN2MzLWIxODYzZWUxMDg4OCIsCiAgICAgICAgImVuY3J5cHRlZF9rZXkiOiAiWUh6dUxSdXFkQmw4cVJOdVhBRTJKZz09IiwKICAgICAgICAiaXYiOiAiY0tPd21BUmVMQjJIZlFsSlZmcHRIQT09IiwKICAgICAgICAidXNhZ2VfcG9saWN5IjogIlBvbGljeSBBIgogICAgICB9CiAgICBdCiAgfSwKICAiY29udGVudF9rZXlfdXNhZ2VfcG9saWNpZXMiOiBbCiAgICB7CiAgICAgICJuYW1lIjogIlBvbGljeSBBIiwKICAgICAgInBsYXlyZWFkeSI6IHsKICAgICAgICAibWluX2RldmljZV9zZWN1cml0eV9sZXZlbCI6IDE1MCwKICAgICAgICAicGxheV9lbmFibGVycyI6IFsKICAgICAgICAgICI3ODY2MjdEOC1DMkE2LTQ0QkUtOEY4OC0wOEFFMjU1QjAxQTciCiAgICAgICAgXQogICAgICB9CiAgICB9CiAgXQp9fQ.6Fpqw_KsZeIjEcibTDnncui5vwl5AlqwXQJKDbNTLrI";
+	const string h264SeveralKeysLicenseToken = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ2ZXJzaW9uIjogMSwKImNvbV9rZXlfaWQiOiAiZjM0ZjgzZWMtZTQyNS00OTYzLWExODMtYjRkNDAwYmNlNDQ0IiwKIm1lc3NhZ2UiOiB7CiAgInR5cGUiOiAiZW50aXRsZW1lbnRfbWVzc2FnZSIsCiAgInZlcnNpb24iOiAyLAogICJsaWNlbnNlIjogewogICAgImFsbG93X3BlcnNpc3RlbmNlIjogdHJ1ZQogIH0sCiAgImNvbnRlbnRfa2V5c19zb3VyY2UiOiB7CiAgICAiaW5saW5lIjogWwogICAgICB7CiAgICAgICAgImlkIjogIjQyNmQxYTMyLTc4ZmQtNGYyMi04NzMwLTY4ZGIzOTc0ZGRhOSIsCiAgICAgICAgImVuY3J5cHRlZF9rZXkiOiAiQUV5ZHo3M1M0K2FTSTYxTlRvNGs0QT09IiwKICAgICAgICAiaXYiOiAiN1AreXhaVWFnMlBDelpod0JyWjF5UT09IiwKICAgICAgICAidXNhZ2VfcG9saWN5IjogIlBvbGljeSBBIgogICAgICB9LAogICAgICB7CiAgICAgICAgImlkIjogIjlkYzhlODBhLWNiZmEtNDFjMy05ODRmLWI2MDQzNDQwMzkxYSIsCiAgICAgICAgImVuY3J5cHRlZF9rZXkiOiAiMVVxQmN1b0FORy9mMG5RTVpodUhuUT09IiwKICAgICAgICAiaXYiOiAiN1AreXhaVWFnMlBDelpod0JyWjF5UT09IiwKICAgICAgICAidXNhZ2VfcG9saWN5IjogIlBvbGljeSBBIgogICAgICB9LAogICAgICB7CiAgICAgICAgImlkIjogIjQxYmFhNTk5LTY5MDUtNGZjMC1hOGM2LTM1NWRjZDFhYjM5ZiIsCiAgICAgICAgImVuY3J5cHRlZF9rZXkiOiAiRzBpQkNjLzZvMGlnelVzWXJvUVk0Zz09IiwKICAgICAgICAiaXYiOiAiN1AreXhaVWFnMlBDelpod0JyWjF5UT09IiwKICAgICAgICAidXNhZ2VfcG9saWN5IjogIlBvbGljeSBBIgogICAgICB9CiAgICBdCiAgfSwKICAiY29udGVudF9rZXlfdXNhZ2VfcG9saWNpZXMiOiBbCiAgICB7CiAgICAgICJuYW1lIjogIlBvbGljeSBBIiwKICAgICAgInBsYXlyZWFkeSI6IHsKICAgICAgICAibWluX2RldmljZV9zZWN1cml0eV9sZXZlbCI6IDE1MCwKICAgICAgICAicGxheV9lbmFibGVycyI6IFsKICAgICAgICAgICI3ODY2MjdEOC1DMkE2LTQ0QkUtOEY4OC0wOEFFMjU1QjAxQTciCiAgICAgICAgXQogICAgICB9CiAgICB9CiAgXQp9fQ.yZVqNE912eMqxptT71DbQ8kFKMCgdwQgiaSUw0EriOM";
+	const string hevcSeveralKeysLicenseToken = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ2ZXJzaW9uIjogMSwKImNvbV9rZXlfaWQiOiAiZjM0ZjgzZWMtZTQyNS00OTYzLWExODMtYjRkNDAwYmNlNDQ0IiwKIm1lc3NhZ2UiOiB7CiAgInR5cGUiOiAiZW50aXRsZW1lbnRfbWVzc2FnZSIsCiAgInZlcnNpb24iOiAyLAogICJsaWNlbnNlIjogewogICAgImFsbG93X3BlcnNpc3RlbmNlIjogdHJ1ZQogIH0sCiAgImNvbnRlbnRfa2V5c19zb3VyY2UiOiB7CiAgICAiaW5saW5lIjogWwogICAgICB7CiAgICAgICAgImlkIjogIjMxYmI2NWI0LTU4MzEtNGMzNC05MTE0LTI1NTkxYmFlNDA2NiIsCiAgICAgICAgImVuY3J5cHRlZF9rZXkiOiAiVDNGamxEbTlaZFJFWUVoaERjTk1zUT09IiwKICAgICAgICAiaXYiOiAiVk9BdThBUFc5N2pYaitCY2VIWVhHQT09IiwKICAgICAgICAidXNhZ2VfcG9saWN5IjogIlBvbGljeSBBIgogICAgICB9LAogICAgICB7CiAgICAgICAgImlkIjogImQ1ZTNmMzY3LWZjOTctNDY4NS1hYzNkLTJjY2FiNGUwMTQ4YSIsCiAgICAgICAgImVuY3J5cHRlZF9rZXkiOiAiZVZNZklEZG16Yk96Nlora20zZ1JFdz09IiwKICAgICAgICAiaXYiOiAiVk9BdThBUFc5N2pYaitCY2VIWVhHQT09IiwKICAgICAgICAidXNhZ2VfcG9saWN5IjogIlBvbGljeSBBIgogICAgICB9LAogICAgICB7CiAgICAgICAgImlkIjogIjk4MjkzYWE1LWE2M2QtNDA1Ni1hZWI1LWI4ZWJmMmIyMjM3MCIsCiAgICAgICAgImVuY3J5cHRlZF9rZXkiOiAiSWJHNHJIUi8wK3Azd1BiL3RweE95UT09IiwKICAgICAgICAiaXYiOiAiVk9BdThBUFc5N2pYaitCY2VIWVhHQT09IiwKICAgICAgICAidXNhZ2VfcG9saWN5IjogIlBvbGljeSBBIgogICAgICB9CiAgICBdCiAgfSwKICAiY29udGVudF9rZXlfdXNhZ2VfcG9saWNpZXMiOiBbCiAgICB7CiAgICAgICJuYW1lIjogIlBvbGljeSBBIiwKICAgICAgInBsYXlyZWFkeSI6IHsKICAgICAgICAibWluX2RldmljZV9zZWN1cml0eV9sZXZlbCI6IDE1MCwKICAgICAgICAicGxheV9lbmFibGVycyI6IFsKICAgICAgICAgICI3ODY2MjdEOC1DMkE2LTQ0QkUtOEY4OC0wOEFFMjU1QjAxQTciCiAgICAgICAgXQogICAgICB9CiAgICB9CiAgXQp9fQ.H48E51W59gMoQ0HhChBMFIu0fp6YXDDo9jiFgQ6d9do";
 
-	public override string Name => isHevc ? "Axinom H.265" : "Axinom";
+	public override string Name => (isHevc ? "Axinom H.265" : "Axinom") + (hasSeveralKeys ? " with several keys" : string.Empty);
 
 	public override bool IsHevc => isHevc;
 
-	public override Uri ManifestUrl { get; } = new(isHevc
-		? "https://media.axprod.net/TestVectors/H265/protected_dash_1080p_h265_singlekey/manifest.mpd"
-		: "https://media.axprod.net/TestVectors/Dash/protected_dash_1080p_h264_singlekey/manifest.mpd");
+	public override Uri ManifestUrl { get; } = new("https://media.axprod.net/TestVectors/" + (isHevc, hasSeveralKeys) switch
+	{
+		(false, false) => "Dash/protected_dash_1080p_h264_singlekey/manifest.mpd",
+		(false, true) => "MultiKey/Dash_h264_1080p_cenc/manifest.mpd",
+		(true, false) => "H265/protected_dash_1080p_h265_singlekey/manifest.mpd",
+		(true, true) => "H265/protected_dash_1080p_h265_multikey/manifest.mpd",
+	});
 
 	public override Uri LicenseServerUrl { get; } = new("https://drm-playready-licensing.axprod.net/AcquireLicense");
 
-	public override IReadOnlyDictionary<string, string> LicenseRequestHeaders { get; } = new Dictionary<string, string> { ["X-AxDRM-Message"] = isHevc ? hevcLicenseToken : h264LicenseToken };
+	public override IReadOnlyDictionary<string, string> LicenseRequestHeaders { get; } = new Dictionary<string, string> { ["X-AxDRM-Message"] = hasSeveralKeys
+		? isHevc ? hevcSeveralKeysLicenseToken : h264SeveralKeysLicenseToken
+		: isHevc ? hevcLicenseToken : h264LicenseToken };
 
 	public override (string Track, int Number)? FindSegment(string name) => SegmentNameRegex().Match(name) is { Success: true } match
 		? (match.Groups["track"].Value, int.Parse(match.Groups["number"].Value, CultureInfo.InvariantCulture))

@@ -25,6 +25,12 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 	// MF_TYPE_ERR: the content decryption module did not accept the license
 	const int licenseRejected = unchecked((int)0x80704005);
 
+	// DRM_E_LICENSE_NOT_FOUND: the license that the server gave does not have the key that was asked for
+	const int licenseMissing = unchecked((int)0x80041103);
+
+	// E_FAIL: the native component could not start, and LastLicenseError says why
+	const int nativePlayerMissing = unchecked((int)0x80004005);
+
 	// DRM_E_LICENSE_EXPIRED and DRM_E_LICENSE_REALTIME_EXPIRED
 	const int licenseExpired = unchecked((int)0x8004C009);
 	const int licenseExpiredDuringPlayback = unchecked((int)0x8004C084);
@@ -305,6 +311,7 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		mediaFormatNotSupported => "The PlayReady player for Windows cannot play this media. It plays H.264 and HEVC video and AAC audio that are encrypted with cenc or cbcs.",
 		decoderMissing => "Windows has no decoder for the media. HEVC video needs the HEVC Video Extensions from the Microsoft Store.",
 		licenseRejected => "Windows did not accept the PlayReady license of the media.",
+		licenseMissing => "The license server gave no PlayReady license for one of the keys of the media.",
 		licenseExpired or licenseExpiredDuringPlayback => "The PlayReady license of the media has expired.",
 		licenseInvalid => "The PlayReady license of the media is not valid, or it requires a protection that Windows does not support.",
 		outputProtectionUnavailable => "The PlayReady license of the media does not allow it to play on this display, because Windows cannot protect the video on its way there. The display may not support HDCP, or it may be the display of a virtual machine or a remote session.",
@@ -404,7 +411,9 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 
 			case PlayReadyNativeState.Error:
 				snapshotTimer.Stop();
-				host.ReportMediaFailed(nativePlayer.LastLicenseError ?? GetErrorMessage(snapshot.ErrorHr));
+				// The server can have refused the license for a better quality long before, which does not fail the media
+				var licenseError = snapshot.ErrorHr is licenseRejected or nativePlayerMissing ? nativePlayer.LastLicenseError : null;
+				host.ReportMediaFailed(licenseError ?? GetErrorMessage(snapshot.ErrorHr));
 				break;
 		}
 	}
