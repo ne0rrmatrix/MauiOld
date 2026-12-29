@@ -26,6 +26,8 @@ static class PlaybackScenarios
 
 	const string unrestrictedLicense = $"persist:false,sl:150,{allowUnknownOutputs}";
 
+	const string hardwareLicense = $"persist:false,sl:3000,{allowUnknownOutputs}";
+
 	const string cbcsScenarioName = "cbcs";
 
 	// Enough to open the media first, which takes a few seconds
@@ -72,8 +74,8 @@ static class PlaybackScenarios
 		new("keysseek", "media whose audio and video have different keys: a seek to 10 min fetches the segments that contain it and plays on", SeekFarAhead_FetchesTheSegmentsOfBothTracksThatContainIt) { Vector = new AxinomTestVector(hasSeveralKeys: true) },
 		new("keysquality", "media whose 1080p video has another key than the video that opens becomes 1080p without standing still", FastConnection_PlaysTheBestQuality) { Vector = new AxinomTestVector(hasSeveralKeys: true) },
 		new("clear", "media that is not encrypted plays without a license", ProtectedMedia_GetsALicenseAndPlays) { Vector = new MultiPeriodTestVector(new PeriodCut(PeriodSource.Clear, 0, 30)) },
-		new("keysperiods", "media whose second Period has other keys plays through both, each in time, and ends", SeveralPeriods_PlayOneAfterTheOther) { Vector = new AxinomKeyPerPeriodTestVector(unrestrictedLicense, has288pVideo: false, unrestrictedLicense) },
-		new("keysrefused", "when the license server refuses the key of a better quality, the video plays on as it is", BetterQualityWithoutALicense_IsNotPlayed) { Vector = new AxinomKeyPerPeriodTestVector(unrestrictedLicense, has288pVideo: true, licenseConfigurationOf720p: null) },
+		new("keysperiods", "media whose second Period has other keys plays through both, each in time, and ends", SeveralPeriods_PlayOneAfterTheOther) { Vector = new AxinomKeyPerPeriodTestVector(unrestrictedLicense, has288pVideo: false, unrestrictedLicense, unrestrictedLicense) },
+		new("keysrefused", "when the license server refuses the key of a better quality, the video plays on as it is", BetterQualityWithoutALicense_IsNotPlayed) { Vector = new AxinomKeyPerPeriodTestVector(unrestrictedLicense, has288pVideo: true, licenseConfigurationOf720p: null, unrestrictedLicense) },
 		new("keyrotation", "media whose key changes every 8 s plays to its end", KeyRotation_PlaysToTheEnd) { Vector = new KeyRotationTestVector(unrestrictedLicense) },
 		new("keymissing", "when the license server has no license for a later key of the media, it fails with a message that says so", LaterKeyWithoutALicense_FailsWithAMessageThatSaysSo) { Vector = new KeyRotationTestVector(unrestrictedLicense, licensedKeyCount: 3) },
 		new("timeseek", "audio and video that are cut at different times: a seek to 10 min fetches the segments that contain it and plays on", SeekFarAhead_FetchesTheSegmentsOfBothTracksThatContainIt) { Vector = new MicrosoftTestVector(unrestrictedLicense) },
@@ -89,11 +91,19 @@ static class PlaybackScenarios
 		new("expired", "a license that has expired fails with a message that says so", ExpiredLicense_FailsWithAMessageThatSaysSo) { Vector = new MicrosoftTestVector("begindate:20170101,expiration:20170201") },
 		new("expiring", "a license that expires during playback plays on or fails with a message that says so", LicenseThatExpiresDuringPlayback_PlaysOnOrFailsWithAMessageThatSaysSo) { Vector = new MicrosoftTestVector($"expiration:{DateTime.UtcNow + timeUntilExpiration:yyyyMMddHHmmss},realtime:true,{allowUnknownOutputs}") },
 		new("revoked", "a license server that refuses a revoked device fails the media with the server's reason", session => RefusedLicense_FailsWithTheReasonOfTheServer(session, "Device Certificate Revoked. (0x8004c065)")) { Vector = new MicrosoftTestVector("revoked:true") },
-		new("hardwareonly", "a license for hardware DRM only (SL3000) fails the media with the server's reason", session => RefusedLicense_FailsWithTheReasonOfTheServer(session, "Internal service error (0x8004c600)")) { Vector = new MicrosoftTestVector("sl:3000") },
+		new("hardware", "video whose license is for hardware DRM only (SL3000) plays 8 s", ProtectedMedia_GetsALicenseAndPlays) { Vector = CreateHardwareDrmVideo(has288pVideo: true) },
+		new("hardwarequality", "video for hardware DRM only becomes sharper, with another key, without standing still", FastConnection_PlaysABetterQuality) { Vector = CreateHardwareDrmVideo(has288pVideo: true) },
+		new("hardwareperiods", "video for hardware DRM only whose second Period has another key plays through both, each in time, and ends", SeveralPeriods_PlayOneAfterTheOther) { Vector = CreateHardwareDrmVideo(has288pVideo: false) },
+		new("hardwareseek", "video for hardware DRM only: seeks into another Period and back play on from there", SeekIntoAnotherPeriodAndBack_PlaysOnFromThere) { Vector = CreateHardwareDrmVideo(has288pVideo: true) },
+		new("hardwareaudio", "video for hardware DRM only, with encrypted audio, plays, or fails with a message that says that Windows does not play it", HardwareDrmWithAudio_PlaysOrFailsWithAMessageThatSaysSo) { Vector = new AxinomKeyPerPeriodTestVector(hardwareLicense, has288pVideo: true, hardwareLicense, $"persist:false,sl:2000,{allowUnknownOutputs}", needsHardwareDrm: true) },
+		new("hardwareonly", "audio and video with one key for hardware DRM only fail with a message that names the security level", LicenseForHardwareDrmOnly_FailsWithAMessageThatNamesTheSecurityLevel) { Vector = new MicrosoftTestVector(hardwareLicense) },
 		new("output", "a license that requires HDCP plays, or fails with a message that names the display", LicenseThatRequiresHdcp_PlaysOrFailsWithAMessageThatNamesTheDisplay) { Vector = new MicrosoftTestVector("ucvopl:300") },
 		new("outputsize", "a license that allows fewer pixels than the smallest video fails with a message that says so", session => LicenseWithARestriction_FailsWithAMessageThatNamesIt(session, "a video of this size")) { Vector = new MicrosoftTestVector($"maxres:320x180,{allowUnknownOutputs}") },
-		new("outputtype", "a license that requires HDCP type 1, which software DRM does not support, fails with a message that says so", session => LicenseWithARestriction_FailsWithAMessageThatNamesIt(session, "HDCP type 1")) { Vector = new MicrosoftTestVector($"dvop:(guid:ABB2C6F1-E663-4625-A945-972D17B231E7,data:AAAAAQ==),{allowUnknownOutputs}") },
+		new("outputtype", "a license that requires HDCP type 1, which Windows does not support, fails with a message that says so", session => LicenseWithARestriction_FailsWithAMessageThatNamesIt(session, "HDCP type 1")) { Vector = new MicrosoftTestVector($"dvop:(guid:ABB2C6F1-E663-4625-A945-972D17B231E7,data:AAAAAQ==),{allowUnknownOutputs}") },
 	];
+
+	static AxinomKeyPerPeriodTestVector CreateHardwareDrmVideo(bool has288pVideo) =>
+		new(hardwareLicense, has288pVideo, hardwareLicense, licenseConfigurationOfAudio: null, needsHardwareDrm: true);
 
 	static async Task ProtectedMedia_GetsALicenseAndPlays(PlaybackSession session)
 	{
@@ -183,6 +193,29 @@ static class PlaybackScenarios
 		{
 			AssertMessageContains(errorCode, "HDCP");
 		}
+	}
+
+	// On the PC where this was written, Windows never starts cenc audio with hardware DRM, also in Edge
+	static async Task HardwareDrmWithAudio_PlaysOrFailsWithAMessageThatSaysSo(PlaybackSession session)
+	{
+		// Act
+		session.Player.Play();
+		var (errorCode, positionMs) = await session.PlayUntilErrorOrPositionAsync(5_000);
+
+		// Assert
+		var message = PlayReadyMediaPlayer.GetErrorMessage(errorCode, session.Player.LastLicenseError);
+		Console.WriteLine(errorCode is 0 ? $"  it played to {positionMs} ms" : $"  {message}");
+		PlaybackSession.AssertTrue(errorCode is 0 || message.Contains("SL3000", StringComparison.Ordinal), $"the message is '{message}'");
+	}
+
+	static async Task LicenseForHardwareDrmOnly_FailsWithAMessageThatNamesTheSecurityLevel(PlaybackSession session)
+	{
+		// Act
+		var message = PlayReadyMediaPlayer.GetErrorMessage(await session.WaitForErrorAsync(), session.Player.LastLicenseError);
+
+		// Assert
+		Console.WriteLine($"  {message}");
+		PlaybackSession.AssertTrue(message.Contains("SL3000", StringComparison.Ordinal), $"the message is '{message}'");
 	}
 
 	static async Task LicenseWithARestriction_FailsWithAMessageThatNamesIt(PlaybackSession session, string expected)
@@ -357,7 +390,7 @@ static class PlaybackScenarios
 		}
 
 		// Assert
-		await session.WaitForEndAsync(TimeSpan.FromSeconds(40));
+		await session.WaitForEndAsync(session.Duration - session.Position + TimeSpan.FromSeconds(10));
 		session.AssertLastSegmentsWereFetched();
 	}
 

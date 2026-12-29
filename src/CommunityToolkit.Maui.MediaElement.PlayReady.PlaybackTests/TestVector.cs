@@ -21,6 +21,9 @@ abstract class TestVector
 	/// <summary>Whether the media needs the HEVC decoder, which not every PC has.</summary>
 	public virtual bool IsHevc => false;
 
+	/// <summary>Whether the media plays only with hardware DRM, which not every PC has.</summary>
+	public virtual bool NeedsHardwareDrm => false;
+
 	/// <summary>The manifest that the player reads, when it is not the one at <see cref="ManifestUrl"/>.</summary>
 	public virtual byte[]? ManifestOverride => null;
 

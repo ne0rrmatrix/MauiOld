@@ -86,6 +86,9 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 	const string nativeLibraryName = "CommunityToolkit.Maui.MediaElement.PlayReady.Native.dll";
 	const int errorBusy = unchecked((int)0x800700AA); // HRESULT_FROM_WIN32(ERROR_BUSY)
 
+	// kLicenseRefusedByServer in the native component, which then tries hardware DRM
+	const int licenseRefusedByServer = 1;
+
 	// What a PlayReady license server expects with a challenge (the KeyMessage of the CDM carries the same headers)
 	const string challengeContentType = "text/xml";
 	const string soapActionHeader = "SOAPAction";
@@ -288,9 +291,9 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 	}
 
 	/// <summary>Native→managed license bridge. Invoked by the CDM on an MF worker thread with the challenge; POSTs it
-	/// to the license server and hands the response back through <paramref name="deliver"/>. Returns 0 on success, a
-	/// negative HRESULT-shaped code on failure (the native side then leaves the key unusable, surfaced as a DRM
-	/// error by the caller's snapshot poll).</summary>
+	/// to the license server and hands the response back through <paramref name="deliver"/>. Returns 0 on success,
+	/// <see cref="licenseRefusedByServer"/> when the server answered with a refusal, and a negative HRESULT-shaped code on another failure
+	/// (the native side then leaves the key unusable, surfaced as a DRM error by the caller's snapshot poll).</summary>
 	[UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
 	static int LicenseThunk(nint ctx, byte* challenge, int challengeLen, char* keyIdHex,
 		delegate* unmanaged[Stdcall]<nint, byte*, int, void> deliver, nint deliverCtx)
@@ -308,7 +311,12 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 				new ReadOnlySpan<byte>(challenge, challengeBytes.Length).CopyTo(challengeBytes);
 			}
 
-			var license = self.AcquireLicense(openRequest, challengeBytes);
+			var license = self.AcquireLicense(openRequest, challengeBytes, out var isRefusedByServer);
+			if (isRefusedByServer)
+			{
+				return licenseRefusedByServer;
+			}
+
 			if (license is not { Length: > 0 })
 			{
 				return unchecked((int)0x8004110E); // DRM_E_CH_BAD_KEY-shaped: "no usable license"
@@ -327,8 +335,9 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 		}
 	}
 
-	byte[]? AcquireLicense(PlayReadyOpenRequest openRequest, byte[] challenge)
+	byte[]? AcquireLicense(PlayReadyOpenRequest openRequest, byte[] challenge, out bool isRefusedByServer)
 	{
+		isRefusedByServer = false;
 		try
 		{
 			var content = new ByteArrayContent(challenge);
@@ -361,6 +370,7 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 			}
 
 			using var response = licenseHttpClient.Send(httpRequest, licenseRequestCancellation.Token);
+			isRefusedByServer = !response.IsSuccessStatusCode;
 			using var responseStream = response.Content.ReadAsStream();
 			if (!response.IsSuccessStatusCode && LicenseServerFaultReader.TryReadReason(responseStream, out var reason))
 			{

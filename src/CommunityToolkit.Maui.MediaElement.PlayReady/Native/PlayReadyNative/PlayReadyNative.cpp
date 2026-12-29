@@ -155,8 +155,8 @@ static std::atomic<bool>     g_videoSwitchKeepsBuffer{false};   // of the newest
 // Native calls the callback to receive the license for a challenge; managed calls `deliver` to hand the bytes back
 // (native owns the destination buffer, so there is no cross-allocator free).
 typedef void    (__stdcall *CtmLicenseDeliver)(void* deliverCtx, const uint8_t* license, int32_t licenseLen);
-// Called on a CDM/MF thread. Returns 0 (S_OK) when `deliver` was called with a license, negative on failure (native
-// then surfaces a DRM error). `keyIdHex` may be null.
+// Called on a CDM/MF thread. Returns 0 (S_OK) when `deliver` was called with a license, 1 (kLicenseRefusedByServer) when the
+// server answered with a refusal, and negative on another failure. `keyIdHex` may be null.
 typedef int32_t (__stdcall *CtmLicenseCallback)(void* ctx, const uint8_t* challenge, int32_t challengeLen,
                                                const wchar_t* keyIdHex, CtmLicenseDeliver deliver, void* deliverCtx);
 
@@ -425,6 +425,17 @@ static std::map<KeyId, HRESULT> g_refusedKeys;
 static constexpr HRESULT kLicenseTypeError = (HRESULT)0x80704005;
 // PlayReady's own error when it has no license for a key
 static constexpr HRESULT kLicenseNotFound = (HRESULT)0x80041103;
+// MSPR_E_CERTIFICATE_SECURITY_LEVEL_TOO_LOW and DRM_E_DEVICE_SECURITY_LEVEL_TOO_LOW
+static constexpr HRESULT kCertificateSecurityLevelTooLow = (HRESULT)0x8004B821;
+static constexpr HRESULT kDeviceSecurityLevelTooLow = (HRESULT)0x8004A004;
+// MSPR_E_HWDRM_NOT_SUPPORTED
+static constexpr HRESULT kHardwareDrmNotSupported = (HRESULT)0x8004B8CE;
+static constexpr int32_t kLicenseRefusedByServer = 1;
+
+// Set when a license was refused for a reason that hardware DRM can solve. A license server does not say in a standard way that it
+// wants hardware DRM, so every refusal counts.
+static std::atomic<bool> g_canHardwareDrmHelp{false};
+static std::atomic<bool> g_wasLicenseServerAsked{false};
 
 // The license callback calls into the managed player, whose callback context is freed once CtmPlayReadyRunEx returns,
 // and its HTTP request can outlast the session. CtmPlayReadyRunEx closes the session to license requests and waits for
@@ -545,6 +556,7 @@ static void HandleCdmKeyMessage(LicenseRequest& request, const BYTE* msg, DWORD 
         std::wstringstream keyIdHex;
         for (uint8_t b : ToKeyId(request.keyId.data())) keyIdHex << std::hex << std::setw(2) << std::setfill(L'0') << (int)b;
         std::vector<uint8_t> license;
+        g_wasLicenseServerAsked.store(true);
         int32_t rc = licenseCallback(licenseCtx, challenge.data(), (int32_t)challenge.size(),
                                      keyIdHex.str().c_str(),
                                      [](void* ctx, const uint8_t* lic, int32_t n)
@@ -564,6 +576,7 @@ static void HandleCdmKeyMessage(LicenseRequest& request, const BYTE* msg, DWORD 
             // Outside the lock: Update can raise KeyStatusChanged on this thread, which takes it
             HRESULT hu = session->Update(license.data(), (DWORD)license.size());
             LogLine("[cdm] license received (" + std::to_string(license.size()) + " bytes), Update hr=" + HrText(hu));
+            if (hu == kCertificateSecurityLevelTooLow || hu == kDeviceSecurityLevelTooLow) g_canHardwareDrmHelp.store(true);
             bool isOnlyForOtherKeys = false;
             const std::string keyStatuses = ReadKeyStatuses(request, &isOnlyForOtherKeys);
             // Surface an error only when Update() itself failed: a rejected license would otherwise leave every layer
@@ -581,6 +594,7 @@ static void HandleCdmKeyMessage(LicenseRequest& request, const BYTE* msg, DWORD 
         {
             LogLine("[cdm] license callback failed rc=" + HrText((HRESULT)rc) + " (" + std::to_string(license.size()) +
                     " bytes); the key cannot become usable");
+            if (rc == kLicenseRefusedByServer) g_canHardwareDrmHelp.store(true);
             FailLicenseRequest(request, kLicenseTypeError);
         }
     }
@@ -685,8 +699,12 @@ struct DesktopPmpHostApp : winrt::implements<DesktopPmpHostApp, IMFPMPHostApp>
     }
 };
 
-// Creates the CDM (factory4 -> CDM factory -> access -> CDM with an explicit store path) and gives it its PMP host.
-static IMFContentDecryptionModule* CreateAndPrepareCdm(const wchar_t* keySystem, const std::wstring& storePath)
+// Software: security level 2000. Hardware: 3000, where the graphics device decrypts and decodes the video.
+enum class DrmKind { Software, Hardware };
+
+// Creates the CDM (factory4 -> CDM factory -> access -> CDM with an explicit store path) and gives it its PMP host. Returns null, with
+// the reason in `error`, when it cannot be created: for hardware DRM, because this PC does not support it.
+static IMFContentDecryptionModule* CreateAndPrepareCdm(const wchar_t* keySystem, const std::wstring& storePath, DrmKind drmKind, HRESULT& error)
 {
     IMFMediaEngineClassFactory* baseFactory = nullptr;
     IMFMediaEngineClassFactory4* factory4 = nullptr;
@@ -707,7 +725,30 @@ static IMFContentDecryptionModule* CreateAndPrepareCdm(const wchar_t* keySystem,
         auto setEmptyVec = [&](const PROPERTYKEY& key){ PROPVARIANT pv; memset(&pv,0,sizeof(pv)); pv.vt=VT_VECTOR|VT_VARIANT; pv.capropvar.cElems=0; cfg->SetValue(key,pv); };
         setVecBstr(MF_EME_INITDATATYPES, L"cenc");
         setEmptyVec(MF_EME_AUDIOCAPABILITIES);
-        setEmptyVec(MF_EME_VIDEOCAPABILITIES);
+        if (drmKind == DrmKind::Software) setEmptyVec(MF_EME_VIDEOCAPABILITIES);
+        else
+        {
+            // The robustness of the video is what selects hardware DRM, as in Firefox and Chromium. The audio is always decrypted in software.
+            winrt::com_ptr<IPropertyStore> capability;
+            winrt::check_hresult(PSCreateMemoryPropertyStore(IID_PPV_ARGS(capability.put())));
+            PROPVARIANT robustness;
+            memset(&robustness, 0, sizeof(robustness));
+            robustness.vt = VT_BSTR;
+            robustness.bstrVal = SysAllocString(L"3000");
+            capability->SetValue(MF_EME_ROBUSTNESS, robustness);
+            PropVariantClear(&robustness);
+            PROPVARIANT capabilities;
+            memset(&capabilities, 0, sizeof(capabilities));
+            capabilities.vt = VT_VECTOR | VT_VARIANT;
+            capabilities.capropvar.cElems = 1;
+            capabilities.capropvar.pElems = (PROPVARIANT*)CoTaskMemAlloc(sizeof(PROPVARIANT));
+            winrt::check_pointer(capabilities.capropvar.pElems);
+            memset(capabilities.capropvar.pElems, 0, sizeof(PROPVARIANT));
+            capabilities.capropvar.pElems[0].vt = VT_UNKNOWN;
+            capabilities.capropvar.pElems[0].punkVal = capability.detach();
+            cfg->SetValue(MF_EME_VIDEOCAPABILITIES, capabilities);
+            PropVariantClear(&capabilities);
+        }
         setUI4(MF_EME_DISTINCTIVEID, MF_MEDIAKEYS_REQUIREMENT_OPTIONAL);
         setUI4(MF_EME_PERSISTEDSTATE, MF_MEDIAKEYS_REQUIREMENT_OPTIONAL);
         // Both session types: the license session may be persistent-license (see EnsureKey), and a
@@ -723,7 +764,7 @@ static IMFContentDecryptionModule* CreateAndPrepareCdm(const wchar_t* keySystem,
         { PROPERTYKEY k = MF_CONTENTDECRYPTIONMODULE_STOREPATH; PROPVARIANT sp; InitPropVariantFromString(storePath.c_str(), &sp); cdmProps->SetValue(k, sp); PropVariantClear(&sp); }
         hr = cdmAccess->CreateContentDecryptionModule(cdmProps, &cdm);
         cdmProps->Release();
-        if (FAILED(hr) || !cdm) { LogLine("[cdm] CreateContentDecryptionModule failed hr=" + HrText(hr)); SurfaceSessionError(FAILED(hr) ? hr : E_FAIL); cdm = nullptr; break; }
+        if (FAILED(hr) || !cdm) { LogLine("[cdm] CreateContentDecryptionModule failed hr=" + HrText(hr)); cdm = nullptr; break; }
 
         // SetPMPHostApp is required before GenerateRequest / protected decode.
         IMFGetService* svc = nullptr;
@@ -750,6 +791,7 @@ static IMFContentDecryptionModule* CreateAndPrepareCdm(const wchar_t* keySystem,
                     {
                         LogLine("[cdm] SetPMPHostApp(desktop PMP host) failed hr=" + HrText(hrSet));
                         cdm->Release(); cdm = nullptr;
+                        hr = hrSet;
                     }
                 }
                 else
@@ -764,6 +806,7 @@ static IMFContentDecryptionModule* CreateAndPrepareCdm(const wchar_t* keySystem,
     if (cdmFactory) cdmFactory->Release();
     if (factory4) factory4->Release();
     if (baseFactory) baseFactory->Release();
+    error = cdm ? S_OK : FAILED(hr) ? hr : E_FAIL;
     return cdm;
 }
 
@@ -1342,26 +1385,48 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
     // Media without any encryption, such as a trailer that the app opens like its movies, plays without them: the decryptor of
     // Windows ends the process when it has no license session.
     winrt::com_ptr<MediaEngineProtectionManager> pm;
+    bool isHardwareDrm = false;
     if (licenseFormat)
     {
         DataStoreTurn dataStoreTurn;
         if (StopRequested()) { dxgiMgr->Release(); d3d->Release(); return false; }
-        // A license that the server marks as persistent stays in the store, and is for one scheme. Services often encrypt the same media
-        // with both schemes and one key: in the same store, PlayReady would find the license for the other scheme and refuse to decrypt.
-        const std::wstring storePath = dataFolder + (licenseFormat->scheme == cenc::EncryptionScheme::Cbcs ? L"\\PRStoreCbcs" : L"\\PRStore");
-        CreateDirectoryW(storePath.c_str(), nullptr);
-        g_emeCdm = CreateAndPrepareCdm(L"com.microsoft.playready.recommendation", storePath);
-        if (!g_emeCdm) { LogLine("[cdm] PlayReady CDM could not be created"); dxgiMgr->Release(); d3d->Release(); return false; }
-
         // The first encrypted Period can come after a clear one, such as an ad, and is not fetched yet: its key is requested now, so
         // that media without a license fails before the ad plays.
         // A key that is not usable without a reported error still gets its chance with the engine (its status can settle
         // late), but a rejected license, or a stop, ends the session here: publishing a surface would report the media as
         // playing over the error, and show nothing.
-        HRESULT licenseError = EnsureKey(*licenseFormat, true);
-        if (SUCCEEDED(licenseError) && haveAudio && audio.encryptedFormat) licenseError = EnsureKey(*audio.encryptedFormat, true);
-        if (SUCCEEDED(licenseError) && EnsureKeysOf(video, videoSamples) == FetchResult::NoLicense) licenseError = video.licenseError;
-        if (SUCCEEDED(licenseError) && EnsureKeysOf(audio, audioSamples) == FetchResult::NoLicense) licenseError = audio.licenseError;
+        const auto requestLicenses = [&](DrmKind drmKind) -> HRESULT
+        {
+            g_canHardwareDrmHelp.store(false);
+            g_wasLicenseServerAsked.store(false);
+            // A license that the server marks as persistent stays in the store, and is for one scheme. Services often encrypt the same media
+            // with both schemes and one key: in the same store, PlayReady would find the license for the other scheme and refuse to decrypt.
+            // The licenses for software and hardware DRM are bound to different devices.
+            const std::wstring storePath = dataFolder + (licenseFormat->scheme == cenc::EncryptionScheme::Cbcs ? L"\\PRStoreCbcs" : L"\\PRStore") +
+                                           (drmKind == DrmKind::Hardware ? L"Hardware" : L"");
+            CreateDirectoryW(storePath.c_str(), nullptr);
+            HRESULT error = S_OK;
+            g_emeCdm = CreateAndPrepareCdm(L"com.microsoft.playready.recommendation", storePath, drmKind, error);
+            if (!g_emeCdm) return error;
+            // With hardware DRM, the audio fails with kCertificateSecurityLevelTooLow when the license of the video came first
+            if (drmKind == DrmKind::Hardware && haveAudio && audio.encryptedFormat) error = EnsureKey(*audio.encryptedFormat, true);
+            if (SUCCEEDED(error)) error = EnsureKey(*licenseFormat, true);
+            if (SUCCEEDED(error) && haveAudio && audio.encryptedFormat) error = EnsureKey(*audio.encryptedFormat, true);
+            if (SUCCEEDED(error) && EnsureKeysOf(video, videoSamples) == FetchResult::NoLicense) error = video.licenseError;
+            if (SUCCEEDED(error) && EnsureKeysOf(audio, audioSamples) == FetchResult::NoLicense) error = audio.licenseError;
+            return error;
+        };
+        // Software first: it plays on every display and PC, and most services issue licenses for it
+        HRESULT licenseError = requestLicenses(DrmKind::Software);
+        if (FAILED(licenseError) && g_canHardwareDrmHelp.load() && !StopRequested())
+        {
+            LogLine("[cdm] no license for software DRM; trying hardware DRM");
+            ReleaseCdm();
+            licenseError = requestLicenses(DrmKind::Hardware);
+            isHardwareDrm = SUCCEEDED(licenseError);
+            // The app gets the refusal of the server, because nothing says that it was about hardware DRM
+            if (FAILED(licenseError) && !g_wasLicenseServerAsked.load()) licenseError = kHardwareDrmNotSupported;
+        }
         if (FAILED(licenseError)) SurfaceSessionError(licenseError);
         dataStoreTurn.End();
         if (StopRequested() || g_sessionFailed.load(std::memory_order_acquire))
@@ -1820,6 +1885,12 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
         winrt::com_ptr<IMFMediaEngineOPMInfo> outputProtection;
         engine->QueryInterface(IID_PPV_ARGS(outputProtection.put()));
         BOOL isConstricted = FALSE;
+        // With hardware DRM, Windows can accept every license and then never show a picture, without an error: seen with audio encrypted
+        // with cenc, also in Edge
+        constexpr auto kHardwareDrmStallTimeout = std::chrono::seconds(15);
+        uint32_t lastRenderedFrames = 0;
+        bool hasShownPicture = false;
+        auto lastProgress = std::chrono::steady_clock::now();
         // Until the player stops the session, or the session fails: an engine error after the first frame (a lost
         // device, an output protection failure), a rejected license renewal, or a segment the feeder could not get
         while (!StopRequested() && !g_sessionFailed.load(std::memory_order_acquire))
@@ -1870,7 +1941,22 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
             double durSec = engine->GetDuration();
             if (std::isfinite(durSec) && durSec > 0.0)
                 g_desktopDurationMs.store((int64_t)(durSec * 1000.0), std::memory_order_release);
-            g_desktopForwardBufferedMs.store(source->m_streams[0]->AheadDurationMs(), std::memory_order_release);
+            const int64_t aheadMs = source->m_streams[0]->AheadDurationMs();
+            g_desktopForwardBufferedMs.store(aheadMs, std::memory_order_release);
+
+            const uint32_t frames = g_desktopRenderedFrames.load(std::memory_order_acquire);
+            hasShownPicture = hasShownPicture || frames > 0;
+            // Later on, a slow download of the audio also stops the picture. The first segments of both tracks are here from the start, and
+            // media that never starts reads all of its audio.
+            const bool isAudioMissing = hasShownPicture && source->m_streams.size() > 1 && source->m_streams[1]->AheadDurationMs() <= 0;
+            const bool shouldProgress = g_desktopDesiredPlay.load(std::memory_order_acquire) != 0 && aheadMs > 0 && !isAudioMissing && !engine->IsEnded();
+            if (!isHardwareDrm || !shouldProgress || frames != lastRenderedFrames) lastProgress = std::chrono::steady_clock::now();
+            lastRenderedFrames = frames;
+            if (std::chrono::steady_clock::now() - lastProgress > kHardwareDrmStallTimeout)
+            {
+                LogLine("[playready] hardware DRM shows no picture");
+                SurfaceSessionError(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+            }
         }
     }
 

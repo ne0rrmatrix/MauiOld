@@ -165,6 +165,12 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 	[InlineData(0xC00D6D79, "a video of this size")]
 	[InlineData(0xC00D6D79, "0xC00D6D79")]
 	[InlineData(0xC00D5212, "HEVC Video Extensions")]
+	[InlineData(0xC00D3E8C, "10 bits per color")]
+	[InlineData(0x8004CD22, "HDCP")]
+	[InlineData(0x8004B8CE, "this PC does not support")]
+	[InlineData(0x8004B821, "the audio needs a key of its own")]
+	[InlineData(0x8004CD12, "Open the media again")]
+	[InlineData(0x800705B4, "does not play the media")]
 	[InlineData(0x8000FFFF, "0x8000FFFF")]
 	public void TheMessageOfAFailureSaysWhy(uint errorCode, string expected)
 	{
@@ -173,6 +179,20 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 
 		// Assert
 		Assert.Contains(expected, message, StringComparison.Ordinal);
+	}
+
+	[Theory]
+	[InlineData(0x80704005, "refused by the server")]
+	[InlineData(0x80004005, "refused by the server")]
+	[InlineData(0x8004B8CE, "refused by the server. If the license requires hardware DRM (SL3000): this PC does not support it.")]
+	[InlineData(0x800705B4, "Windows accepted the PlayReady license for hardware DRM (SL3000), but does not play the media. This is known to happen on some PCs when the audio is encrypted with cenc. (0x800705B4)")]
+	public void TheReasonOfTheLicenseServerIsShownWhenItFailedTheMedia(uint errorCode, string expected)
+	{
+		// Act
+		var message = PlayReadyMediaPlayer.GetErrorMessage(unchecked((int)errorCode), "refused by the server");
+
+		// Assert
+		Assert.Equal(expected, message);
 	}
 
 	[Theory]

@@ -6,6 +6,9 @@ sealed partial class PlaybackSession : IDisposable
 	// MF_E_TOPO_CODEC_NOT_FOUND
 	const int decoderMissing = unchecked((int)0xC00D5212);
 
+	// MSPR_E_HWDRM_NOT_SUPPORTED
+	const int hardwareDrmMissing = unchecked((int)0x8004B8CE);
+
 	readonly PlayReadyOpenRequest openRequest;
 	readonly IReadOnlyList<DashTrack> audioTracks;
 	readonly AdaptiveVideoQuality videoQuality;
@@ -150,6 +153,11 @@ sealed partial class PlaybackSession : IDisposable
 						throw new InconclusiveException("this PC has no HEVC decoder");
 					}
 
+					if (Proxy.Vector.NeedsHardwareDrm && snapshot.ErrorHr is hardwareDrmMissing)
+					{
+						throw new InconclusiveException("this PC has no hardware DRM");
+					}
+
 					throw new InvalidOperationException($"the session failed: 0x{snapshot.ErrorHr:X8} {Player.LastLicenseError}");
 				}
 
@@ -272,8 +280,13 @@ sealed partial class PlaybackSession : IDisposable
 	{
 		var fetched = Proxy.GetSegmentEvents().Where(e => e.Kind is SegmentEventKind.Done).ToList();
 		var lastVideoNumber = GetLastNumber(Video);
-		var lastAudioNumber = GetLastNumber(Audio);
 		AssertTrue(fetched.Any(e => e.Track is "video" && e.Number == lastVideoNumber), $"the last video segment ({lastVideoNumber}) was never fetched");
+		if (audioTracks.Count is 0)
+		{
+			return;
+		}
+
+		var lastAudioNumber = GetLastNumber(Audio);
 		AssertTrue(fetched.Any(e => e.Track is "audio" && e.Number == lastAudioNumber), $"the last audio segment ({lastAudioNumber}) was never fetched: the end of the media played without audio");
 	}
 

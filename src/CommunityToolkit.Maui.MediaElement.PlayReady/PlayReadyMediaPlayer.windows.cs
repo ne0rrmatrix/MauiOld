@@ -19,6 +19,9 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 	// MF_E_UNSUPPORTED_FORMAT: the native component cannot play what the media's initialization segment describes
 	const int mediaFormatNotSupported = unchecked((int)0xC00D3E98);
 
+	// MF_E_INVALID_FORMAT: with hardware DRM, what HEVC with 10 bits per color fails with
+	const int mediaFormatInvalid = unchecked((int)0xC00D3E8C);
+
 	// MF_E_TOPO_CODEC_NOT_FOUND
 	const int decoderMissing = unchecked((int)0xC00D5212);
 
@@ -48,6 +51,21 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 
 	// MF_E_TRANSFORM_STREAM_INVALID_RESOLUTION: the video has more pixels than the license allows to decode
 	const int resolutionNotAllowed = unchecked((int)0xC00D6D79);
+
+	// DRM_E_TEE_OUTPUT_PROTECTION_REQUIREMENTS_NOT_MET: the same with hardware DRM
+	const int hardwareOutputProtectionNotSupported = unchecked((int)0x8004CD22);
+
+	// MSPR_E_HWDRM_NOT_SUPPORTED: the server refused the license for software DRM, and this PC has no hardware DRM
+	const int hardwareDrmMissing = unchecked((int)0x8004B8CE);
+
+	// MSPR_E_CERTIFICATE_SECURITY_LEVEL_TOO_LOW: with hardware DRM, what audio whose license requires SL3000 fails with
+	const int securityLevelTooLow = unchecked((int)0x8004B821);
+
+	// DRM_E_TEE_INVALID_HWDRM_STATE
+	const int hardwareDrmReset = unchecked((int)0x8004CD12);
+
+	// HRESULT_FROM_WIN32(ERROR_TIMEOUT): the native component saw no picture of media that plays with hardware DRM
+	const int hardwareDrmStalled = unchecked((int)0x800705B4);
 
 	readonly PlayReadyOpenRequest openRequest;
 	readonly IReadOnlyList<DashTrack> audioTracks;
@@ -321,9 +339,18 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		return duration > TimeSpan.Zero && position > duration ? duration : position;
 	}
 
-	static bool IsOutputProtectionError(int errorCode) => errorCode is (>= firstOutputProtectionError and <= lastOutputProtectionError) or outputPolicyNotSupported;
+	static bool IsOutputProtectionError(int errorCode) => errorCode is (>= firstOutputProtectionError and <= lastOutputProtectionError) or outputPolicyNotSupported or hardwareOutputProtectionNotSupported;
 
 	static bool IsRestrictionOfALicense(int errorCode) => errorCode is resolutionNotAllowed or licenseInvalid || IsOutputProtectionError(errorCode);
+
+	/// <summary>The text for the app: why the license server refused the license, when that failed the media, or else what the error code means.</summary>
+	internal static string GetErrorMessage(int errorCode, string? licenseError) => (errorCode, licenseError) switch
+	{
+		(hardwareDrmMissing, string error) => $"{error.TrimEnd('.')}. If the license requires hardware DRM (SL3000): this PC does not support it.",
+		(licenseRejected or nativePlayerMissing, string error) => error,
+		// The server can have refused the license for a better quality long before, which does not fail the media
+		_ => GetErrorMessage(errorCode),
+	};
 
 	/// <summary>The text for the app, with the error code, which says exactly what Windows reported.</summary>
 	internal static string GetErrorMessage(int errorCode) => $"{DescribeError(errorCode)} (0x{unchecked((uint)errorCode):X8})";
@@ -332,12 +359,17 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 	{
 		mediaDownloadFailed => "A part of the media could not be downloaded.",
 		mediaFormatNotSupported => "The PlayReady player for Windows cannot play this media. It plays H.264 and HEVC video and AAC audio that are encrypted with cenc or cbcs.",
+		mediaFormatInvalid => "Windows does not accept the format of the media. HEVC video with 10 bits per color is known to fail with hardware DRM (SL3000) on some PCs.",
 		decoderMissing => "Windows has no decoder for the media. HEVC video needs the HEVC Video Extensions from the Microsoft Store.",
 		licenseRejected => "Windows did not accept the PlayReady license of the media.",
 		licenseMissing => "The license server gave no PlayReady license for one of the keys of the media.",
 		licenseExpired or licenseExpiredDuringPlayback => "The PlayReady license of the media has expired.",
-		licenseInvalid => "The PlayReady license of the media is not valid, or it requires a protection that the PlayReady software DRM of Windows does not support, such as HDCP type 1.",
+		licenseInvalid => "The PlayReady license of the media is not valid, or it requires a protection that Windows does not support, such as HDCP type 1.",
 		resolutionNotAllowed => "The PlayReady license of the media does not allow a video of this size, and the media has no smaller one.",
+		hardwareDrmMissing => "The PlayReady license of the media requires hardware DRM (SL3000), which this PC does not support.",
+		securityLevelTooLow => "The PlayReady license of the media requires a higher security level than Windows has for it. Hardware DRM (SL3000) protects only the video: the audio needs a key of its own, whose license allows software DRM (SL2000).",
+		hardwareDrmReset => "Windows reset the hardware DRM of the graphics device, for example because the PC slept. Open the media again.",
+		hardwareDrmStalled => "Windows accepted the PlayReady license for hardware DRM (SL3000), but does not play the media. This is known to happen on some PCs when the audio is encrypted with cenc.",
 		_ when IsOutputProtectionError(errorCode) => "The PlayReady license of the media does not allow it to play on this display, because Windows cannot protect the video on its way there. The display may not support HDCP, or it may be the display of a virtual machine or a remote session.",
 		_ => "The native PlayReady component failed. It writes its diagnostics to the debugger output.",
 	};
@@ -443,9 +475,7 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 
 			case PlayReadyNativeState.Error:
 				snapshotTimer.Stop();
-				// The server can have refused the license for a better quality long before, which does not fail the media
-				var licenseError = snapshot.ErrorHr is licenseRejected or nativePlayerMissing ? nativePlayer.LastLicenseError : null;
-				host.ReportMediaFailed(licenseError ?? GetErrorMessage(snapshot.ErrorHr));
+				host.ReportMediaFailed(GetErrorMessage(snapshot.ErrorHr, nativePlayer.LastLicenseError));
 				break;
 		}
 	}

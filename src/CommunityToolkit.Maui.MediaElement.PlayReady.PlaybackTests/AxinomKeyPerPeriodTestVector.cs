@@ -13,7 +13,9 @@ namespace CommunityToolkit.Maui.PlayReady.PlaybackTests;
 /// <param name="licenseConfiguration">The rights of the licenses, for example <c>persist:false</c>.</param>
 /// <param name="has288pVideo">Whether the media opens with a 288p video. Otherwise it only has the 720p one.</param>
 /// <param name="licenseConfigurationOf720p">The rights of the licenses for the 720p video, or <see langword="null"/> when the server has none.</param>
-sealed partial class AxinomKeyPerPeriodTestVector(string licenseConfiguration, bool has288pVideo, string? licenseConfigurationOf720p) : TestVector
+/// <param name="licenseConfigurationOfAudio">The rights of the licenses for the audio, or <see langword="null"/> for media without audio.</param>
+/// <param name="needsHardwareDrm">Whether the licenses are only for hardware DRM.</param>
+sealed partial class AxinomKeyPerPeriodTestVector(string licenseConfiguration, bool has288pVideo, string? licenseConfigurationOf720p, string? licenseConfigurationOfAudio, bool needsHardwareDrm = false) : TestVector
 {
 	const double videoSegmentSeconds = 4;
 	const double audioSegmentSeconds = 95_232 / 24_000d;
@@ -37,16 +39,18 @@ sealed partial class AxinomKeyPerPeriodTestVector(string licenseConfiguration, b
 
 	public override string Name => "Axinom with a key per Period";
 
+	public override bool NeedsHardwareDrm => needsHardwareDrm;
+
 	public override Uri ManifestUrl { get; } = new("https://media.axprod.net/TestVectors/v7-MultiDRM-MultiKey-MultiPeriod/Manifest_1080p.mpd");
 
 	public override Uri LicenseServerUrl { get; } = new("https://test.playready.microsoft.com/service/rightsmanager.asmx?cfg=" + string.Join(',', keys
-		.Select(k => (Key: k, Configuration: large.Contains(k.Representation) ? licenseConfigurationOf720p : licenseConfiguration))
+		.Select(k => (Key: k, Configuration: k.Representation is small ? licenseConfiguration : large.Contains(k.Representation) ? licenseConfigurationOf720p : licenseConfigurationOfAudio))
 		.Where(l => l.Configuration is not null)
 		.Select(l => $"(kid:{l.Key.KeyId},contentkey:{Uri.EscapeDataString(l.Key.ContentKey)},{l.Configuration})")));
 
 	public override byte[] ManifestOverride { get; } = Encoding.UTF8.GetBytes($"""
 		<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:cenc="urn:mpeg:cenc:2013" type="static">
-		  {string.Concat(Enumerable.Range(0, large.Length).Select(period => CreatePeriod(period, GetPeriodSeconds(has288pVideo), has288pVideo)))}
+		  {string.Concat(Enumerable.Range(0, large.Length).Select(period => CreatePeriod(period, GetPeriodSeconds(has288pVideo), has288pVideo, hasAudio: licenseConfigurationOfAudio is not null)))}
 		</MPD>
 		""");
 
@@ -68,12 +72,12 @@ sealed partial class AxinomKeyPerPeriodTestVector(string licenseConfiguration, b
 
 	static int GetPeriodSeconds(bool has288pVideo) => has288pVideo ? 40 : 12;
 
-	static string CreatePeriod(int index, int periodSeconds, bool has288pVideo) => $"""
+	static string CreatePeriod(int index, int periodSeconds, bool has288pVideo, bool hasAudio) => $"""
 		<Period duration="PT{periodSeconds}S">
 		  <BaseURL>{index}/</BaseURL>
 		  {(has288pVideo ? CreateSet(small, "video", """codecs="avc1.64001f" width="512" height="288" bandwidth="386437" """, 24, 96) : string.Empty)}
 		  {CreateSet(large[index], "video", """codecs="avc1.640032" width="1280" height="720" bandwidth="1941893" """, 24, 96)}
-		  {CreateSet(audio[index], "audio", """codecs="mp4a.40.29" bandwidth="131351" """, 24_000, 95_232)}
+		  {(hasAudio ? CreateSet(audio[index], "audio", """codecs="mp4a.40.29" bandwidth="131351" """, 24_000, 95_232) : string.Empty)}
 		</Period>
 		""";
 
