@@ -248,6 +248,16 @@ static void StoreSessionState(int state)
     if (!g_sessionFailed.load(std::memory_order_acquire)) g_desktopState.store(state, std::memory_order_release);
 }
 
+// The surface that the session published. This process owns the handle that Windows gave it.
+static HANDLE g_surfaceHandle = nullptr;
+
+static void CloseSurfaceHandle()
+{
+    g_desktopHandle.store(0, std::memory_order_release);
+    if (g_surfaceHandle) CloseHandle(g_surfaceHandle);
+    g_surfaceHandle = nullptr;
+}
+
 // Publishes the swap-chain surface: the managed side starts showing it as soon as the handle is non-zero, and reports the
 // media as opened, so the duration is published first.
 static void PublishSurface(uint64_t handle, int w, int h, int64_t durationMs)
@@ -522,16 +532,27 @@ static void FailLicenseRequest(LicenseRequest& request, HRESULT hr)
     if (!request.isAwaited.load() && !IsKeyUsable(request.keyId)) SurfaceSessionError(hr);
 }
 
-// Every exit of the playback session releases the sessions of its licenses
+// Never under g_licenseMx: closing raises KeyStatusChanged, which takes it
+static void CloseLicenseSession(const winrt::com_ptr<IMFContentDecryptionModuleSession>& session)
+{
+    if (!session) return;
+    const HRESULT hr = session->Close();
+    if (FAILED(hr)) LogLine("[cdm] the license session could not be closed, hr=" + HrText(hr));
+}
+
+// Every exit of the playback session closes the sessions of its licenses: the CDM can outlive it
 static void ReleaseLicenseSessions()
 {
     std::vector<std::shared_ptr<LicenseRequest>> requests;
-    std::vector<winrt::com_ptr<IMFContentDecryptionModuleSession>> sessions;   // released outside the lock
-    std::lock_guard<std::mutex> lock(g_licenseMx);
-    std::swap(requests, g_licenseRequests);
-    for (auto const& request : requests) sessions.push_back(std::exchange(request->session, nullptr));
-    g_usableKeys.clear();
-    g_refusedKeys.clear();
+    std::vector<winrt::com_ptr<IMFContentDecryptionModuleSession>> sessions;
+    {
+        std::lock_guard<std::mutex> lock(g_licenseMx);
+        std::swap(requests, g_licenseRequests);
+        for (auto const& request : requests) sessions.push_back(std::exchange(request->session, nullptr));
+        g_usableKeys.clear();
+        g_refusedKeys.clear();
+    }
+    for (auto const& session : sessions) CloseLicenseSession(session);
 }
 
 // The KeyMessage of a license session: hand the challenge to the managed license callback and Update() the session with the
@@ -647,13 +668,33 @@ struct CdmSessionCallbacks : public IMFContentDecryptionModuleSessionCallbacks
 // server and routes content-enabler requests to the CDM.
 static IMFContentDecryptionModule* g_emeCdm = nullptr;   // the CDM shared by the protection manager + the media engine
 
-// Releases the CDM, when the media needed one, with the licenses that it holds
-static void ReleaseCdm()
+// Windows does not end the protected process (mfpmp.exe) of a CDM that has requested a license before the app ends, also when the app has
+// released the CDM and everything made from it: every opening would leave one behind, with about 20 handles in the app. So the app
+// keeps one CDM for each license store. Never destroyed, because COM is gone when the statics of this DLL are.
+static auto& g_keptCdms = *new std::map<std::wstring, winrt::com_ptr<IMFContentDecryptionModule>>();
+
+static void KeepCdm(const std::wstring& storePath, IMFContentDecryptionModule* cdm)
+{
+    static const bool areWindowsServicesKept = []()
+    {
+        // The playback session that made the CDM shuts both down when it ends
+        CO_MTA_USAGE_COOKIE cookie;
+        return SUCCEEDED(CoIncrementMTAUsage(&cookie)) && SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_FULL));
+    }();
+    if (areWindowsServicesKept) g_keptCdms[storePath].copy_from(cdm);
+}
+
+// Ends the use of the CDM, when the media needed one, and the licenses that it holds. After a failure that can come from the CDM, such as
+// a reset of hardware DRM or the end of its protected process, the next media gets a new one.
+static void ReleaseCdm(bool canBeUsedAgain)
 {
     ReleaseLicenseSessions();
+    if (!canBeUsedAgain) std::erase_if(g_keptCdms, [](auto const& kept) { return kept.second.get() == g_emeCdm; });
     if (g_emeCdm) g_emeCdm->Release();
     g_emeCdm = nullptr;
 }
+
+static void ReleaseCdm() { ReleaseCdm(!g_sessionFailed.load(std::memory_order_acquire)); }
 
 // Missing from the Windows SDK (confirmed by Microsoft in microsoft/media-foundation#37), but required by the Win32
 // IMFPMPHost -> IMFPMPHostApp bridge (the same bridge Firefox and Chromium use).
@@ -1134,10 +1175,13 @@ static std::shared_ptr<LicenseRequest> RequestLicense(MF_MEDIAKEYSESSION_TYPE se
 
 static void ForgetLicenseRequest(const std::shared_ptr<LicenseRequest>& request)
 {
-    winrt::com_ptr<IMFContentDecryptionModuleSession> session;   // released outside the lock
-    std::lock_guard<std::mutex> lock(g_licenseMx);
-    session = std::exchange(request->session, nullptr);
-    g_licenseRequests.erase(std::remove(g_licenseRequests.begin(), g_licenseRequests.end(), request), g_licenseRequests.end());
+    winrt::com_ptr<IMFContentDecryptionModuleSession> session;
+    {
+        std::lock_guard<std::mutex> lock(g_licenseMx);
+        session = std::exchange(request->session, nullptr);
+        g_licenseRequests.erase(std::remove(g_licenseRequests.begin(), g_licenseRequests.end(), request), g_licenseRequests.end());
+    }
+    CloseLicenseSession(session);
 }
 
 // Requests the license for the key of `format`, unless the key is usable already. The engine cannot ask for it itself, because
@@ -1469,7 +1513,7 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
         // A key that is not usable without a reported error still gets its chance with the engine (its status can settle
         // late), but a rejected license, or a stop, ends the session here: publishing a surface would report the media as
         // playing over the error, and show nothing.
-        const auto requestLicenses = [&](DrmKind drmKind) -> HRESULT
+        const auto requestLicensesOnce = [&](DrmKind drmKind, bool& isKeptCdm) -> HRESULT
         {
             g_canHardwareDrmHelp.store(false);
             g_wasLicenseServerAsked.store(false);
@@ -1480,8 +1524,12 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
                                            (drmKind == DrmKind::Hardware ? L"Hardware" : L"");
             CreateDirectoryW(storePath.c_str(), nullptr);
             HRESULT error = S_OK;
-            g_emeCdm = CreateAndPrepareCdm(L"com.microsoft.playready.recommendation", storePath, drmKind, error);
+            const auto kept = g_keptCdms.find(storePath);
+            isKeptCdm = kept != g_keptCdms.end();
+            if (isKeptCdm) kept->second.copy_to(&g_emeCdm);
+            else g_emeCdm = CreateAndPrepareCdm(L"com.microsoft.playready.recommendation", storePath, drmKind, error);
             if (!g_emeCdm) return error;
+            if (!isKeptCdm) KeepCdm(storePath, g_emeCdm);
             retryWhileOpening([&]()
             {
                 error = S_OK;
@@ -1494,6 +1542,15 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
                 return error == kNoAnswerFromLicenseServer ? FetchResult::NoConnection : FAILED(error) ? FetchResult::NoLicense : FetchResult::Fetched;
             });
             return error;
+        };
+        const auto requestLicenses = [&](DrmKind drmKind) -> HRESULT
+        {
+            bool isKeptCdm = false;
+            const HRESULT error = requestLicensesOnce(drmKind, isKeptCdm);
+            if (SUCCEEDED(error) || !isKeptCdm || g_wasLicenseServerAsked.load() || StopRequested()) return error;
+            LogLine("[cdm] the CDM of the previous media does not work any more, hr=" + HrText(error) + "; making a new one");
+            ReleaseCdm(false);
+            return requestLicensesOnce(drmKind, isKeptCdm);
         };
         // Software first: it plays on every display and PC, and most services issue licenses for it
         HRESULT licenseError = requestLicenses(DrmKind::Software);
@@ -1510,7 +1567,9 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
         dataStoreTurn.End();
         if (StopRequested() || g_sessionFailed.load(std::memory_order_acquire))
         {
-            ReleaseCdm(); dxgiMgr->Release(); d3d->Release(); return false;
+            // The CDM works when it could ask the license server, also when that refused the license
+            ReleaseCdm(StopRequested() || g_wasLicenseServerAsked.load());
+            dxgiMgr->Release(); d3d->Release(); return false;
         }
 
         try { pm = winrt::make_self<MediaEngineProtectionManager>(g_emeCdm); }
@@ -1973,6 +2032,7 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
         std::stringstream hs; hs << "0x" << std::hex << (uint64_t)(uintptr_t)swHandle;
         LogLine("[playready] first frame: swap-chain handle " + hs.str() + " " + std::to_string(nvw) + "x" + std::to_string(nvh));
         double startDurSec = engine->GetDuration();
+        g_surfaceHandle = swHandle;
         PublishSurface((uint64_t)(uintptr_t)swHandle, (int)nvw, (int)nvh,
                        std::isfinite(startDurSec) && startDurSec > 0.0 ? (int64_t)(startDurSec * 1000.0) : 0);
         winrt::com_ptr<IMFMediaEngineOPMInfo> outputProtection;
@@ -2089,6 +2149,8 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
     if (feeder.joinable()) feeder.join();
 
     engine->Shutdown();
+    // The player of a session that failed by itself can still be about to show the surface; the next session closes it then
+    if (StopRequested()) CloseSurfaceHandle();
     ReleaseLicenseSessions();
     if (engineEx) engineEx->Release();
     if (prot) prot->Release();
@@ -2137,7 +2199,7 @@ extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyRunEx(const wchar_t* 
     g_desktopRateAppliedSeq.store(0, std::memory_order_release);
     g_desktopPlayAppliedSeq.store(0, std::memory_order_release);
     g_desktopErrorHr.store(0);
-    g_desktopHandle.store(0);
+    CloseSurfaceHandle();
     g_desktopWidth.store(0); g_desktopHeight.store(0);
     g_desktopPositionMs.store(0); g_desktopDurationMs.store(0);
     g_desktopBytesDownloaded.store(0); g_desktopDownloadElapsedMs.store(0); g_desktopForwardBufferedMs.store(0);
@@ -2198,6 +2260,8 @@ extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyRunEx(const wchar_t* 
     try { ok = RunCustomSourceAttempt(root); }
     catch (winrt::hresult_error const& e) { LogLine("[playready] failed hr=" + HrText(e.code().value)); SurfaceSessionError(e.code().value); }
     catch (std::exception const& e) { LogLine(std::string("[playready] failed: ") + e.what()); SurfaceSessionError(E_OUTOFMEMORY); }
+    // An exception skips it
+    ReleaseCdm();
 
     // The managed callback must not be invoked after this call returns (the managed context is freed then): no license
     // request starts from here on, and the ones in flight are waited for. The player cancels its request when it stops

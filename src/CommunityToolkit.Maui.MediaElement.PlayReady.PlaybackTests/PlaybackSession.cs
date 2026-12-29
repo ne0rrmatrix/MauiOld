@@ -91,6 +91,14 @@ sealed partial class PlaybackSession : IDisposable
 		Player = Open(openRequest with { AudioTrack = audioTracks[index], VideoTrackIndex = videoQuality.CurrentIndex });
 	}
 
+	/// <summary>Closes the media and opens it again from its start.</summary>
+	public void Reopen()
+	{
+		Player.Dispose();
+		videoQuality.ForgetRequest();
+		Player = Open(openRequest with { AudioTrack = audioTracks.FirstOrDefault() });
+	}
+
 	public static void AssertTrue(bool condition, string failureMessage)
 	{
 		if (!condition)

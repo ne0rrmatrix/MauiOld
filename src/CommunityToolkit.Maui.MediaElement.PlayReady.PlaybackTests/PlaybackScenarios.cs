@@ -58,6 +58,8 @@ static class PlaybackScenarios
 		new("longpast", "the whole media: a seek 15 s past its end is applied and the media ends", session => SeekAndPlayOn_IsAppliedAndTheMediaEnds(session, session.Duration + TimeSpan.FromSeconds(15))),
 		new("audiotrack", "another audio track, selected at 6 s, plays on from there", AnotherAudioTrack_PlaysOnFromTheSamePosition),
 		new("shortreplay", "media of 4 segments: Play at the end plays from the start again", PlayAtTheEnd_PlaysFromTheStartAgain, shortMediaSegmentCount),
+		new("reopen", "media that is opened again and again plays, and leaves almost nothing behind", MediaOpenedAgainAndAgain_LeavesAlmostNoHandlesBehind),
+		new("hardwarereopen", "video for hardware DRM only that is opened again and again plays, and leaves almost nothing behind", MediaOpenedAgainAndAgain_LeavesAlmostNoHandlesBehind) { Vector = CreateHardwareDrmVideo(has288pVideo: true) },
 		new("temporary", "a license that may not be stored plays 8 s", ProtectedMedia_GetsALicenseAndPlays) { Vector = new MicrosoftTestVector(unrestrictedLicense) },
 		new("persistent", "a license that may be stored plays 8 s", ProtectedMedia_GetsALicenseAndPlays) { Vector = new MicrosoftTestVector($"persist:true,sl:150,{allowUnknownOutputs}") },
 		new("qualityup", "on a fast connection the video becomes 1080p without standing still", FastConnection_PlaysTheBestQuality),
@@ -575,6 +577,45 @@ static class PlaybackScenarios
 		await session.WaitUntilAsync(s => s.State is (int)PlayReadyNativeState.Playing && s.PositionMs > position.TotalMilliseconds + 3_000, TimeSpan.FromSeconds(20), "it did not play on with the other audio track");
 		PlaybackSession.AssertTrue(session.Position < position + TimeSpan.FromSeconds(6), $"it did not play on from {position.TotalSeconds:F1} s, but is at {session.Position.TotalSeconds:F1} s");
 		PlaybackSession.AssertTrue(session.Proxy.LastRequestedAudioTrack != firstAudioTrack, $"the audio is still {firstAudioTrack}");
+	}
+
+	static async Task MediaOpenedAgainAndAgain_LeavesAlmostNoHandlesBehind(PlaybackSession session)
+	{
+		// Arrange: the first openings also load what Windows keeps for all later ones
+		const int warmUpCount = 3;
+		const int count = 7;
+
+		// Windows itself keeps about 1, and more than 20 when the protected process of the media stays
+		const int allowedHandlesPerOpening = 12;
+		await session.PlayFromStartAsync();
+		await OpenAgainAsync(warmUpCount);
+		var handleCountBefore = CountHandles();
+
+		// Act
+		await OpenAgainAsync(count);
+
+		// Assert
+		var handlesPerOpening = (CountHandles() - handleCountBefore) / (double)count;
+		Console.WriteLine($"  each opening left {handlesPerOpening:F1} handles behind");
+		PlaybackSession.AssertTrue(handlesPerOpening <= allowedHandlesPerOpening, $"each opening left {handlesPerOpening:F1} handles behind");
+
+		async Task OpenAgainAsync(int times)
+		{
+			for (var i = 0; i < times; i++)
+			{
+				session.Reopen();
+				await session.PlayFromStartAsync();
+				await session.WaitForPositionAsync(500, "playback never reached 0.5 s");
+			}
+		}
+
+		static int CountHandles()
+		{
+			GC.Collect();
+			GC.WaitForPendingFinalizers();
+			using var process = Process.GetCurrentProcess();
+			return process.HandleCount;
+		}
 	}
 
 	static async Task StopThenPlay_PlaysFromTheStart(PlaybackSession session)
