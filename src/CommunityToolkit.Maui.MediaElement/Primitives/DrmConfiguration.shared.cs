@@ -12,7 +12,7 @@ namespace CommunityToolkit.Maui.Core;
 /// to enable DRM-protected playback on all supported platforms:</para>
 /// <list type="bullet">
 /// <item><description><b>Windows:</b> PlayReady, with the CommunityToolkit.Maui.MediaElement.PlayReady package. It plays MPEG-DASH with
-/// H.264 and AAC encrypted with <c>cenc</c>, with the limits that the package's ReadMe lists, and needs <see cref="LicenseServerUrl"/>.</description></item>
+/// H.264 or HEVC video and AAC audio encrypted with <c>cenc</c> or <c>cbcs</c>, with the limits that the package's ReadMe lists, and needs <see cref="LicenseServerUrl"/>.</description></item>
 /// <item><description><b>Android:</b> Widevine, and PlayReady on devices that support it (most phones support only Widevine), through
 /// ExoPlayer: DASH and HLS. Without <see cref="LicenseServerUrl"/> the license server that the content names is used.
 /// Video that needs a secure decoder (Widevine L1) is only shown in a SurfaceView: set MediaElement.AndroidViewType to
