@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using CommunityToolkit.Maui.Core;
 using CommunityToolkit.Maui.PlayReady;
 using CommunityToolkit.Maui.PlayReady.PlaybackTests;
@@ -5,6 +6,23 @@ using CommunityToolkit.Maui.Views;
 using Visibility = Microsoft.UI.Xaml.Visibility;
 
 namespace CommunityToolkit.Maui.DeviceTests;
+
+// Only holds its player weakly, so that a test can see whether anything else still holds it
+sealed class WeaklyReferencingPlayReadyPlayerFactory : IProtectedMediaPlayerFactory
+{
+	readonly PlayReadyMediaPlayerFactory factory = new();
+
+	public WeakReference? Player { get; private set; }
+
+	public bool CanPlay(DrmScheme scheme) => factory.CanPlay(scheme);
+
+	public async Task<IProtectedMediaPlayer> CreateAsync(ProtectedMediaRequest request, IProtectedMediaPlayerHost host, CancellationToken token)
+	{
+		var player = await factory.CreateAsync(request, host, token);
+		Player = new WeakReference(player);
+		return player;
+	}
+}
 
 // Plays Axinom's public PlayReady test media in a MediaElement with the CommunityToolkit.Maui.MediaElement.PlayReady package and a license from
 // Axinom's test server, so it needs the network.
@@ -59,12 +77,19 @@ public class PlayReadyPlaybackWindowsTests : WinMediaTestBase
 		};
 	}
 
-	async Task RunInThePageAsync(MediaElement view, Func<Task> body)
+	async Task RunInThePageAsync(MediaElement view, Func<Task> body, IProtectedMediaPlayerFactory? factory = null)
 	{
 		SetupBuilder(builder =>
 		{
 			builder.ConfigureMauiHandlers(handlers => handlers.AddHandler<MediaElement, WinMediaHandler>());
-			builder.UseMauiCommunityToolkitMediaElementPlayReady();
+			if (factory is null)
+			{
+				builder.UseMauiCommunityToolkitMediaElementPlayReady();
+			}
+			else
+			{
+				builder.Services.AddSingleton(factory);
+			}
 		});
 		await RequireMediaPlayerAsync();
 		await RequireTestServersAsync();
@@ -320,5 +345,38 @@ public class PlayReadyPlaybackWindowsTests : WinMediaTestBase
 			Assert.Empty(failures.Select(f => f.ErrorMessage));
 			Assert.Equal(MediaElementState.Playing, view.CurrentState);
 		});
+	}
+
+	[Fact]
+	public async Task ThePlayerAndItsViewAreCollectedOnceTheSourceOfTheMediaElementIsReplaced()
+	{
+		// Arrange
+		var factory = new WeaklyReferencingPlayReadyPlayerFactory();
+		var view = NewMediaElement(view =>
+		{
+			view.ShouldAutoPlay = true;
+			view.ShouldMute = true;
+		});
+		var failures = RecordFailures(view);
+
+		await RunInThePageAsync(view, async () =>
+		{
+			view.Source = NewTestSource();
+			await WaitUntilOnUiAsync(() => view.Position > TimeSpan.FromSeconds(1) || failures.Any(), "The protected media never played 1 s.", openTimeoutMilliseconds);
+			Assert.Empty(failures.Select(f => f.ErrorMessage));
+			var videoViewReference = Assert.IsType<WeakReference>(FindVideoView(view));
+
+			// Act
+			view.Source = null;
+			await WaitUntilOnUiAsync(() => FindVideoView(view) is null, "The view of the protected media was never removed.");
+
+			// Assert
+			await AssertionExtensions.WaitForGC(Assert.IsType<WeakReference>(factory.Player), videoViewReference);
+		}, factory);
+
+		// Not inlined, so that no local of the test keeps the view alive
+		[MethodImpl(MethodImplOptions.NoInlining)]
+		static WeakReference? FindVideoView(MediaElement view) =>
+			((WinMediaHandler?)view.Handler)?.MauiView.Children.OfType<PlayReadyVideoView>().FirstOrDefault() is PlayReadyVideoView videoView ? new WeakReference(videoView) : null;
 	}
 }
