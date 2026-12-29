@@ -38,6 +38,7 @@
 #include <cstdio>
 #include <atomic>
 #include <mutex>
+#include <optional>
 #include <new>          // placement-new for the never-destroyed session HttpClient
 #include <functional>   // the feeder's cancel predicate (a seek or shutdown must not wait out an in-flight segment GET)
 #include <algorithm>
@@ -432,6 +433,7 @@ static KeyId ToKeyId(const uint8_t bigEndian[16])
 struct LicenseRequest
 {
     KeyId keyId{};
+    bool isPersistent = false;
     winrt::com_ptr<IMFContentDecryptionModuleSession> session;   // under g_licenseMx
     std::atomic<HRESULT> error{ S_OK };
     // Set while the other session type can still be tried: a type error then sets isTypeRejected instead of failing the request
@@ -535,26 +537,72 @@ static void FailLicenseRequest(LicenseRequest& request, HRESULT hr)
 }
 
 // Never under g_licenseMx: closing raises KeyStatusChanged, which takes it
-static void CloseLicenseSession(const winrt::com_ptr<IMFContentDecryptionModuleSession>& session)
+static void CloseLicenseSession(const winrt::com_ptr<IMFContentDecryptionModuleSession>& session, bool isPersistent)
 {
     if (!session) return;
+    if (isPersistent)
+    {
+        // The player requests a new license each time, so a stored one is never used again. Windows searches all that are stored for each
+        // new key: with about a thousand, the media stood still for a second at every key change.
+        const HRESULT removed = session->Remove();
+        if (FAILED(removed)) LogLine("[cdm] the stored license could not be removed, hr=" + HrText(removed));
+    }
     const HRESULT hr = session->Close();
     if (FAILED(hr)) LogLine("[cdm] the license session could not be closed, hr=" + HrText(hr));
 }
+
+// PlayReady keeps its data in one store per folder. Processes that open it at the same moment fail in turn: the CDM is not
+// created, the license is not requested, or it is not stored. So they take turns from there until the key is usable, which
+// takes about a second. A process that does not get its turn goes on without it: most likely it works.
+struct DataStoreTurn
+{
+    HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Local\\CommunityToolkit.Maui.MediaElement.PlayReady.DataStore");
+    bool isOwned = false;
+    explicit DataStoreTurn(std::chrono::seconds timeout = std::chrono::seconds(20), bool canStopEndTheWait = true)
+    {
+        constexpr DWORD kPollMs = 50;
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (mutex && !isOwned && !(canStopEndTheWait && StopRequested()) && std::chrono::steady_clock::now() < deadline)
+        {
+            // Abandoned: the process that had its turn has ended, and its turn with it
+            const DWORD result = WaitForSingleObject(mutex, kPollMs);
+            isOwned = result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
+            if (result == WAIT_FAILED) break;
+        }
+    }
+    void End()
+    {
+        if (isOwned) ReleaseMutex(mutex);
+        isOwned = false;
+        if (mutex) CloseHandle(mutex);
+        mutex = nullptr;
+    }
+    ~DataStoreTurn() { End(); }
+    DataStoreTurn(const DataStoreTurn&) = delete;
+    DataStoreTurn& operator=(const DataStoreTurn&) = delete;
+};
 
 // Every exit of the playback session closes the sessions of its licenses: the CDM can outlive it
 static void ReleaseLicenseSessions()
 {
     std::vector<std::shared_ptr<LicenseRequest>> requests;
     std::vector<winrt::com_ptr<IMFContentDecryptionModuleSession>> sessions;
+    bool hasStoredLicenses = false;
     {
         std::lock_guard<std::mutex> lock(g_licenseMx);
         std::swap(requests, g_licenseRequests);
-        for (auto const& request : requests) sessions.push_back(std::exchange(request->session, nullptr));
+        for (auto const& request : requests)
+        {
+            sessions.push_back(std::exchange(request->session, nullptr));
+            hasStoredLicenses = hasStoredLicenses || request->isPersistent;
+        }
         g_usableKeys.clear();
         g_refusedKeys.clear();
     }
-    for (auto const& session : sessions) CloseLicenseSession(session);
+    // Removing a license changes the data store. Stopping must not wait long for the other apps.
+    std::optional<DataStoreTurn> dataStoreTurn;
+    if (hasStoredLicenses) dataStoreTurn.emplace(std::chrono::seconds(2), false);
+    for (size_t i = 0; i < sessions.size(); i++) CloseLicenseSession(sessions[i], requests[i]->isPersistent);
 }
 
 // The KeyMessage of a license session: hand the challenge to the managed license callback and Update() the session with the
@@ -684,6 +732,38 @@ static void KeepCdm(const std::wstring& storePath, IMFContentDecryptionModule* c
         return SUCCEEDED(CoIncrementMTAUsage(&cookie)) && SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_FULL));
     }();
     if (areWindowsServicesKept) g_keptCdms[storePath].copy_from(cdm);
+}
+
+struct FileSearchTraits
+{
+    using type = HANDLE;
+    static void close(type value) noexcept { FindClose(value); }
+    static type invalid() noexcept { return INVALID_HANDLE_VALUE; }
+};
+
+// An app that ends during playback leaves its stored licenses behind. They are deleted when an app uses the store for the first time and no
+// other app has it open: each app keeps a file in it open, which Windows closes with the app, also after a crash.
+static void DeleteLeftoverLicenses(const std::wstring& storePath, bool isOurTurn)
+{
+    static auto& locks = *new std::map<std::wstring, winrt::file_handle>();
+    if (locks.contains(storePath)) return;
+    const std::wstring lockPath = storePath + L"\\in-use.lock";
+    const auto open = [&](DWORD shareMode)
+    {
+        return winrt::file_handle(CreateFileW(lockPath.c_str(), GENERIC_READ, shareMode, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+    };
+    if (const auto onlyUser = isOurTurn ? open(0) : winrt::file_handle())
+    {
+        // Software DRM keeps the licenses in mspr.hds, hardware DRM in a file whose name starts with an ID
+        WIN32_FIND_DATAW file;
+        winrt::handle_type<FileSearchTraits> search(FindFirstFileW((storePath + L"\\*.hds").c_str(), &file));
+        for (BOOL isFound = search ? TRUE : FALSE; isFound; isFound = FindNextFileW(search.get(), &file))
+        {
+            if (!DeleteFileW((storePath + L"\\" + file.cFileName).c_str()))
+                LogLine("[cdm] the old licenses could not be deleted, hr=" + HrText(HRESULT_FROM_WIN32(GetLastError())));
+        }
+    }
+    if (auto lock = open(FILE_SHARE_READ)) locks.emplace(storePath, std::move(lock));
 }
 
 // Ends the use of the CDM, when the media needed one, and the licenses that it holds. After a failure that can come from the CDM, such as
@@ -1098,37 +1178,6 @@ struct CustomSourceEngineExtension : public IMFMediaEngineExtension
 // ════════════════════════════════════════════════════════════════════════════════════════════════════════════════
 #include "CencMediaSource.h"
 
-// PlayReady keeps its data in one store per folder. Processes that open it at the same moment fail in turn: the CDM is not
-// created, the license is not requested, or it is not stored. So they take turns from there until the key is usable, which
-// takes about a second. A process that does not get its turn goes on without it: most likely it works.
-struct DataStoreTurn
-{
-    HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Local\\CommunityToolkit.Maui.MediaElement.PlayReady.DataStore");
-    bool isOwned = false;
-    DataStoreTurn()
-    {
-        constexpr DWORD kPollMs = 50;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-        while (mutex && !isOwned && !StopRequested() && std::chrono::steady_clock::now() < deadline)
-        {
-            // Abandoned: the process that had its turn has ended, and its turn with it
-            const DWORD result = WaitForSingleObject(mutex, kPollMs);
-            isOwned = result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
-            if (result == WAIT_FAILED) break;
-        }
-    }
-    void End()
-    {
-        if (isOwned) ReleaseMutex(mutex);
-        isOwned = false;
-        if (mutex) CloseHandle(mutex);
-        mutex = nullptr;
-    }
-    ~DataStoreTurn() { End(); }
-    DataStoreTurn(const DataStoreTurn&) = delete;
-    DataStoreTurn& operator=(const DataStoreTurn&) = delete;
-};
-
 // Requests a license in a session of `sessionType` and waits until its key is usable, the license is rejected or the playback
 // session stops.
 static std::shared_ptr<LicenseRequest> RequestLicense(MF_MEDIAKEYSESSION_TYPE sessionType, bool canTryOtherType, const KeyId& keyId,
@@ -1136,6 +1185,7 @@ static std::shared_ptr<LicenseRequest> RequestLicense(MF_MEDIAKEYSESSION_TYPE se
 {
     auto request = std::make_shared<LicenseRequest>();
     request->keyId = keyId;
+    request->isPersistent = sessionType == MF_MEDIAKEYSESSION_TYPE_PERSISTENT_LICENSE;
     request->canTryOtherType.store(canTryOtherType);
     winrt::com_ptr<IMFContentDecryptionModuleSessionCallbacks> callbacks;
     callbacks.attach(new CdmSessionCallbacks(request));
@@ -1183,7 +1233,7 @@ static void ForgetLicenseRequest(const std::shared_ptr<LicenseRequest>& request)
         session = std::exchange(request->session, nullptr);
         g_licenseRequests.erase(std::remove(g_licenseRequests.begin(), g_licenseRequests.end(), request), g_licenseRequests.end());
     }
-    CloseLicenseSession(session);
+    CloseLicenseSession(session, request->isPersistent);
 }
 
 // Requests the license for the key of `format`, unless the key is usable already. The engine cannot ask for it itself, because
@@ -1529,7 +1579,11 @@ static bool RunCustomSourceAttempt(const std::wstring& dataFolder)
             const auto kept = g_keptCdms.find(storePath);
             isKeptCdm = kept != g_keptCdms.end();
             if (isKeptCdm) kept->second.copy_to(&g_emeCdm);
-            else g_emeCdm = CreateAndPrepareCdm(L"com.microsoft.playready.recommendation", storePath, drmKind, error);
+            else
+            {
+                DeleteLeftoverLicenses(storePath, dataStoreTurn.isOwned);
+                g_emeCdm = CreateAndPrepareCdm(L"com.microsoft.playready.recommendation", storePath, drmKind, error);
+            }
             if (!g_emeCdm) return error;
             if (!isKeptCdm) KeepCdm(storePath, g_emeCdm);
             retryWhileOpening([&]()

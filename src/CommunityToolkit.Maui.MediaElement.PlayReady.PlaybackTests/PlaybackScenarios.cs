@@ -16,6 +16,9 @@ sealed record PlaybackScenario(string Name, string Description, Func<PlaybackSes
 
 	/// <summary>Whether the license requests go through the proxy, so that a <see cref="SegmentProxy.Fault"/> reaches them.</summary>
 	public bool IsLicenseServerBehindProxy { get; init; }
+
+	/// <summary>Whether it keeps its licenses in a folder that no other scenario uses, so that it can count them.</summary>
+	public bool HasOwnLicenseStore { get; init; }
 }
 
 static class PlaybackScenarios
@@ -30,6 +33,10 @@ static class PlaybackScenarios
 	const string unrestrictedLicense = $"persist:false,sl:150,{allowUnknownOutputs}";
 
 	const string hardwareLicense = $"persist:false,sl:3000,{allowUnknownOutputs}";
+
+	const string storedLicense = $"persist:true,sl:150,{allowUnknownOutputs}";
+
+	const string storedLicenseScenarioName = "persistent";
 
 	const string cbcsScenarioName = "cbcs";
 
@@ -62,7 +69,9 @@ static class PlaybackScenarios
 		new("reopen", "media that is opened again and again plays, and leaves almost nothing behind", MediaOpenedAgainAndAgain_LeavesAlmostNoHandlesBehind),
 		new("hardwarereopen", "video for hardware DRM only that is opened again and again plays, and leaves almost nothing behind", MediaOpenedAgainAndAgain_LeavesAlmostNoHandlesBehind) { Vector = CreateHardwareDrmVideo(has288pVideo: true) },
 		new("temporary", "a license that may not be stored plays 8 s", ProtectedMedia_GetsALicenseAndPlays) { Vector = new MicrosoftTestVector(unrestrictedLicense) },
-		new("persistent", "a license that may be stored plays 8 s", ProtectedMedia_GetsALicenseAndPlays) { Vector = new MicrosoftTestVector($"persist:true,sl:150,{allowUnknownOutputs}") },
+		new(storedLicenseScenarioName, "a license that may be stored plays 8 s", ProtectedMedia_GetsALicenseAndPlays) { Vector = new MicrosoftTestVector(storedLicense) },
+		new("storedreopen", "media whose license may be stored leaves no license behind when it closes", MediaWithAStoredLicense_LeavesNoLicenseBehindWhenItCloses) { Vector = new MicrosoftTestVector(storedLicense), HasOwnLicenseStore = true },
+		new("storedleft", "licenses that a process left behind, because it ended during playback, are deleted by the next one", LicensesLeftByAnotherProcess_AreDeletedByTheNextOne) { Vector = new MicrosoftTestVector(storedLicense) },
 		new("qualityup", "on a fast connection the video becomes 1080p without standing still", FastConnection_PlaysTheBestQuality),
 		new("qualityseek", "after the video became 1080p, a seek to 10 min plays on from there without standing still", SeekAfterTheQualityChanged_PlaysOnFromThere),
 		new("qualitydown", "when the connection becomes slow, 1080p video becomes small enough to play on without standing still", ConnectionThatBecomesSlow_PlaysALowerQuality) { OpensBestQuality = true },
@@ -665,6 +674,57 @@ static class PlaybackScenarios
 			GC.WaitForPendingFinalizers();
 			using var process = Process.GetCurrentProcess();
 			return process.HandleCount;
+		}
+	}
+
+	static async Task MediaWithAStoredLicense_LeavesNoLicenseBehindWhenItCloses(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+		var countOfOneOpening = LicenseStore.CountLicenses(PlaybackSession.DataFolder);
+		PlaybackSession.AssertTrue(countOfOneOpening > 0, "the license was not stored");
+
+		// Act
+		for (var i = 0; i < 4; i++)
+		{
+			session.Reopen();
+			await session.PlayFromStartAsync();
+		}
+
+		// Assert
+		var count = LicenseStore.CountLicenses(PlaybackSession.DataFolder);
+		Console.WriteLine($"  licenses stored by one opening: {countOfOneOpening}, after 5 openings: {count}");
+		PlaybackSession.AssertTrue(count <= countOfOneOpening, $"5 openings left {count} licenses in the store, and one stores {countOfOneOpening}");
+	}
+
+	static async Task LicensesLeftByAnotherProcess_AreDeletedByTheNextOne(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+		var folder = LicenseStore.CreateFolderPath();
+		var countOfOneProcess = await PlayInAnotherProcessAsync();
+		if (countOfOneProcess is 0)
+		{
+			throw new InconclusiveException("the other process left no license behind");
+		}
+
+		// Act
+		var count = await PlayInAnotherProcessAsync();
+
+		// Assert
+		Console.WriteLine($"  licenses left by one process: {countOfOneProcess}, by two after each other: {count}");
+		LicenseStore.TryDeleteFolder(folder);
+		PlaybackSession.AssertTrue(count <= countOfOneProcess, $"two processes left {count} licenses in the store, and one leaves {countOfOneProcess}");
+
+		async Task<int> PlayInAnotherProcessAsync()
+		{
+			var startInfo = new ProcessStartInfo(Environment.ProcessPath ?? throw new InvalidOperationException("The test process has no path."), storedLicenseScenarioName);
+			startInfo.Environment[LicenseStore.FolderVariable] = folder;
+			using var process = Process.Start(startInfo) ?? throw new InvalidOperationException("The other process did not start.");
+			await process.WaitForExitAsync();
+			PlaybackSession.AssertTrue(process.ExitCode is (int)ScenarioExitCode.Passed, "the other process failed");
+			await LicenseStore.WaitUntilClosedAsync(folder);
+			return LicenseStore.CountLicenses(folder);
 		}
 	}
 

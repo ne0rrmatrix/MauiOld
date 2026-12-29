@@ -124,6 +124,12 @@ static class Program
 	static async Task<ScenarioExitCode> RunScenarioAsync(PlaybackScenario scenario)
 	{
 		Console.WriteLine($"== {scenario.Name}: {scenario.Description}");
+		if (scenario.HasOwnLicenseStore)
+		{
+			LicenseStore.DeleteOldFolders();
+			PlaybackSession.DataFolder = LicenseStore.CreateFolderPath();
+		}
+
 		await using var proxy = new SegmentProxy(scenario.Vector);
 		using var session = await PlaybackSession.OpenAsync(proxy, scenario.SegmentLimit, scenario.OpensBestQuality, scenario.IsLicenseServerBehindProxy);
 		try

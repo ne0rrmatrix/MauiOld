@@ -23,6 +23,11 @@ sealed partial class PlaybackSession : IDisposable
 		Duration = duration;
 	}
 
+	/// <summary>Where the players of this process keep their PlayReady data. Not the folder of the apps on this computer: their licenses must
+	/// not decide a test, and a test must not change them.</summary>
+	public static string DataFolder { get; set; } =
+		Environment.GetEnvironmentVariable(LicenseStore.FolderVariable) ?? Path.Combine(AppContext.BaseDirectory, "PlayReadyData");
+
 	public SegmentProxy Proxy { get; }
 
 	public PlayReadyNativePlayer Player { get; private set; }
@@ -77,8 +82,7 @@ sealed partial class PlaybackSession : IDisposable
 
 	static PlayReadyNativePlayer Open(PlayReadyOpenRequest openRequest)
 	{
-		// Not the folder of the apps on this computer: their licenses must not decide a test, and a test must not change them
-		var player = new PlayReadyNativePlayer(Path.Combine(AppContext.BaseDirectory, "PlayReadyData"));
+		var player = new PlayReadyNativePlayer(DataFolder);
 		player.Start(openRequest);
 		return player;
 	}
