@@ -1423,7 +1423,7 @@ struct CencMediaStream : winrt::implements<CencMediaStream, IMFMediaStream>
 // ════════════════════════════════════════════════════════════════════════════════════════════════════════════════
 //  Custom IMFMediaSource — a video stream and an optional audio stream of demuxed encrypted samples.
 // ════════════════════════════════════════════════════════════════════════════════════════════════════════════════
-struct CencMediaSource : winrt::implements<CencMediaSource, IMFMediaSource, IMFTrustedInput>
+struct CencMediaSource : winrt::implements<CencMediaSource, IMFMediaSource, IMFTrustedInput, IMFGetService, IMFRateSupport, IMFRateControl>
 {
     winrt::com_ptr<IMFMediaEventQueue> m_queue;
     winrt::com_ptr<IMFPresentationDescriptor> m_pd;
@@ -1440,6 +1440,7 @@ struct CencMediaSource : winrt::implements<CencMediaSource, IMFMediaSource, IMFT
     std::set<DWORD> m_announcedStreams;   // MENewStream is sent once per stream; later Starts send MEUpdatedStream
     std::set<DWORD> m_endedStreams;       // MEEndOfPresentation waits for ALL streams (see NotifyStreamEnded)
     bool m_started = false, m_paused = false, m_shutdown = false;
+    float m_rate = 1;
     std::mutex m_mx;
 
     CencMediaSource() { winrt::check_hresult(MFCreateEventQueue(m_queue.put())); }
@@ -1578,6 +1579,61 @@ struct CencMediaSource : winrt::implements<CencMediaSource, IMFMediaSource, IMFT
         for (auto const& s : streams) if (s) s->Shutdown();
         std::lock_guard<std::mutex> g(m_mx);
         if (m_queue) m_queue->Shutdown();
+        return S_OK;
+    }
+
+    // IMFGetService. Windows asks for the rate interfaces here. Without them it plays at the normal speed, whatever rate the engine
+    // is given, and reports no error.
+    IFACEMETHODIMP GetService(REFGUID service, REFIID riid, void** value) noexcept override
+    {
+        if (!value) return E_POINTER;
+        *value = nullptr;
+        return service == MF_RATE_CONTROL_SERVICE ? QueryInterface(riid, value) : MF_E_UNSUPPORTED_SERVICE;
+    }
+
+    // IMFRateSupport. The source delivers samples as fast as they are requested, so the rate only has to be one that the feeder can
+    // keep up with. The slowest is 0: that is how Windows shows the frame of a seek while the media is paused.
+    static constexpr float kFastestRate = 8;
+    IFACEMETHODIMP GetSlowestRate(MFRATE_DIRECTION direction, BOOL, float* rate) noexcept override
+    {
+        if (!rate) return E_POINTER;
+        *rate = 0;
+        return direction == MFRATE_REVERSE ? MF_E_REVERSE_UNSUPPORTED : S_OK;
+    }
+    IFACEMETHODIMP GetFastestRate(MFRATE_DIRECTION direction, BOOL, float* rate) noexcept override
+    {
+        if (!rate) return E_POINTER;
+        *rate = direction == MFRATE_REVERSE ? 0 : kFastestRate;
+        return direction == MFRATE_REVERSE ? MF_E_REVERSE_UNSUPPORTED : S_OK;
+    }
+    IFACEMETHODIMP IsRateSupported(BOOL isThinned, float rate, float* nearestRate) noexcept override
+    {
+        const float nearest = (std::clamp)(rate, 0.0f, kFastestRate);
+        if (nearestRate) *nearestRate = nearest;
+        if (rate < 0) return MF_E_REVERSE_UNSUPPORTED;
+        if (isThinned) return MF_E_THINNING_UNSUPPORTED;
+        return nearest == rate ? S_OK : MF_E_UNSUPPORTED_RATE;
+    }
+
+    // IMFRateControl
+    IFACEMETHODIMP SetRate(BOOL isThinned, float rate) noexcept override
+    {
+        const HRESULT hr = IsRateSupported(isThinned, rate, nullptr);
+        if (FAILED(hr)) return hr;
+        std::lock_guard<std::mutex> g(m_mx);
+        if (m_shutdown) return MF_E_SHUTDOWN;
+        m_rate = rate;
+        PROPVARIANT value; PropVariantInit(&value);
+        value.vt = VT_R4;
+        value.fltVal = rate;
+        return m_queue->QueueEventParamVar(MESourceRateChanged, GUID_NULL, S_OK, &value);
+    }
+    IFACEMETHODIMP GetRate(BOOL* isThinned, float* rate) noexcept override
+    {
+        std::lock_guard<std::mutex> g(m_mx);
+        if (m_shutdown) return MF_E_SHUTDOWN;
+        if (isThinned) *isThinned = FALSE;
+        if (rate) *rate = m_rate;
         return S_OK;
     }
 

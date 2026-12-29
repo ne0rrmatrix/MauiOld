@@ -58,6 +58,7 @@ static class PlaybackScenarios
 		new("longpast", "the whole media: a seek 15 s past its end is applied and the media ends", session => SeekAndPlayOn_IsAppliedAndTheMediaEnds(session, session.Duration + TimeSpan.FromSeconds(15))),
 		new("audiotrack", "another audio track, selected at 6 s, plays on from there", AnotherAudioTrack_PlaysOnFromTheSamePosition),
 		new("shortreplay", "media of 4 segments: Play at the end plays from the start again", PlayAtTheEnd_PlaysFromTheStartAgain, shortMediaSegmentCount),
+		new("speed", "media plays at the speed it is given, also after a seek and a pause", Speed_IsTheSpeedOfTheMediaAlsoAfterASeekAndAPause),
 		new("reopen", "media that is opened again and again plays, and leaves almost nothing behind", MediaOpenedAgainAndAgain_LeavesAlmostNoHandlesBehind),
 		new("hardwarereopen", "video for hardware DRM only that is opened again and again plays, and leaves almost nothing behind", MediaOpenedAgainAndAgain_LeavesAlmostNoHandlesBehind) { Vector = CreateHardwareDrmVideo(has288pVideo: true) },
 		new("temporary", "a license that may not be stored plays 8 s", ProtectedMedia_GetsALicenseAndPlays) { Vector = new MicrosoftTestVector(unrestrictedLicense) },
@@ -578,6 +579,54 @@ static class PlaybackScenarios
 		await session.WaitUntilAsync(s => s.State is (int)PlayReadyNativeState.Playing && s.PositionMs > position.TotalMilliseconds + 3_000, TimeSpan.FromSeconds(20), "it did not play on with the other audio track");
 		PlaybackSession.AssertTrue(session.Position < position + TimeSpan.FromSeconds(6), $"it did not play on from {position.TotalSeconds:F1} s, but is at {session.Position.TotalSeconds:F1} s");
 		PlaybackSession.AssertTrue(session.Proxy.LastRequestedAudioTrack != firstAudioTrack, $"the audio is still {firstAudioTrack}");
+	}
+
+	static async Task Speed_IsTheSpeedOfTheMediaAlsoAfterASeekAndAPause(PlaybackSession session)
+	{
+		// Arrange: a speed that is set before Play counts as well
+		const double fast = 2;
+		const double slow = 0.5;
+		session.Player.SetRate(fast);
+
+		// Act
+		await session.PlayFromStartAsync();
+
+		// Assert
+		await AssertSpeedAsync(fast, "after Play");
+
+		// Act
+		session.Player.Seek(TimeSpan.FromMinutes(5));
+		await session.WaitForPositionAsync(5 * 60_000, "the seek to 5 min was not applied");
+
+		// Assert
+		await AssertSpeedAsync(fast, "after a seek");
+
+		// Act
+		session.Player.Pause();
+		await session.WaitUntilAsync(s => s.State is (int)PlayReadyNativeState.Paused, TimeSpan.FromSeconds(10), "Pause never reached Paused");
+		session.Player.Play();
+		await session.WaitUntilAsync(s => s.State is (int)PlayReadyNativeState.Playing, TimeSpan.FromSeconds(10), "Play never reached Playing");
+
+		// Assert
+		await AssertSpeedAsync(fast, "after a pause");
+
+		// Act
+		session.Player.SetRate(slow);
+
+		// Assert
+		await AssertSpeedAsync(slow, "after it was changed");
+
+		async Task AssertSpeedAsync(double expectedSpeed, string moment)
+		{
+			// The sound that Windows holds already still plays at the old speed
+			await Task.Delay(1500);
+			var start = session.Position;
+			var clock = Stopwatch.StartNew();
+			await Task.Delay(4000);
+			var speed = (session.Position - start) / clock.Elapsed;
+			Console.WriteLine($"  {moment} the media plays at {speed:F2}x");
+			PlaybackSession.AssertTrue(Math.Abs(speed - expectedSpeed) < expectedSpeed * 0.15, $"{moment} the media plays at {speed:F2}x instead of {expectedSpeed}x");
+		}
 	}
 
 	static async Task MediaOpenedAgainAndAgain_LeavesAlmostNoHandlesBehind(PlaybackSession session)

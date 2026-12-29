@@ -63,7 +63,7 @@ source.HttpHeaders["Authorization"] = "Bearer " + accessToken;
 mediaElement.Source = source;
 ```
 
-Play, Pause, Stop, SeekTo, Speed, Volume, ShouldMute, ShouldLoopPlayback, ShouldShowPlaybackControls and Aspect work as they do for other media, and MediaElement reports the state, position, duration and size of the video, MediaOpened, MediaEnded and MediaFailed.
+Play, Pause, Stop, SeekTo, Speed, Volume, ShouldMute, ShouldLoopPlayback, ShouldShowPlaybackControls and Aspect work as they do for other media, and MediaElement reports the state, position, duration and size of the video, MediaOpened, MediaEnded and MediaFailed. Windows plays protected media at speeds from 0.25 to 3.
 
 As for other media, the transport controls have a captions button when the media has captions, and an audio button when it has more than one audio track. Captions are off until the user selects them, and selecting the same captions again turns them off. They are shown in the user's caption style (Windows Settings, Accessibility, Captions). Another audio track opens the media again at the same position, so playback pauses for a few seconds and the state is Buffering meanwhile.
 

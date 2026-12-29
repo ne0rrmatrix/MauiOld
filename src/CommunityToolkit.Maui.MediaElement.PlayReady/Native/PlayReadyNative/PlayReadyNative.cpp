@@ -389,8 +389,10 @@ static void ReconcileTransport(IMFMediaEngine* engine, IMFMediaEngineEx* engineE
     uint64_t rateSeq = g_desktopRateRequestSeq.load(std::memory_order_acquire);
     if (rateSeq != g_desktopRateAppliedSeq.load(std::memory_order_acquire))
     {
-        int64_t rateMilli = g_desktopRateMilli.load(std::memory_order_acquire);
-        HRESULT hr = engine->SetPlaybackRate((double)rateMilli / 1000000.0);
+        const double rate = (double)g_desktopRateMilli.load(std::memory_order_acquire) / 1000000.0;
+        // The engine goes back to its default rate whenever it plays on after a seek or a pause
+        HRESULT hr = engine->SetDefaultPlaybackRate(rate);
+        if (SUCCEEDED(hr)) hr = engine->SetPlaybackRate(rate);
         if (FAILED(hr)) LogLine("[transport] SetPlaybackRate failed hr=" + HrText(hr));
         else g_desktopRateAppliedSeq.store(rateSeq, std::memory_order_release);
     }
