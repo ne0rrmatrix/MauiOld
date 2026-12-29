@@ -463,16 +463,17 @@ static class PlaybackScenarios
 
 	static async Task LicenseServerThatIsDownForALaterKey_IsAskedAgain(PlaybackSession session)
 	{
-		// Arrange
+		// Arrange: the media opens with three keys, and how many more it gets before it plays depends on the connection
+		session.Proxy.LicenseCountUntilTheServerIsDown = 4;
 		await session.PlayFromStartAsync();
 
 		// Act
-		session.Proxy.IsOnlyTheLicenseServerDown = true;
+		await session.WaitUntilOrTimeoutAsync(() => session.Proxy.LostLicenseRequestCount > 0, TimeSpan.FromSeconds(20));
+		PlaybackSession.AssertTrue(session.Proxy.LostLicenseRequestCount > 0, "no license was requested while the server was down");
 		await Task.Delay(TimeSpan.FromSeconds(12));
-		session.Proxy.IsOnlyTheLicenseServerDown = false;
+		session.Proxy.LicenseCountUntilTheServerIsDown = null;
 
 		// Assert
-		PlaybackSession.AssertTrue(session.Proxy.LostLicenseRequestCount > 0, "no license was requested meanwhile");
 		await session.PlaySmoothlyToAsync(long.MaxValue, session.Duration + TimeSpan.FromSeconds(4), "the media never ended");
 	}
 

@@ -32,6 +32,8 @@ sealed class SegmentProxy : IAsyncDisposable
 	readonly Task acceptLoopTask;
 	long lastRequestId;
 
+	int forwardedLicenseRequestCount;
+
 	public SegmentProxy(TestVector vector)
 	{
 		Vector = vector;
@@ -52,8 +54,10 @@ sealed class SegmentProxy : IAsyncDisposable
 	/// <summary>Every video segment waits this long before it is fetched.</summary>
 	public int VideoDelayMs { get; set; }
 
-	/// <summary>Whether license requests lose their connection while the segments still arrive.</summary>
-	public bool IsOnlyTheLicenseServerDown { get; set; }
+	/// <summary>
+	/// After this many license requests the license server is down, while the segments still arrive; never when it is <see langword="null"/>.
+	/// </summary>
+	public int? LicenseCountUntilTheServerIsDown { get; set; }
 
 	/// <summary>How many license requests lost their connection.</summary>
 	public int LostLicenseRequestCount { get; private set; }
@@ -144,7 +148,7 @@ sealed class SegmentProxy : IAsyncDisposable
 				throw new IOException("The network is down.");
 			}
 
-			if (name is licenseName && IsOnlyTheLicenseServerDown)
+			if (name is licenseName && forwardedLicenseRequestCount >= LicenseCountUntilTheServerIsDown)
 			{
 				LostLicenseRequestCount++;
 				throw new IOException("The license server is down.");
@@ -152,6 +156,7 @@ sealed class SegmentProxy : IAsyncDisposable
 
 			if (name is licenseName)
 			{
+				Interlocked.Increment(ref forwardedLicenseRequestCount);
 				await ForwardLicenseRequestAsync(context);
 				return;
 			}
