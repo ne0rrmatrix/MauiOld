@@ -92,7 +92,6 @@ struct PlayReadyNativeQualitySnapshot
 sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 {
 	const string nativeLibraryName = "CommunityToolkit.Maui.MediaElement.PlayReady.Native.dll";
-	const int errorBusy = unchecked((int)0x800700AA); // HRESULT_FROM_WIN32(ERROR_BUSY)
 
 	// kLicenseRefusedByServer in the native component, which then tries hardware DRM
 	const int licenseRefusedByServer = 1;
@@ -107,18 +106,14 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 
 	// Less than the 30 s that the native component waits for a license, so that it asks a server that does not answer again
 	static readonly HttpClient licenseHttpClient = new() { Timeout = TimeSpan.FromSeconds(15) };
-	static long lastSessionId;
 
 	readonly string dataRoot;
-
-	// One native session runs at a time in a process: stopping a session stops the ones with lower ids too
-	readonly ulong sessionId = (ulong)Interlocked.Increment(ref lastSessionId);
 
 	// Invalid when the native module is unavailable: the native calls then do nothing
 	readonly PlayReadyNativeSessionHandle session = CreateSession();
 
 	// Cancels the license request when the player is disposed: the native session waits for a request in flight before it
-	// ends, and the next player cannot open until it has
+	// ends, and the player that replaces this one waits for that
 	readonly CancellationTokenSource licenseRequestCancellation = new();
 
 	Thread? thread;
@@ -237,7 +232,6 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 				HttpHeaders = headers,
 				LicenseServerUrl = licUrl,
 				DurationMs = (long)openRequest.Duration.TotalMilliseconds,
-				SessionId = sessionId,
 				VideoTrackIndex = openRequest.VideoTrackIndex,
 				SurfaceWidth = bestVideo.Width,
 				SurfaceHeight = bestVideo.Height,
@@ -246,28 +240,7 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 			var callback = (nint)(delegate* unmanaged[Stdcall]<nint, byte*, int, char*, delegate* unmanaged[Stdcall]<nint, byte*, int, void>, nint, int>)&LicenseThunk;
 			var ctx = GCHandle.ToIntPtr(self);
 
-			var hr = Native.CtmPlayReadyRunEx(session, dataRoot, ref desc, callback, ctx);
-
-			// One native session runs at a time (a CAS latch inside CtmPlayReadyRunEx): an older session
-			// that is still closing makes this open fail with ERROR_BUSY. The older sessions are stopped (this one and
-			// newer ones are not) and the open is retried for a bounded time; past it, the media fails instead of
-			// staying in Opening.
-			if (hr == errorBusy && !isDisposed)
-			{
-				var deadline = Environment.TickCount64 + 15_000;
-				while (hr == errorBusy && !isDisposed && Environment.TickCount64 < deadline)
-				{
-					Native.CtmPlayReadyStopSession(sessionId - 1);
-					Thread.Sleep(200);
-					hr = Native.CtmPlayReadyRunEx(session, dataRoot, ref desc, callback, ctx);
-				}
-
-				if (hr == errorBusy && !isDisposed)
-				{
-					startupError = "PlayReady could not open the media: the previous PlayReady media is still closing.";
-				}
-			}
-
+			Native.CtmPlayReadyRunEx(session, dataRoot, ref desc, callback, ctx);
 			if (session.IsInvalid)
 			{
 				startupError = "PlayReady could not open the media: there is not enough memory.";
@@ -610,8 +583,8 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 		isDisposed = true;
 		if (HasSession)
 		{
-			// Stops this player's session even when it does not run yet, and never the session of a newer player
-			Native.CtmPlayReadyStopSession(sessionId);
+			// Also when it does not run yet
+			Native.CtmPlayReadyStopSession(session);
 		}
 
 		// The native session lives until the thread that runs it has left it
@@ -665,7 +638,6 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 		public nint LicenseServerUrl;
 		public int PersistentLicense;
 		public long DurationMs;
-		public ulong SessionId;
 		public int VideoTrackIndex;
 		public int SurfaceWidth;
 		public int SurfaceHeight;
@@ -698,7 +670,7 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 		internal static partial ulong CtmPlayReadyPause(PlayReadyNativeSessionHandle session);
 
 		[LibraryImport(nativeLibraryName)]
-		internal static partial void CtmPlayReadyStopSession(ulong sessionId);
+		internal static partial void CtmPlayReadyStopSession(PlayReadyNativeSessionHandle session);
 
 		[LibraryImport(nativeLibraryName)]
 		internal static partial ulong CtmPlayReadySeekEx(PlayReadyNativeSessionHandle session, long positionMs, int mode);

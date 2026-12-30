@@ -50,7 +50,8 @@ static class Program
 			: await RunEachScenarioInItsOwnProcessAsync(scenarios);
 	}
 
-	// The native component keeps one session per process, as an app does: a fresh process per scenario keeps them independent.
+	// The native component keeps some of what Windows needs for protected media until its process ends: a fresh process per scenario keeps them
+	// independent.
 	// A single scenario runs in this process, which is how each of those processes runs its own.
 	static async Task<int> RunEachScenarioInItsOwnProcessAsync(IReadOnlyList<PlaybackScenario> scenarios)
 	{

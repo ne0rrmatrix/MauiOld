@@ -140,7 +140,6 @@ struct CtmPlayReadyOpenDesc
     // 0 = MF_MEDIAKEYSESSION_TYPE_TEMPORARY, 1 = MF_MEDIAKEYSESSION_TYPE_PERSISTENT_LICENSE.
     int32_t        persistentLicense;
     int64_t        durationMs;      // the presentation duration from the manifest (0 => where the last video segment ends)
-    uint64_t       sessionId;       // the caller's session id (CtmPlayReadyStopSession, CtmPlayReadyGetSessionId; 0 => none)
     // Which of the caller's video representations opens, and the size of the surface: the size of the best representation,
     // because the surface keeps its size when the video switches (0 => the size of the one that opens).
     int32_t        videoRepresentation;
@@ -202,16 +201,9 @@ namespace cenc { struct InitInfo; struct Sample; }
 struct FetchedTrack;
 enum class FetchResult;
 
-// Session ids grow, so stopping a session (CtmPlayReadyStopSession) stops every older one. The stop of a player that is being
-// disposed must neither be lost because its session does not run yet, nor stop the session of the player that replaced it.
-static std::atomic<uint64_t> g_stopThroughSessionId{0};
-
-// One session runs at a time in this process
-static std::atomic<bool> g_isSessionRunning{false};
-
 // One opened media: what the player asks for, what it reads back, and everything that its threads share. The player owns it through
 // the handle of CtmPlayReadyCreateSession. The objects that Windows calls back own it too, because Windows can release them late.
-// It runs once.
+// It runs once, and several sessions can run at the same time: what they share is locked (see BorrowKeptCdm and DataStoreTurn).
 struct PlaybackSession : std::enable_shared_from_this<PlaybackSession>
 {
     // ── Read by the player ──
@@ -255,8 +247,10 @@ struct PlaybackSession : std::enable_shared_from_this<PlaybackSession>
     std::atomic<bool>     m_videoSwitchKeepsBuffer{false};   // of the newest request
     std::atomic<bool>     m_wasVideoSwitchLost{false};
 
+    // The player can stop its session before it runs: Run then does nothing
+    std::atomic<bool>     m_isStopRequested{false};
+
     // ── The open descriptor (deep-copied by Run) and the managed license callback ──
-    uint64_t           m_id = 0;   // 0 => CtmPlayReadyStopSession does not stop it
     std::wstring       m_openHeaders, m_openLicenseUrl;
     SegmentTimeline    m_openVideoSegments, m_openAudioSegments;   // no audio segments => video only
     bool               m_openPersistentLicense = false;
@@ -293,6 +287,7 @@ struct PlaybackSession : std::enable_shared_from_this<PlaybackSession>
     std::atomic<int>  m_licenseRequestsInFlight{0};
 
     IMFContentDecryptionModule* m_cdm = nullptr;   // the CDM shared by the protection manager + the media engine
+    std::wstring m_cdmStorePath;
 
     PlaybackSession() = default;
     PlaybackSession(const PlaybackSession&) = delete;
@@ -323,6 +318,7 @@ struct PlaybackSession : std::enable_shared_from_this<PlaybackSession>
     void ReleaseLicenseSessions();
     void ReleaseCdm(bool canBeUsedAgain);
     void ReleaseCdm();
+    void WaitForClosingSessions() const;
 
     std::vector<uint8_t> HttpGetBytes(const std::wstring& url, int& status, const std::wstring& extraHeaders,
                                       bool mediaSegment, const std::function<bool()>& cancel);
@@ -334,7 +330,7 @@ struct PlaybackSession : std::enable_shared_from_this<PlaybackSession>
 
 bool PlaybackSession::StopRequested() const
 {
-    return m_id != 0 && m_id <= g_stopThroughSessionId.load(std::memory_order_acquire);
+    return m_isStopRequested.load(std::memory_order_acquire);
 }
 
 void PlaybackSession::SurfaceSessionError(HRESULT hr)
@@ -614,7 +610,7 @@ static void CloseLicenseSession(const winrt::com_ptr<IMFContentDecryptionModuleS
 
 // PlayReady keeps its data in one store per folder. Processes that open it at the same moment fail in turn: the CDM is not
 // created, the license is not requested, or it is not stored. So they take turns from there until the key is usable, which
-// takes about a second. A process that does not get its turn goes on without it: most likely it works.
+// takes about a second, and so do the sessions of one process. One that does not get its turn goes on without it: most likely it works.
 struct DataStoreTurn
 {
     HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Local\\CommunityToolkit.Maui.MediaElement.PlayReady.DataStore");
@@ -781,18 +777,46 @@ struct CdmSessionCallbacks : public IMFContentDecryptionModuleSessionCallbacks
 
 // Windows does not end the protected process (mfpmp.exe) of a CDM that has requested a license before the app ends, also when the app has
 // released the CDM and everything made from it: every opening would leave one behind, with about 20 handles in the app. So the app
-// keeps one CDM for each license store. Never destroyed, because COM is gone when the statics of this DLL are.
-static auto& g_keptCdms = *new std::map<std::wstring, winrt::com_ptr<IMFContentDecryptionModule>>();
+// keeps the CDMs, and lends each of them to one session at a time. It has as many for a license store as sessions with that store ran
+// at the same time. Never destroyed, because COM is gone when the statics of this DLL are.
+static auto& g_keptCdms = *new std::multimap<std::wstring, winrt::com_ptr<IMFContentDecryptionModule>>();   // only those that no session uses
+static auto& g_sessionsWithCdm = *new std::set<const PlaybackSession*>();
+static std::mutex g_keptCdmsMx;
 
-static void KeepCdm(const std::wstring& storePath, IMFContentDecryptionModule* cdm)
+static bool AreWindowsServicesKept()
 {
-    static const bool areWindowsServicesKept = []()
+    // The playback session that made a CDM shuts both down when it ends
+    static const bool areKept = []()
     {
-        // The playback session that made the CDM shuts both down when it ends
         CO_MTA_USAGE_COOKIE cookie;
         return SUCCEEDED(CoIncrementMTAUsage(&cookie)) && SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_FULL));
     }();
-    if (areWindowsServicesKept) g_keptCdms[storePath].copy_from(cdm);
+    return areKept;
+}
+
+static IMFContentDecryptionModule* BorrowKeptCdm(const std::wstring& storePath)
+{
+    std::lock_guard<std::mutex> lock(g_keptCdmsMx);
+    const auto kept = g_keptCdms.find(storePath);
+    if (kept == g_keptCdms.end()) return nullptr;
+    IMFContentDecryptionModule* cdm = kept->second.detach();
+    g_keptCdms.erase(kept);
+    return cdm;
+}
+
+// A session that takes the place of another one, such as when the app sets another source, starts while that one is still closing. It
+// waits for the CDM of that one: otherwise it would make another, whose protected process stays.
+void PlaybackSession::WaitForClosingSessions() const
+{
+    constexpr auto kLongestWait = std::chrono::seconds(5);
+    const auto isAnyClosing = []()
+    {
+        std::lock_guard<std::mutex> lock(g_keptCdmsMx);
+        return std::any_of(g_sessionsWithCdm.begin(), g_sessionsWithCdm.end(), [](auto const* session) { return session->StopRequested(); });
+    };
+    const auto deadline = std::chrono::steady_clock::now() + kLongestWait;
+    while (isAnyClosing() && !StopRequested() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
 }
 
 struct FileSearchTraits
@@ -807,6 +831,8 @@ struct FileSearchTraits
 static void DeleteLeftoverLicenses(const std::wstring& storePath, bool isOurTurn)
 {
     static auto& locks = *new std::map<std::wstring, winrt::file_handle>();
+    static std::mutex locksMx;
+    std::lock_guard<std::mutex> lockOfLocks(locksMx);
     if (locks.contains(storePath)) return;
     const std::wstring lockPath = storePath + L"\\in-use.lock";
     const auto open = [&](DWORD shareMode)
@@ -832,9 +858,12 @@ static void DeleteLeftoverLicenses(const std::wstring& storePath, bool isOurTurn
 void PlaybackSession::ReleaseCdm(bool canBeUsedAgain)
 {
     ReleaseLicenseSessions();
-    if (!canBeUsedAgain) std::erase_if(g_keptCdms, [this](auto const& kept) { return kept.second.get() == m_cdm; });
-    if (m_cdm) m_cdm->Release();
-    m_cdm = nullptr;
+    if (!m_cdm) return;
+    winrt::com_ptr<IMFContentDecryptionModule> cdm;
+    cdm.attach(std::exchange(m_cdm, nullptr));
+    std::lock_guard<std::mutex> lock(g_keptCdmsMx);
+    g_sessionsWithCdm.erase(this);
+    if (canBeUsedAgain && AreWindowsServicesKept()) g_keptCdms.emplace(m_cdmStorePath, std::move(cdm));
 }
 
 void PlaybackSession::ReleaseCdm() { ReleaseCdm(!m_isFailed.load(std::memory_order_acquire)); }
@@ -1505,8 +1534,7 @@ FetchResult PlaybackSession::EnsureKeysOf(FetchedTrack& track, const std::vector
 bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
 {
     // ── 1. Demux: fetch the init segment(s) and a short burst of media segments, parse CENC. ───────────────────────
-    // A player disposed while its session opens (the app sets another source, or leaves the page) stops the session: the
-    // next one cannot start before this one has ended
+    // A player disposed while its session opens (the app sets another source, or leaves the page) stops the session
     const std::function<bool()> stopFetch = [this]() { return StopRequested(); };
     // Nothing plays yet: without a network, the app is told soon
     const auto retryWhileOpening = [&](const std::function<FetchResult()>& fetch)
@@ -1619,6 +1647,8 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
     bool isHardwareDrm = false;
     if (licenseFormat)
     {
+        // Before the turn: a session that closes can need one to remove its stored licenses
+        WaitForClosingSessions();
         DataStoreTurn dataStoreTurn(this);
         if (StopRequested()) { dxgiMgr->Release(); d3d->Release(); return false; }
         // The first encrypted Period can come after a clear one, such as an ad, and is not fetched yet: its key is requested now, so
@@ -1637,16 +1667,19 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
                                            (drmKind == DrmKind::Hardware ? L"Hardware" : L"");
             CreateDirectoryW(storePath.c_str(), nullptr);
             HRESULT error = S_OK;
-            const auto kept = g_keptCdms.find(storePath);
-            isKeptCdm = kept != g_keptCdms.end();
-            if (isKeptCdm) kept->second.copy_to(&m_cdm);
-            else
+            m_cdm = BorrowKeptCdm(storePath);
+            isKeptCdm = m_cdm != nullptr;
+            if (!isKeptCdm)
             {
                 DeleteLeftoverLicenses(storePath, dataStoreTurn.isOwned);
                 m_cdm = CreateAndPrepareCdm(L"com.microsoft.playready.recommendation", storePath, drmKind, error);
             }
             if (!m_cdm) return error;
-            if (!isKeptCdm) KeepCdm(storePath, m_cdm);
+            m_cdmStorePath = storePath;
+            {
+                std::lock_guard<std::mutex> lock(g_keptCdmsMx);
+                g_sessionsWithCdm.insert(this);
+            }
             retryWhileOpening([&]()
             {
                 error = S_OK;
@@ -1662,12 +1695,15 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
         };
         const auto requestLicenses = [&](DrmKind drmKind) -> HRESULT
         {
-            bool isKeptCdm = false;
-            const HRESULT error = requestLicensesOnce(drmKind, isKeptCdm);
-            if (SUCCEEDED(error) || !isKeptCdm || m_wasLicenseServerAsked.load() || StopRequested()) return error;
-            LogLine("[cdm] the CDM of the previous media does not work any more, hr=" + HrText(error) + "; making a new one");
-            ReleaseCdm(false);
-            return requestLicensesOnce(drmKind, isKeptCdm);
+            // Ends: each CDM that does not work leaves the kept ones
+            for (;;)
+            {
+                bool isKeptCdm = false;
+                const HRESULT error = requestLicensesOnce(drmKind, isKeptCdm);
+                if (SUCCEEDED(error) || !isKeptCdm || m_wasLicenseServerAsked.load() || StopRequested()) return error;
+                LogLine("[cdm] the CDM of earlier media does not work any more, hr=" + HrText(error) + "; using another one");
+                ReleaseCdm(false);
+            }
         };
         // Software first: it plays on every display and PC, and most services issue licenses for it
         HRESULT licenseError = requestLicenses(DrmKind::Software);
@@ -2289,7 +2325,6 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
 
 HRESULT PlaybackSession::Run(const wchar_t* baseDir, const CtmPlayReadyOpenDesc& desc, CtmLicenseCallback licenseCallback, void* licenseCtx)
 {
-    m_id = desc.sessionId;
     // One-shot requests from before the session started are acknowledged, so that they are not applied. Play/pause, the volume and the
     // rate are levels: the latest of each is applied to the new engine.
     m_seekAppliedSeq.store(m_seekRequestSeq.load(std::memory_order_acquire), std::memory_order_release);
@@ -2391,8 +2426,7 @@ extern "C" __declspec(dllexport) void __stdcall CtmPlayReadyCloseSession(CtmPlay
     delete session;
 }
 
-// Returns ERROR_BUSY while another session runs, and S_FALSE when the session was stopped before it got here; it can be called again
-// after the first one. A session runs once.
+// Returns S_FALSE when the session was stopped before it got here. Call it once for each session.
 extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyRunEx(CtmPlayReadySession* session, const wchar_t* baseDir,
                                                                  const CtmPlayReadyOpenDesc* desc,
                                                                  CtmLicenseCallback licenseCallback, void* licenseCtx)
@@ -2404,13 +2438,7 @@ extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyRunEx(CtmPlayReadySes
         (*session)->SurfaceSessionError(E_INVALIDARG);
         return E_INVALIDARG;
     }
-    bool expected = false;
-    if (!g_isSessionRunning.compare_exchange_strong(expected, true)) return HRESULT_FROM_WIN32(ERROR_BUSY);
-
-    const bool wasStopped = desc->sessionId != 0 && desc->sessionId <= g_stopThroughSessionId.load(std::memory_order_acquire);
-    const HRESULT hr = wasStopped ? S_FALSE : (*session)->Run(baseDir, *desc, licenseCallback, licenseCtx);
-    g_isSessionRunning.store(false, std::memory_order_release);
-    return hr;
+    return (*session)->StopRequested() ? S_FALSE : (*session)->Run(baseDir, *desc, licenseCallback, licenseCtx);
 }
 
 extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyGetSnapshot(CtmPlayReadySession* handle, CtmPlayReadySnapshot* value)
@@ -2499,13 +2527,10 @@ extern "C" __declspec(dllexport) uint64_t __stdcall CtmPlayReadyPause(CtmPlayRea
     (*handle)->m_desiredPlay.store(0, std::memory_order_release);
     return NextTransportSeq((*handle)->m_playRequestSeq);
 }
-// Stops the session `sessionId` and every older one, whether it is running, still opening, or not started yet. A newer
-// session is left alone.
-extern "C" __declspec(dllexport) void __stdcall CtmPlayReadyStopSession(uint64_t sessionId)
+// Stops the session, whether it is running, still opening, or not started yet
+extern "C" __declspec(dllexport) void __stdcall CtmPlayReadyStopSession(CtmPlayReadySession* handle)
 {
-    uint64_t current = g_stopThroughSessionId.load(std::memory_order_acquire);
-    while (sessionId > current &&
-           !g_stopThroughSessionId.compare_exchange_weak(current, sessionId, std::memory_order_acq_rel)) { }
+    if (handle) (*handle)->m_isStopRequested.store(true, std::memory_order_release);
 }
 // mode: 0 = exact (frame-accurate; the commit of a scrub, or a direct jump), 1 = approximate (nearest keyframe; what a
 // scrub/preview wants, with no preroll decode). ONE latest-wins slot either way: seeks are never queued, because MF

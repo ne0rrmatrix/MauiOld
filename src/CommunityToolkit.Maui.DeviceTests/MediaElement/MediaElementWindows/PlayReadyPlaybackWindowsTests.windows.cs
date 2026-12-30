@@ -77,7 +77,9 @@ public class PlayReadyPlaybackWindowsTests : WinMediaTestBase
 		};
 	}
 
-	async Task RunInThePageAsync(MediaElement view, Func<Task> body, IProtectedMediaPlayerFactory? factory = null)
+	Task RunInThePageAsync(MediaElement view, Func<Task> body, IProtectedMediaPlayerFactory? factory = null) => RunInThePageAsync([view], body, factory);
+
+	async Task RunInThePageAsync(IReadOnlyList<MediaElement> views, Func<Task> body, IProtectedMediaPlayerFactory? factory = null)
 	{
 		SetupBuilder(builder =>
 		{
@@ -94,13 +96,25 @@ public class PlayReadyPlaybackWindowsTests : WinMediaTestBase
 		await RequireMediaPlayerAsync();
 		await RequireTestServersAsync();
 
-		var handler = await ConnectAsync(view);
-		await InvokeOnMainThreadAsync(() =>
+		var handlers = new List<WinMediaHandler>();
+		foreach (var view in views)
 		{
-			handler.MauiView.Width = 640;
-			handler.MauiView.Height = 360;
+			handlers.Add(await ConnectAsync(view));
+		}
+
+		var page = await InvokeOnMainThreadAsync(() =>
+		{
+			var panel = new Microsoft.UI.Xaml.Controls.StackPanel();
+			foreach (var handler in handlers)
+			{
+				handler.MauiView.Width = 640;
+				handler.MauiView.Height = 360;
+				panel.Children.Add(handler.MauiView);
+			}
+
+			return panel;
 		});
-		await HostAsync(handler.MauiView, _ => body());
+		await HostAsync(page, _ => body());
 	}
 
 	[Fact]
@@ -344,6 +358,45 @@ public class PlayReadyPlaybackWindowsTests : WinMediaTestBase
 			// Assert
 			Assert.Empty(failures.Select(f => f.ErrorMessage));
 			Assert.Equal(MediaElementState.Playing, view.CurrentState);
+		});
+	}
+
+	[Fact]
+	public async Task ProtectedMediaPlaysOnWhileOtherProtectedMediaOpensPlaysAndCloses()
+	{
+		// Arrange
+		static MediaElement NewPlayingMediaElement() => NewMediaElement(view =>
+		{
+			view.ShouldAutoPlay = true;
+			view.ShouldMute = true;
+		});
+		var first = NewPlayingMediaElement();
+		var second = NewPlayingMediaElement();
+		var failuresOfTheFirst = RecordFailures(first);
+		var failuresOfTheSecond = RecordFailures(second);
+		var statesOfTheFirst = new List<MediaElementState>();
+		first.StateChanged += (_, e) => statesOfTheFirst.Add(e.NewState);
+
+		bool HasAnyFailed() => failuresOfTheFirst.Any() || failuresOfTheSecond.Any();
+
+		await RunInThePageAsync([first, second], async () =>
+		{
+			first.Source = NewTestSource();
+			await WaitUntilOnUiAsync(() => first.Position > TimeSpan.FromSeconds(1) || HasAnyFailed(), "The first protected media never played 1 s.", openTimeoutMilliseconds);
+			statesOfTheFirst.Clear();
+
+			// Act
+			second.Source = NewTestSource();
+			await WaitUntilOnUiAsync(() => second.Position > TimeSpan.FromSeconds(3) || HasAnyFailed(), "The second protected media never played 3 s.", openTimeoutMilliseconds);
+			second.Source = null;
+			var position = first.Position;
+			await WaitUntilOnUiAsync(() => first.Position > position + TimeSpan.FromSeconds(3) || HasAnyFailed(), "The first protected media did not play on after the second one closed.", openTimeoutMilliseconds);
+
+			// Assert
+			Assert.Empty(failuresOfTheFirst.Select(f => f.ErrorMessage));
+			Assert.Empty(failuresOfTheSecond.Select(f => f.ErrorMessage));
+			Assert.Empty(statesOfTheFirst);
+			Assert.Equal(MediaElementState.Playing, first.CurrentState);
 		});
 	}
 

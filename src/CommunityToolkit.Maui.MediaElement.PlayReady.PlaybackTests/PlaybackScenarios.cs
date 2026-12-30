@@ -66,7 +66,7 @@ static class PlaybackScenarios
 		new("audiotrack", "another audio track, selected at 6 s, plays on from there", AnotherAudioTrack_PlaysOnFromTheSamePosition),
 		new("shortreplay", "media of 4 segments: Play at the end plays from the start again", PlayAtTheEnd_PlaysFromTheStartAgain, shortMediaSegmentCount),
 		new("speed", "media plays at the speed it is given, also after a seek and a pause", Speed_IsTheSpeedOfTheMediaAlsoAfterASeekAndAPause),
-		new("reopenlevels", "media that is opened again keeps its speed, and stays paused when it was paused", MediaOpenedAgain_KeepsItsSpeedAndStaysPaused) { Vector = new MultiPeriodTestVector(new PeriodCut(PeriodSource.Clear, 0, 60)) },
+		new("reopenlevels", "media that is opened again keeps its speed, and stays paused when it was paused", MediaOpenedAgain_KeepsItsSpeedAndStaysPaused) { Vector = CreateClearVideo() },
 		new("reopen", "media that is opened again and again plays, and leaves almost nothing behind", MediaOpenedAgainAndAgain_LeavesAlmostNoHandlesBehind),
 		new("hardwarereopen", "video for hardware DRM only that is opened again and again plays, and leaves almost nothing behind", MediaOpenedAgainAndAgain_LeavesAlmostNoHandlesBehind) { Vector = CreateHardwareDrmVideo(has288pVideo: true) },
 		new("temporary", "a license that may not be stored plays 8 s", ProtectedMedia_GetsALicenseAndPlays) { Vector = new MicrosoftTestVector(unrestrictedLicense) },
@@ -78,6 +78,11 @@ static class PlaybackScenarios
 		new("qualitydown", "when the connection becomes slow, 1080p video becomes small enough to play on without standing still", ConnectionThatBecomesSlow_PlaysALowerQuality) { OpensBestQuality = true },
 		new("qualityaudio", "another audio track keeps the 1080p video", AnotherAudioTrack_KeepsTheQuality),
 		new("together", "six processes that open protected media at the same time all play it", SeveralProcesses_AllPlay, shortMediaSegmentCount),
+		new("two", "two protected videos with different keys play at the same time, and closing one does not disturb the other", session => OtherVideos_PlayAtTheSameTime(session, new MicrosoftTestVector(unrestrictedLicense))),
+		new("twoclear", "two videos that are not encrypted play at the same time, and closing one does not disturb the other", session => OtherVideos_PlayAtTheSameTime(session, CreateClearVideo())) { Vector = CreateClearVideo() },
+		new("twostored", "two videos with the same stored license play at the same time, and closing one leaves the license of the other", session => OtherVideos_PlayAtTheSameTime(session, new MicrosoftTestVector(storedLicense))) { Vector = new MicrosoftTestVector(storedLicense), HasOwnLicenseStore = true },
+		new("twohardware", "two videos for hardware DRM only play at the same time, and closing one does not disturb the other", session => OtherVideos_PlayAtTheSameTime(session, CreateHardwareDrmVideo(has288pVideo: true))) { Vector = CreateHardwareDrmVideo(has288pVideo: true) },
+		new("four", "four protected videos play at the same time, and closing three does not disturb the other", session => OtherVideos_PlayAtTheSameTime(session, new MicrosoftTestVector(unrestrictedLicense), new AxinomTestVector(hasSeveralKeys: true), new AxinomMultiFormatTestVector("Cbcs"))),
 		new(cbcsScenarioName, "media encrypted with cbcs gets a license and plays 8 s", ProtectedMedia_GetsALicenseAndPlays) { Vector = new AxinomMultiFormatTestVector("Cbcs") },
 		new("cbcsseek", "media encrypted with cbcs: a seek to 10 min fetches the segments that contain it and plays on", SeekFarAhead_FetchesTheSegmentsOfBothTracksThatContainIt) { Vector = new AxinomMultiFormatTestVector("Cbcs") },
 		new("cbcsquality", "media encrypted with cbcs: the video becomes 1080p without standing still", FastConnection_PlaysTheBestQuality) { Vector = new AxinomMultiFormatTestVector("Cbcs") },
@@ -89,7 +94,7 @@ static class PlaybackScenarios
 		new("keys", "media whose audio and video have different keys plays 8 s", ProtectedMedia_GetsALicenseAndPlays) { Vector = new AxinomTestVector(hasSeveralKeys: true) },
 		new("keysseek", "media whose audio and video have different keys: a seek to 10 min fetches the segments that contain it and plays on", SeekFarAhead_FetchesTheSegmentsOfBothTracksThatContainIt) { Vector = new AxinomTestVector(hasSeveralKeys: true) },
 		new("keysquality", "media whose 1080p video has another key than the video that opens becomes 1080p without standing still", FastConnection_PlaysTheBestQuality) { Vector = new AxinomTestVector(hasSeveralKeys: true) },
-		new("clear", "media that is not encrypted plays without a license", ProtectedMedia_GetsALicenseAndPlays) { Vector = new MultiPeriodTestVector(new PeriodCut(PeriodSource.Clear, 0, 30)) },
+		new("clear", "media that is not encrypted plays without a license", ProtectedMedia_GetsALicenseAndPlays) { Vector = CreateClearVideo() },
 		new("keysperiods", "media whose second Period has other keys plays through both, each in time, and ends", SeveralPeriods_PlayOneAfterTheOther) { Vector = new AxinomKeyPerPeriodTestVector(unrestrictedLicense, has288pVideo: false, unrestrictedLicense, unrestrictedLicense) },
 		new("keysrefused", "when the license server refuses the key of a better quality, the video plays on as it is", BetterQualityWithoutALicense_IsNotPlayed) { Vector = new AxinomKeyPerPeriodTestVector(unrestrictedLicense, has288pVideo: true, licenseConfigurationOf720p: null, unrestrictedLicense) },
 		new("keyrotation", "media whose key changes every 8 s plays to its end", KeyRotation_PlaysToTheEnd) { Vector = new KeyRotationTestVector(unrestrictedLicense) },
@@ -129,6 +134,8 @@ static class PlaybackScenarios
 	static AxinomKeyPerPeriodTestVector CreateHardwareDrmVideo(bool has288pVideo) =>
 		new(hardwareLicense, has288pVideo, hardwareLicense, licenseConfigurationOfAudio: null, needsHardwareDrm: true);
 
+	static MultiPeriodTestVector CreateClearVideo() => new(new PeriodCut(PeriodSource.Clear, 0, 60));
+
 	static async Task ProtectedMedia_GetsALicenseAndPlays(PlaybackSession session)
 	{
 		// Act
@@ -136,6 +143,58 @@ static class PlaybackScenarios
 
 		// Assert
 		await session.PlaySmoothlyToAsync(8_000, TimeSpan.FromSeconds(48), "playback never reached 8 s");
+	}
+
+	static async Task OtherVideos_PlayAtTheSameTime(PlaybackSession session, params IReadOnlyList<TestVector> otherVectors)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+		await session.WaitForPositionAsync(1_000, "the first video never reached 1 s");
+		using var checkCancellation = new CancellationTokenSource();
+		var firstVideoTask = PlaySmoothlyUntilCanceledAsync();
+		try
+		{
+			// Act
+			await Task.WhenAll(otherVectors.Select(PlayAndPauseAndCloseAsync));
+
+			// Assert: the first video plays on without the others
+			await session.WaitForPositionAsync((long)session.Position.TotalMilliseconds + 5_000, "the first video did not play on after the others closed");
+		}
+		finally
+		{
+			await checkCancellation.CancelAsync();
+			await firstVideoTask;
+		}
+
+		// Act: segments from far ahead need the license after the others gave theirs back
+		var target = TimeSpan.FromSeconds(session.Duration > TimeSpan.FromMinutes(5) ? 300 : 45);
+		await session.SeekAndWaitAsync(target);
+
+		// Assert
+		await session.WaitForPositionAsync((long)target.TotalMilliseconds + 3_000, "the first video did not play on after a seek");
+
+		async Task PlaySmoothlyUntilCanceledAsync()
+		{
+			var smoothPlayback = new SmoothPlaybackCheck();
+			while (!checkCancellation.IsCancellationRequested)
+			{
+				PlaybackSession.AssertTrue(session.Player.TryGetQualitySnapshot(out var snapshot), "the session of the first video ended");
+				PlaybackSession.AssertTrue(snapshot.Snapshot.State is (int)PlayReadyNativeState.Playing, $"the first video is {(PlayReadyNativeState)snapshot.Snapshot.State}, error 0x{snapshot.Snapshot.ErrorHr:X8}, while the others play");
+				smoothPlayback.Update(snapshot);
+				await Task.Delay(20);
+			}
+		}
+
+		async Task PlayAndPauseAndCloseAsync(TestVector vector)
+		{
+			await using var proxy = new SegmentProxy(vector);
+			using var other = await PlaybackSession.OpenAsync(proxy, segmentLimit: null, opensBestQuality: false, isLicenseServerBehindProxy: false);
+			await other.PlayFromStartAsync();
+			await other.PlaySmoothlyToAsync(8_000, TimeSpan.FromSeconds(48), $"the {vector.Name} video never reached 8 s");
+			other.Player.Pause();
+			await other.WaitUntilAsync(s => s.State is (int)PlayReadyNativeState.Paused, TimeSpan.FromSeconds(10), $"the {vector.Name} video was never paused");
+			Console.WriteLine($"  the {vector.Name} video played 8 s, while the first one is at {session.Position.TotalSeconds:F1} s");
+		}
 	}
 
 	static async Task SeveralProcesses_AllPlay(PlaybackSession session)
