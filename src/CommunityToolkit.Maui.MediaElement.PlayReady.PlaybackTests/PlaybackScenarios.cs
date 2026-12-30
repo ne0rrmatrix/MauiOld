@@ -66,6 +66,7 @@ static class PlaybackScenarios
 		new("audiotrack", "another audio track, selected at 6 s, plays on from there", AnotherAudioTrack_PlaysOnFromTheSamePosition),
 		new("shortreplay", "media of 4 segments: Play at the end plays from the start again", PlayAtTheEnd_PlaysFromTheStartAgain, shortMediaSegmentCount),
 		new("speed", "media plays at the speed it is given, also after a seek and a pause", Speed_IsTheSpeedOfTheMediaAlsoAfterASeekAndAPause),
+		new("reopenlevels", "media that is opened again keeps its speed, and stays paused when it was paused", MediaOpenedAgain_KeepsItsSpeedAndStaysPaused) { Vector = new MultiPeriodTestVector(new PeriodCut(PeriodSource.Clear, 0, 60)) },
 		new("reopen", "media that is opened again and again plays, and leaves almost nothing behind", MediaOpenedAgainAndAgain_LeavesAlmostNoHandlesBehind),
 		new("hardwarereopen", "video for hardware DRM only that is opened again and again plays, and leaves almost nothing behind", MediaOpenedAgainAndAgain_LeavesAlmostNoHandlesBehind) { Vector = CreateHardwareDrmVideo(has288pVideo: true) },
 		new("temporary", "a license that may not be stored plays 8 s", ProtectedMedia_GetsALicenseAndPlays) { Vector = new MicrosoftTestVector(unrestrictedLicense) },
@@ -636,6 +637,36 @@ static class PlaybackScenarios
 			Console.WriteLine($"  {moment} the media plays at {speed:F2}x");
 			PlaybackSession.AssertTrue(Math.Abs(speed - expectedSpeed) < expectedSpeed * 0.15, $"{moment} the media plays at {speed:F2}x instead of {expectedSpeed}x");
 		}
+	}
+
+	static async Task MediaOpenedAgain_KeepsItsSpeedAndStaysPaused(PlaybackSession session)
+	{
+		// Arrange
+		const double speed = 2;
+		await session.PlayFromStartAsync();
+		session.Player.SetRate(speed);
+
+		// Act
+		session.Reopen();
+
+		// Assert: it plays without a call of Play
+		await session.WaitForPositionAsync(2_000, "the media that was opened again never played 2 s");
+		var start = session.Position;
+		var clock = Stopwatch.StartNew();
+		await Task.Delay(4000);
+		var speedAfterwards = (session.Position - start) / clock.Elapsed;
+		PlaybackSession.AssertTrue(Math.Abs(speedAfterwards - speed) < speed * 0.15, $"the media that was opened again plays at {speedAfterwards:F2}x instead of {speed}x");
+
+		// Act
+		session.Player.Pause();
+		await session.WaitUntilAsync(s => s.State is (int)PlayReadyNativeState.Paused, TimeSpan.FromSeconds(10), "Pause never reached Paused");
+		session.Reopen();
+		await session.WaitUntilAsync(s => s.Handle is not 0 && s.State is (int)PlayReadyNativeState.Paused, TimeSpan.FromSeconds(60), "the media that was opened again never became paused");
+		var pausedPosition = session.Position;
+		await Task.Delay(2000);
+
+		// Assert
+		PlaybackSession.AssertTrue(session.Position - pausedPosition < TimeSpan.FromMilliseconds(200), $"the paused media played on from {pausedPosition.TotalSeconds:F1} s to {session.Position.TotalSeconds:F1} s");
 	}
 
 	static async Task MediaOpenedAgainAndAgain_LeavesAlmostNoHandlesBehind(PlaybackSession session)

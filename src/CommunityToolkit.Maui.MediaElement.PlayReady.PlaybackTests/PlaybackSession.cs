@@ -19,7 +19,8 @@ sealed partial class PlaybackSession : IDisposable
 		this.openRequest = openRequest;
 		this.audioTracks = audioTracks;
 		videoQuality = new AdaptiveVideoQuality(openRequest.VideoTracks);
-		Player = Open(openRequest with { AudioTrack = audioTracks.FirstOrDefault() });
+		Player = new PlayReadyNativePlayer(DataFolder);
+		Player.Start(openRequest with { AudioTrack = audioTracks.FirstOrDefault() });
 		Duration = duration;
 	}
 
@@ -80,27 +81,21 @@ sealed partial class PlaybackSession : IDisposable
 		return new DashTrack(shortPeriod, [shortPeriod]);
 	}
 
-	static PlayReadyNativePlayer Open(PlayReadyOpenRequest openRequest)
-	{
-		var player = new PlayReadyNativePlayer(DataFolder);
-		player.Start(openRequest);
-		return player;
-	}
-
 	/// <summary>Opens the media again with another audio track, as PlayReadyMediaPlayer does when the user selects one.</summary>
 	public void ReopenWithAudioTrack(int index)
 	{
-		Player.Dispose();
-		videoQuality.ForgetRequest();
-		Player = Open(openRequest with { AudioTrack = audioTracks[index], VideoTrackIndex = videoQuality.CurrentIndex });
+		Reopen(openRequest with { AudioTrack = audioTracks[index], VideoTrackIndex = videoQuality.CurrentIndex });
 	}
 
 	/// <summary>Closes the media and opens it again from its start.</summary>
-	public void Reopen()
+	public void Reopen() => Reopen(openRequest with { AudioTrack = audioTracks.FirstOrDefault() });
+
+	void Reopen(PlayReadyOpenRequest nextOpenRequest)
 	{
 		Player.Dispose();
 		videoQuality.ForgetRequest();
-		Player = Open(openRequest with { AudioTrack = audioTracks.FirstOrDefault() });
+		Player = Player.CreateReplacement();
+		Player.Start(nextOpenRequest);
 	}
 
 	public static void AssertTrue(bool condition, string failureMessage)

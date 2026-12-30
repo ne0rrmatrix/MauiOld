@@ -276,12 +276,13 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 	}
 
 	/// <summary>
-	/// Opens the media again at the position where it is, with the selected audio track and the current video quality. The native component keeps the
-	/// speed and whether the media plays.
+	/// Opens the media again at the position where it is, with the selected audio track and the current video quality. It keeps the speed and
+	/// whether the media plays.
 	/// </summary>
 	void Reopen()
 	{
-		positionAfterReopening ??= appliedSeekSequence < requestedSeekSequence ? requestedSeekPosition : lastPosition;
+		var isSeekPending = appliedSeekSequence < requestedSeekSequence;
+		positionAfterReopening ??= isSeekPending ? requestedSeekPosition : lastPosition;
 		isReopening = true;
 		ApplyVolume();
 
@@ -293,7 +294,11 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		}
 
 		nativePlayer.Dispose();
-		nativePlayer = new PlayReadyNativePlayer();
+		nativePlayer = nativePlayer.CreateReplacement();
+
+		// The sequence numbers of a new player start at 0. A seek that is pending stays pending until the new player applies it.
+		appliedSeekSequence = 0;
+		requestedSeekSequence = isSeekPending ? 1UL : 0;
 		view.ForgetSwapChain();
 		videoQuality.ForgetRequest();
 		nativePlayer.Start(openRequest with { AudioTrack = audioTracks.ElementAtOrDefault(audioTrackIndex), VideoTrackIndex = videoQuality.CurrentIndex });

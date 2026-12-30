@@ -43,7 +43,7 @@ sealed record PlayReadyOpenRequest
 }
 
 /// <summary>Blittable mirror of the native <c>CtmPlayReadySnapshot</c>. Field order and types must match exactly —
-/// this is read straight out of native process-global atomics on every poll.</summary>
+/// this is read straight out of the atomics of the native session on every poll.</summary>
 [StructLayout(LayoutKind.Sequential)]
 struct PlayReadyNativeSnapshot
 {
@@ -111,8 +111,11 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 
 	readonly string dataRoot;
 
-	// The native session is a process-global singleton: this id ties its snapshot and its stop to this player
+	// One native session runs at a time in a process: stopping a session stops the ones with lower ids too
 	readonly ulong sessionId = (ulong)Interlocked.Increment(ref lastSessionId);
+
+	// Invalid when the native module is unavailable: the native calls then do nothing
+	readonly PlayReadyNativeSessionHandle session = CreateSession();
 
 	// Cancels the license request when the player is disposed: the native session waits for a request in flight before it
 	// ends, and the next player cannot open until it has
@@ -123,6 +126,12 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 	volatile bool isDisposed;
 	volatile string? startupError;
 	volatile string? licenseError;
+
+	// What CreateReplacement passes on
+	bool shouldPlay = true;
+	double? volume;
+	double? rate;
+	nint videoWindowHandle;
 
 	public PlayReadyNativePlayer()
 		: this(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CommunityToolkit.Maui", "PlayReady"))
@@ -155,17 +164,43 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 		}
 	}
 
+	bool HasSession => !session.IsClosed && !session.IsInvalid;
+
+	/// <summary>Creates a player that opens media in place of this one, which can be disposed already. It has the data folder, volume, speed
+	/// and window of this player, and plays or pauses as this player was asked to.</summary>
+	public PlayReadyNativePlayer CreateReplacement()
+	{
+		var player = new PlayReadyNativePlayer(dataRoot);
+		player.SetVideoWindow(videoWindowHandle);
+		if (volume is double currentVolume)
+		{
+			player.SetVolume(currentVolume);
+		}
+
+		if (rate is double currentRate)
+		{
+			player.SetRate(currentRate);
+		}
+
+		if (!shouldPlay)
+		{
+			player.Pause();
+		}
+
+		return player;
+	}
+
 	/// <summary>The most recent license-acquisition failure, if any (surfaced separately from the native snapshot's
 	/// <see cref="PlayReadyNativeSnapshot.ErrorHr"/> because a relay failure never reaches the native error state on
 	/// an old/permissive native build — it just leaves the key unusable).</summary>
 	public string? LastLicenseError => licenseError;
 
 	/// <summary>Starts the native backend on a dedicated MTA background thread (the native session is MTA-affine and
-	/// blocks for the lifetime of playback). No-op if a session is already running.</summary>
+	/// blocks for the lifetime of playback). A player starts once: later calls do nothing.</summary>
 	public void Start(PlayReadyOpenRequest openRequest)
 	{
 		ObjectDisposedException.ThrowIf(isDisposed, this);
-		if (thread?.IsAlive is true)
+		if (thread is not null)
 		{
 			return;
 		}
@@ -211,9 +246,9 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 			var callback = (nint)(delegate* unmanaged[Stdcall]<nint, byte*, int, char*, delegate* unmanaged[Stdcall]<nint, byte*, int, void>, nint, int>)&LicenseThunk;
 			var ctx = GCHandle.ToIntPtr(self);
 
-			var hr = Native.CtmPlayReadyRunEx(dataRoot, ref desc, callback, ctx);
+			var hr = Native.CtmPlayReadyRunEx(session, dataRoot, ref desc, callback, ctx);
 
-			// The native session is a process-global singleton (a CAS latch inside CtmPlayReadyRunEx): an older session
+			// One native session runs at a time (a CAS latch inside CtmPlayReadyRunEx): an older session
 			// that is still closing makes this open fail with ERROR_BUSY. The older sessions are stopped (this one and
 			// newer ones are not) and the open is retried for a bounded time; past it, the media fails instead of
 			// staying in Opening.
@@ -224,7 +259,7 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 				{
 					Native.CtmPlayReadyStopSession(sessionId - 1);
 					Thread.Sleep(200);
-					hr = Native.CtmPlayReadyRunEx(dataRoot, ref desc, callback, ctx);
+					hr = Native.CtmPlayReadyRunEx(session, dataRoot, ref desc, callback, ctx);
 				}
 
 				if (hr == errorBusy && !isDisposed)
@@ -232,6 +267,15 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 					startupError = "PlayReady could not open the media: the previous PlayReady media is still closing.";
 				}
 			}
+
+			if (session.IsInvalid)
+			{
+				startupError = "PlayReady could not open the media: there is not enough memory.";
+			}
+		}
+		catch (ObjectDisposedException) when (isDisposed)
+		{
+			// The player was disposed before its session ran
 		}
 		catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or MarshalDirectiveException)
 		{
@@ -425,36 +469,63 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 	static string? FormatHeaderLines(IDictionary<string, string> headers) =>
 		headers.Count is 0 ? null : string.Join('\n', headers.Select(h => $"{h.Key}: {h.Value}"));
 
-	public void Play() => TryInvoke(static () => Native.CtmPlayReadyPlay());
-
-	public void Pause() => TryInvoke(static () => Native.CtmPlayReadyPause());
-
-	/// <summary>Asks the native session to seek. Returns the sequence number of the request, which the snapshot's
-	/// <see cref="PlayReadyNativeSnapshot.SeekAppliedSeq"/> reaches once the seek is applied; 0 when the native module is unavailable.</summary>
-	public ulong Seek(TimeSpan position, bool exact = true)
+	public void Play()
 	{
-		try
+		shouldPlay = true;
+		if (HasSession)
 		{
-			return Native.CtmPlayReadySeekEx((long)position.TotalMilliseconds, exact ? 0 : 1);
-		}
-		catch (DllNotFoundException)
-		{
-			return 0;
+			Native.CtmPlayReadyPlay(session);
 		}
 	}
 
-	public void SetVolume(double volume) => TryInvoke(() => Native.CtmPlayReadySetVolume(Math.Clamp(volume, 0, 1)));
+	public void Pause()
+	{
+		shouldPlay = false;
+		if (HasSession)
+		{
+			Native.CtmPlayReadyPause(session);
+		}
+	}
 
-	public void SetRate(double rate) => TryInvoke(() => Native.CtmPlayReadySetRate(rate <= 0 ? 1 : rate));
+	/// <summary>Asks the native session to seek. Returns the sequence number of the request, which the snapshot's
+	/// <see cref="PlayReadyNativeSnapshot.SeekAppliedSeq"/> reaches once the seek is applied; 0 when the player is disposed or the native module is unavailable.</summary>
+	public ulong Seek(TimeSpan position, bool exact = true) =>
+		HasSession ? Native.CtmPlayReadySeekEx(session, (long)position.TotalMilliseconds, exact ? 0 : 1) : 0;
+
+	public void SetVolume(double volume)
+	{
+		var allowedVolume = Math.Clamp(volume, 0, 1);
+		this.volume = allowedVolume;
+		if (HasSession)
+		{
+			Native.CtmPlayReadySetVolume(session, allowedVolume);
+		}
+	}
+
+	public void SetRate(double rate)
+	{
+		var allowedRate = rate <= 0 ? 1 : rate;
+		this.rate = allowedRate;
+		if (HasSession)
+		{
+			Native.CtmPlayReadySetRate(session, allowedRate);
+		}
+	}
 
 	/// <summary>Tells Windows which window shows the video, so that it can protect the display that the window is on when a license
 	/// asks for HDCP. The session reads it when it creates its media engine, after the license arrived.</summary>
-	public void SetVideoWindow(nint windowHandle) => TryInvoke(() => Native.CtmPlayReadySetVideoWindow(windowHandle));
+	public void SetVideoWindow(nint windowHandle)
+	{
+		videoWindowHandle = windowHandle;
+		if (HasSession)
+		{
+			Native.CtmPlayReadySetVideoWindow(session, windowHandle);
+		}
+	}
 
 	/// <summary>Reads the current native state/position/duration/surface-handle snapshot of this player's session. Returns
-	/// <see langword="false"/> while the native session is not this player's (the previous session's values must not be
-	/// reported as this media's), and when the native module is unavailable (never thrown as
-	/// <see cref="DllNotFoundException"/> — callers poll this every tick and must not crash a missing-DLL install).</summary>
+	/// <see langword="false"/> while the session does not run yet, once the player is disposed, and when the native module is unavailable
+	/// (never thrown as <see cref="DllNotFoundException"/> — callers poll this every tick and must not crash a missing-DLL install).</summary>
 	public bool TryGetSnapshot(out PlayReadyNativeSnapshot snapshot)
 	{
 		if (startupError is string error && error.Length > 0)
@@ -464,24 +535,13 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 			return true;
 		}
 
-		try
+		if (HasSession && Native.CtmPlayReadyGetSnapshot(session, out snapshot) >= 0 && snapshot.State is not (int)PlayReadyNativeState.Idle)
 		{
-			// Read between two reads of the session id: a session that starts meanwhile is not mixed into this one
-			if (Native.CtmPlayReadyGetSessionId() != sessionId
-				|| Native.CtmPlayReadyGetSnapshot(out snapshot) < 0
-				|| Native.CtmPlayReadyGetSessionId() != sessionId)
-			{
-				snapshot = default;
-				return false;
-			}
-
 			return true;
 		}
-		catch (DllNotFoundException)
-		{
-			snapshot = default;
-			return false;
-		}
+
+		snapshot = default;
+		return false;
 	}
 
 	/// <summary>
@@ -492,10 +552,15 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 	public ulong SelectVideoTrack(int index, bool keepsBuffer)
 	{
 		var openRequest = request ?? throw new InvalidOperationException("The player has not started.");
+		if (!HasSession)
+		{
+			return 0;
+		}
+
 		var track = AllocateNativeTrack(openRequest.VideoTracks[index]);
 		try
 		{
-			return Native.CtmPlayReadySelectVideoRepresentation(index, in track, keepsBuffer ? 1 : 0);
+			return Native.CtmPlayReadySelectVideoRepresentation(session, index, in track, keepsBuffer ? 1 : 0);
 		}
 		finally
 		{
@@ -506,29 +571,27 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 	/// <summary>Reads what <see cref="VideoQualitySelector"/> needs, under the same conditions as <see cref="TryGetSnapshot"/>.</summary>
 	public bool TryGetQualitySnapshot(out PlayReadyNativeQualitySnapshot snapshot)
 	{
+		if (startupError is null
+			&& HasSession
+			&& Native.CtmPlayReadyGetSnapshotV2(session, out snapshot, (uint)sizeof(PlayReadyNativeQualitySnapshot)) >= 0
+			&& snapshot.Snapshot.State is not (int)PlayReadyNativeState.Idle)
+		{
+			return true;
+		}
+
 		snapshot = default;
-		try
-		{
-			return startupError is null
-				&& Native.CtmPlayReadyGetSessionId() == sessionId
-				&& Native.CtmPlayReadyGetSnapshotV2(out snapshot, (uint)sizeof(PlayReadyNativeQualitySnapshot)) >= 0
-				&& Native.CtmPlayReadyGetSessionId() == sessionId;
-		}
-		catch (DllNotFoundException)
-		{
-			return false;
-		}
+		return false;
 	}
 
-	static void TryInvoke(Action nativeCall)
+	static PlayReadyNativeSessionHandle CreateSession()
 	{
 		try
 		{
-			nativeCall();
+			return Native.CtmPlayReadyCreateSession();
 		}
-		catch (DllNotFoundException)
+		catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
 		{
-			// Native module unavailable — transport calls become no-ops rather than crashing the caller.
+			return new PlayReadyNativeSessionHandle();
 		}
 	}
 
@@ -545,15 +608,14 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 		}
 
 		isDisposed = true;
-		try
+		if (HasSession)
 		{
-			// Stops this player's session even when it has not started yet, and never the session of a newer player
+			// Stops this player's session even when it does not run yet, and never the session of a newer player
 			Native.CtmPlayReadyStopSession(sessionId);
 		}
-		catch (DllNotFoundException)
-		{
-			// Native module was never available — nothing to stop.
-		}
+
+		// The native session lives until the thread that runs it has left it
+		session.Dispose();
 
 		licenseRequestCancellation.Cancel();
 		licenseRequestCancellation.Dispose();
@@ -611,40 +673,55 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 
 	static partial class Native
 	{
+		[LibraryImport(nativeLibraryName)]
+		internal static partial PlayReadyNativeSessionHandle CtmPlayReadyCreateSession();
+
+		[LibraryImport(nativeLibraryName)]
+		internal static partial void CtmPlayReadyCloseSession(nint session);
+
 		[LibraryImport(nativeLibraryName, StringMarshalling = StringMarshalling.Utf16)]
-		internal static partial int CtmPlayReadyRunEx(string baseDir, ref NativeOpenDesc desc, nint licenseCallback, nint licenseCtx);
+		internal static partial int CtmPlayReadyRunEx(PlayReadyNativeSessionHandle session, string baseDir, ref NativeOpenDesc desc, nint licenseCallback, nint licenseCtx);
 
 		[LibraryImport(nativeLibraryName)]
-		internal static partial int CtmPlayReadyGetSnapshot(out PlayReadyNativeSnapshot value);
+		internal static partial int CtmPlayReadyGetSnapshot(PlayReadyNativeSessionHandle session, out PlayReadyNativeSnapshot value);
 
 		[LibraryImport(nativeLibraryName)]
-		internal static partial int CtmPlayReadyGetSnapshotV2(out PlayReadyNativeQualitySnapshot value, uint size);
+		internal static partial int CtmPlayReadyGetSnapshotV2(PlayReadyNativeSessionHandle session, out PlayReadyNativeQualitySnapshot value, uint size);
 
 		[LibraryImport(nativeLibraryName)]
-		internal static partial ulong CtmPlayReadySelectVideoRepresentation(int index, in NativeTrack track, int keepsBuffer);
+		internal static partial ulong CtmPlayReadySelectVideoRepresentation(PlayReadyNativeSessionHandle session, int index, in NativeTrack track, int keepsBuffer);
 
 		[LibraryImport(nativeLibraryName)]
-		internal static partial ulong CtmPlayReadyPlay();
+		internal static partial ulong CtmPlayReadyPlay(PlayReadyNativeSessionHandle session);
 
 		[LibraryImport(nativeLibraryName)]
-		internal static partial ulong CtmPlayReadyPause();
+		internal static partial ulong CtmPlayReadyPause(PlayReadyNativeSessionHandle session);
 
 		[LibraryImport(nativeLibraryName)]
 		internal static partial void CtmPlayReadyStopSession(ulong sessionId);
 
 		[LibraryImport(nativeLibraryName)]
-		internal static partial ulong CtmPlayReadyGetSessionId();
+		internal static partial ulong CtmPlayReadySeekEx(PlayReadyNativeSessionHandle session, long positionMs, int mode);
 
 		[LibraryImport(nativeLibraryName)]
-		internal static partial ulong CtmPlayReadySeekEx(long positionMs, int mode);
+		internal static partial ulong CtmPlayReadySetVolume(PlayReadyNativeSessionHandle session, double volume);
 
 		[LibraryImport(nativeLibraryName)]
-		internal static partial ulong CtmPlayReadySetVolume(double volume);
+		internal static partial ulong CtmPlayReadySetRate(PlayReadyNativeSessionHandle session, double rate);
 
 		[LibraryImport(nativeLibraryName)]
-		internal static partial ulong CtmPlayReadySetRate(double rate);
+		internal static partial void CtmPlayReadySetVideoWindow(PlayReadyNativeSessionHandle session, nint window);
+	}
 
-		[LibraryImport(nativeLibraryName)]
-		internal static partial void CtmPlayReadySetVideoWindow(nint window);
+	/// <summary>Owns a native playback session. A call that uses the handle keeps the session until it returns.</summary>
+	sealed partial class PlayReadyNativeSessionHandle() : SafeHandle(0, ownsHandle: true)
+	{
+		public override bool IsInvalid => handle is 0;
+
+		protected override bool ReleaseHandle()
+		{
+			Native.CtmPlayReadyCloseSession(handle);
+			return true;
+		}
 	}
 }
