@@ -89,4 +89,5 @@ When a feature needs a newer OS version than the library's minimum for that plat
 * [.github/instructions/device-tests.instructions.md](.github/instructions/device-tests.instructions.md): device tests
 * [.github/instructions/mobile-memory-leaks.instructions.md](.github/instructions/mobile-memory-leaks.instructions.md): memory leaks on mobile
 * [.github/instructions/handler-lifecycle.instructions.md](.github/instructions/handler-lifecycle.instructions.md): handler lifecycle (`CreatePlatformView` runs once per handler)
+* [src/CommunityToolkit.Maui.MediaElement.PlayReady/MAINTAINERS.md](src/CommunityToolkit.Maui.MediaElement.PlayReady/MAINTAINERS.md): the PlayReady package: build, native code map, rules for changes, tests, security reports
 * [CONTRIBUTING.md](CONTRIBUTING.md): contribution process
