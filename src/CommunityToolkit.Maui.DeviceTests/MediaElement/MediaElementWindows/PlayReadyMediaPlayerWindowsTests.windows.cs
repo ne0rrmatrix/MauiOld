@@ -1,4 +1,5 @@
 using System.Text;
+using CommunityToolkit.Maui.Core;
 using CommunityToolkit.Maui.PlayReady;
 using CommunityToolkit.Maui.Primitives;
 using AppBarButton = Microsoft.UI.Xaml.Controls.AppBarButton;
@@ -30,12 +31,20 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 		}
 	}
 
-	static AppBarButton? FindButton(DependencyObject parent, string name) =>
+	internal static AppBarButton? FindButton(DependencyObject parent, string name) =>
 		GetDescendants(parent).OfType<AppBarButton>().FirstOrDefault(b => b.Name == name);
 
-	static AppBarButton? FindFullScreenButton(DependencyObject parent) => FindButton(parent, "FullWindowButton");
-
 	static bool IsButtonShown(DependencyObject parent, string name) => FindButton(parent, name) is AppBarButton { Visibility: Visibility.Visible };
+
+	static DrmTransportOverlay NewControls(double width) => new()
+	{
+		EnterFullScreenText = CustomTransportControls.LoadEnterFullScreenText(),
+		ExitFullScreenText = CustomTransportControls.LoadExitFullScreenText(),
+		EnterPictureInPictureText = CustomTransportControls.LoadEnterPictureInPictureText(),
+		ExitPictureInPictureText = CustomTransportControls.LoadExitPictureInPictureText(),
+		Width = width,
+		Height = 270,
+	};
 
 	async Task RunWithControlsAsync(double width, IReadOnlyList<string> captionTracks, IReadOnlyList<string> audioTracks, Func<DrmTransportOverlay, Task> body)
 	{
@@ -44,12 +53,8 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 		var handler = await ConnectAsync(NewMediaElement());
 		var controls = await InvokeOnMainThreadAsync(() =>
 		{
-			var controls = new DrmTransportOverlay("Full screen", "Exit full screen")
-			{
-				Style = handler.MauiView.TransportControlsStyle,
-				Width = width,
-				Height = 270,
-			};
+			var controls = NewControls(width);
+			controls.Style = handler.MauiView.TransportControlsStyle;
 			controls.SetTracks(captionTracks, audioTracks);
 			return controls;
 		});
@@ -91,52 +96,93 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 		return checkedTracks;
 	}
 
-	// The controls share the template of the MediaElement's controls, in which WinUI names every button except this one: without the name, Narrator
+	// The controls share the template of the MediaElement's controls, in which WinUI names every button except these two: without the name, Narrator
 	// reads only "app bar button" and hovering shows no tooltip (#3499).
 	[Theory]
-	[InlineData(false)]
-	[InlineData(true)]
-	public async Task TheFullScreenButtonIsNamedForWhatItOffersAlsoWhenTheStateWasSetBeforeTheTemplateLoaded(bool isShownFullScreenBeforeTheTemplateLoads)
+	[InlineData(MediaElementScreenState.Default, MediaElementScreenState.FullScreen)]
+	[InlineData(MediaElementScreenState.FullScreen, MediaElementScreenState.PictureInPicture)]
+	[InlineData(MediaElementScreenState.PictureInPicture, MediaElementScreenState.Default)]
+	public async Task TheScreenButtonsAreNamedForWhatTheyOfferAlsoWhenTheStateWasSetBeforeTheTemplateLoaded(MediaElementScreenState stateBeforeTheTemplateLoads, MediaElementScreenState laterState)
 	{
 		// Arrange
 		SetupWindowsBuilder();
 		await RequireMediaPlayerAsync();
 		var handler = await ConnectAsync(NewMediaElement());
-		var enterFullScreenText = CustomTransportControls.LoadEnterFullScreenText();
-		var exitFullScreenText = CustomTransportControls.LoadExitFullScreenText();
-		Assert.NotEqual(enterFullScreenText, exitFullScreenText);
-		var controls = await InvokeOnMainThreadAsync(() => new DrmTransportOverlay(enterFullScreenText, exitFullScreenText)
+		var controls = await InvokeOnMainThreadAsync(() =>
 		{
-			Style = handler.MauiView.TransportControlsStyle,
-			Width = 480,
-			Height = 270,
+			var controls = NewControls(width: 480);
+			controls.Style = handler.MauiView.TransportControlsStyle;
+			controls.UpdateScreenState(stateBeforeTheTemplateLoads);
+			controls.UpdateIsPictureInPictureButtonShown(true);
+			return controls;
 		});
-		await InvokeOnMainThreadAsync(() => controls.UpdateFullScreenButton(isShownFullScreenBeforeTheTemplateLoads));
 
 		await HostAsync(controls, async _ =>
 		{
 			// Act
-			await AssertionExtensions.AssertEventually(() => FindFullScreenButton(controls) is not null, 5000, 50, "The template of the controls never loaded.");
+			await AssertionExtensions.AssertEventually(() => FindButton(controls, "PictureInPictureButton") is { ActualWidth: > 0 }, 5000, 50, "The template of the controls never loaded.");
 
 			// Assert
-			AssertTheButtonOffersToLeaveFullScreen(isShownFullScreenBeforeTheTemplateLoads);
+			AssertTheButtonsOfferToLeave(stateBeforeTheTemplateLoads);
 
 			// Act
-			controls.UpdateFullScreenButton(!isShownFullScreenBeforeTheTemplateLoads);
+			controls.UpdateScreenState(laterState);
 
 			// Assert
-			AssertTheButtonOffersToLeaveFullScreen(!isShownFullScreenBeforeTheTemplateLoads);
+			AssertTheButtonsOfferToLeave(laterState);
 		});
 
-		void AssertTheButtonOffersToLeaveFullScreen(bool isLeaveOffered)
+		void AssertTheButtonsOfferToLeave(MediaElementScreenState state)
 		{
-			var button = Assert.IsType<AppBarButton>(FindFullScreenButton(controls));
-			var expectedText = isLeaveOffered ? exitFullScreenText : enterFullScreenText;
+			AssertTheButtonOffers("FullWindowButton", state is MediaElementScreenState.FullScreen, controls.EnterFullScreenText, controls.ExitFullScreenText);
+			AssertTheButtonOffers("PictureInPictureButton", state is MediaElementScreenState.PictureInPicture, controls.EnterPictureInPictureText, controls.ExitPictureInPictureText);
+		}
+
+		void AssertTheButtonOffers(string buttonName, bool isLeaveOffered, string enterText, string exitText)
+		{
+			Assert.NotEqual(enterText, exitText);
+			var button = Assert.IsType<AppBarButton>(FindButton(controls, buttonName));
+			var expectedText = isLeaveOffered ? exitText : enterText;
 			Assert.Equal(expectedText, WinMediaAutomation.GetName(button));
 			Assert.Equal(expectedText, WinMediaAutomation.GetToolTipText(button));
 			Assert.Equal(isLeaveOffered, button.Icon is Microsoft.UI.Xaml.Controls.SymbolIcon { Symbol: Microsoft.UI.Xaml.Controls.Symbol.BackToWindow });
 		}
 	}
+
+	// The small window of picture-in-picture is narrower than all the buttons
+	[Theory]
+	[InlineData(700)]
+	[InlineData(240)]
+	public Task ThePictureInPictureButtonIsShownOnlyWhenAskedForAndRequestsPictureInPicture(double width) => RunWithControlsAsync(width, ["English"], ["English", "Commentary"], async controls =>
+	{
+		// Arrange
+		var requestCount = 0;
+		controls.PictureInPictureRequested += (_, _) => requestCount++;
+		await AssertionExtensions.AssertEventually(() => IsButtonShown(controls, "PlayPauseButton"), 5000, 50, "The buttons were never laid out.");
+		Assert.False(IsButtonShown(controls, "PictureInPictureButton"));
+
+		// Act
+		controls.UpdateIsPictureInPictureButtonShown(true);
+
+		// Assert
+		await AssertionExtensions.AssertEventually(
+			() => new[] { "PlayPauseButton", "PictureInPictureButton", "FullWindowButton" }.All(name =>
+				FindButton(controls, name) is AppBarButton { Visibility: Visibility.Visible, ActualWidth: > 0 } button
+				&& button.TransformToVisual(controls).TransformPoint(new(button.ActualWidth, 0)).X <= width),
+			5000, 50, $"A button is missing or cut off at {width}.");
+
+		// Act
+		WinMediaAutomation.Invoke(Assert.IsType<AppBarButton>(FindButton(controls, "PictureInPictureButton")));
+
+		// Assert
+		await AssertionExtensions.AssertEventually(() => requestCount is 1, 5000, 50, "The button did not request picture-in-picture.");
+
+		// Act
+		controls.UpdateIsPictureInPictureButtonShown(false);
+
+		// Assert
+		Assert.False(IsButtonShown(controls, "PictureInPictureButton"));
+	});
 
 	[Theory]
 	[InlineData(-10, 60, 0)]
@@ -336,7 +382,7 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 	{
 		// Arrange
 		SetupWindowsBuilder();
-		var view = await InvokeOnMainThreadAsync(() => new PlayReadyVideoView(new DrmTransportOverlay("Full screen", "Exit full screen")) { Width = 480, Height = 270 });
+		var view = await InvokeOnMainThreadAsync(() => new PlayReadyVideoView(NewControls(width: 480)) { Width = 480, Height = 270 });
 
 		await HostAsync(view, async _ =>
 		{
@@ -362,7 +408,7 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 	{
 		// Arrange
 		SetupWindowsBuilder();
-		var view = await InvokeOnMainThreadAsync(() => new PlayReadyVideoView(new DrmTransportOverlay("Full screen", "Exit full screen")) { Width = 480, Height = 270 });
+		var view = await InvokeOnMainThreadAsync(() => new PlayReadyVideoView(NewControls(width: 480)) { Width = 480, Height = 270 });
 		var isInWindowBeforeItIsShown = await InvokeOnMainThreadAsync(() => view.TryGetWindowHandle(out _));
 
 		await HostAsync(view, window =>

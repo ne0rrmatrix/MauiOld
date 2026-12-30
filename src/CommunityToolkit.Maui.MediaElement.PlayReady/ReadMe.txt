@@ -67,6 +67,8 @@ Play, Pause, Stop, SeekTo, Speed, Volume, ShouldMute, ShouldLoopPlayback, Should
 
 As for other media, the transport controls have a captions button when the media has captions, and an audio button when it has more than one audio track. Captions are off until the user selects them, and selecting the same captions again turns them off. They are shown in the user's caption style (Windows Settings, Accessibility, Captions). Another audio track opens the media again at the same position, so playback pauses for a few seconds and the state is Buffering meanwhile.
 
+Full screen and picture-in-picture (ShouldAllowPictureInPicture) also work as they do for other media, and a playlist can change between protected and other media in both.
+
 ## Requirements
 
 - Windows 10 version 2004 (10.0.19041) or later, x64 or ARM64: on an older version a protected source fails with MediaFailed, and `UseMauiCommunityToolkitMediaElementPlayReady` is marked `[SupportedOSPlatform("windows10.0.19041.0")]`. The PlayReady CDM is part of Windows; the N editions need the Media Feature Pack.

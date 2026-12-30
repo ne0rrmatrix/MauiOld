@@ -401,6 +401,56 @@ public class PlayReadyPlaybackWindowsTests : WinMediaTestBase
 	}
 
 	[Fact]
+	public async Task ProtectedMediaPlaysOnWhenItEntersAndLeavesPictureInPicture()
+	{
+		// Arrange
+		var view = NewMediaElement(view =>
+		{
+			view.ShouldAutoPlay = true;
+			view.ShouldMute = true;
+			view.ShouldShowPlaybackControls = true;
+			view.ShouldAllowPictureInPicture = true;
+		});
+		var failures = RecordFailures(view);
+		var states = new List<MediaElementState>();
+		view.StateChanged += (_, e) => states.Add(e.NewState);
+
+		async Task AssertItPlaysOnAsync()
+		{
+			var position = view.Position;
+			await WaitUntilOnUiAsync(() => view.Position > position + TimeSpan.FromSeconds(3) || failures.Any(), "The protected media did not play on for 3 s.", openTimeoutMilliseconds);
+			Assert.Empty(failures.Select(f => f.ErrorMessage));
+			Assert.Empty(states);
+		}
+
+		await RunInThePageAsync(view, async () =>
+		{
+			view.Source = NewTestSource();
+			await WaitUntilOnUiAsync(() => view.Position > TimeSpan.FromSeconds(1) || failures.Any(), "The protected media never played 1 s.", openTimeoutMilliseconds);
+			Assert.Empty(failures.Select(f => f.ErrorMessage));
+			states.Clear();
+			var videoView = Assert.Single(Assert.IsType<WinMediaHandler>(view.Handler).MauiView.Children.OfType<PlayReadyVideoView>());
+			var controls = Assert.Single(videoView.Children.OfType<DrmTransportOverlay>());
+			var button = Assert.IsType<Microsoft.UI.Xaml.Controls.AppBarButton>(PlayReadyMediaPlayerWindowsTests.FindButton(controls, "PictureInPictureButton"));
+			Assert.Equal(Visibility.Visible, button.Visibility);
+
+			// Act
+			WinMediaAutomation.Invoke(button);
+
+			// Assert
+			await WaitUntilOnUiAsync(() => view.FullScreenState is MediaElementScreenState.PictureInPicture, "The button did not enter picture-in-picture.");
+			await AssertItPlaysOnAsync();
+
+			// Act
+			WinMediaAutomation.Invoke(button);
+
+			// Assert
+			await WaitUntilOnUiAsync(() => view.FullScreenState is MediaElementScreenState.Default, "The button did not leave picture-in-picture.");
+			await AssertItPlaysOnAsync();
+		});
+	}
+
+	[Fact]
 	public async Task ThePlayerAndItsViewAreCollectedOnceTheSourceOfTheMediaElementIsReplaced()
 	{
 		// Arrange

@@ -28,6 +28,16 @@ public interface IProtectedMediaPlayerHost
 	string ExitFullScreenText { get; }
 
 	/// <summary>
+	/// Gets the name and tooltip of the picture-in-picture button while the view is not in picture-in-picture, in the language of the other transport controls.
+	/// </summary>
+	string EnterPictureInPictureText { get; }
+
+	/// <summary>
+	/// Gets the name and tooltip of the picture-in-picture button while the view is in picture-in-picture, in the language of the other transport controls.
+	/// </summary>
+	string ExitPictureInPictureText { get; }
+
+	/// <summary>
 	/// Reports that the playback state changed.
 	/// </summary>
 	/// <param name="state">The new state.</param>
@@ -75,4 +85,9 @@ public interface IProtectedMediaPlayerHost
 	/// Shows the player's view full screen, or leaves full screen.
 	/// </summary>
 	void ToggleFullScreen();
+
+	/// <summary>
+	/// Shows the player's view in picture-in-picture, or leaves picture-in-picture.
+	/// </summary>
+	void TogglePictureInPicture();
 }

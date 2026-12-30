@@ -158,7 +158,13 @@ partial class MediaManager : IDisposable
 
 	// For the close of picture-in-picture, where the view pauses the native player itself. Not PlatformPause(): it ends the request to keep the
 	// screen on, which the play button of the controls does not make again
-	internal void WithdrawPlayRequest() => isPlayRequested = false;
+	internal void WithdrawPlayRequest()
+	{
+		isPlayRequested = false;
+
+		// Protected media that is still opening has no player to pause yet
+		shouldPlayOpenedProtectedMedia = false;
+	}
 
 	protected virtual partial void PlatformPlay()
 	{
@@ -1419,6 +1425,10 @@ partial class MediaManager : IDisposable
 
 		public string ExitFullScreenText => CustomTransportControls.LoadExitFullScreenText();
 
+		public string EnterPictureInPictureText => CustomTransportControls.LoadEnterPictureInPictureText();
+
+		public string ExitPictureInPictureText => CustomTransportControls.LoadExitPictureInPictureText();
+
 		IMediaElement? MediaElement => isDetached || manager.isDisposed ? null : manager.MediaElement;
 
 		public void Detach() => isDetached = true;
@@ -1486,6 +1496,14 @@ partial class MediaManager : IDisposable
 			if (MediaElement is not null)
 			{
 				manager.mauiMediaElement?.ToggleFullScreen();
+			}
+		}
+
+		public void TogglePictureInPicture()
+		{
+			if (MediaElement is not null)
+			{
+				manager.mauiMediaElement?.TogglePictureInPicture();
 			}
 		}
 	}

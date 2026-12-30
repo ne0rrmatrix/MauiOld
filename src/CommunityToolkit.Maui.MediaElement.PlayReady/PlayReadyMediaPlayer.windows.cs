@@ -118,7 +118,13 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 			captionHttpClient.DefaultRequestHeaders.TryAddWithoutValidation(name, value);
 		}
 
-		transportControls = new DrmTransportOverlay(host.EnterFullScreenText, host.ExitFullScreenText);
+		transportControls = new DrmTransportOverlay
+		{
+			EnterFullScreenText = host.EnterFullScreenText,
+			ExitFullScreenText = host.ExitFullScreenText,
+			EnterPictureInPictureText = host.EnterPictureInPictureText,
+			ExitPictureInPictureText = host.ExitPictureInPictureText,
+		};
 		if (host.TransportControlsStyle is Style style)
 		{
 			transportControls.Style = style;
@@ -135,6 +141,7 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 		transportControls.VolumeChanged += (_, volume) => host.ReportVolumeChanged(volume);
 		transportControls.MuteChanged += (_, isMuted) => host.ReportMuteChanged(isMuted);
 		transportControls.FullScreenRequested += (_, _) => host.ToggleFullScreen();
+		transportControls.PictureInPictureRequested += (_, _) => host.TogglePictureInPicture();
 		transportControls.SetTracks([.. captionTracks.Select(t => t.Label)], [.. audioTracks.Select(t => t.Label)]);
 		transportControls.CaptionTrackSelected += (_, index) => ShowCaptionTrack(index);
 		transportControls.AudioTrackSelected += (_, index) => SwitchAudioTrack(index);
@@ -230,7 +237,10 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 
 	public void SetAspect(Aspect aspect) => view.SetAspect(aspect);
 
-	public void SetIsShownFullScreen(bool isShownFullScreen) => transportControls.UpdateFullScreenButton(isShownFullScreen);
+	public void SetScreenState(MediaElementScreenState screenState) => transportControls.UpdateScreenState(screenState);
+
+	public void SetIsPictureInPictureButtonShown(bool isPictureInPictureButtonShown) =>
+		transportControls.UpdateIsPictureInPictureButtonShown(isPictureInPictureButtonShown);
 
 	public void Dispose()
 	{

@@ -78,9 +78,16 @@ public interface IProtectedMediaPlayer : IDisposable
 	void SetAspect(Aspect aspect);
 
 	/// <summary>
-	/// Tells the player whether <see cref="View"/> is shown full screen, for its full-screen button. The window can enter or leave full
-	/// screen without the view doing so (F11, for example), so the player cannot tell this from the window.
+	/// Tells the player where <see cref="View"/> is shown, for its full-screen and picture-in-picture buttons. The window can enter or leave
+	/// full screen without the view doing so (F11, for example), so the player cannot tell this from the window.
 	/// </summary>
-	/// <param name="isShownFullScreen">Whether the view is shown full screen.</param>
-	void SetIsShownFullScreen(bool isShownFullScreen);
+	/// <param name="screenState">Whether the view is shown in the page, full screen or in picture-in-picture.</param>
+	void SetScreenState(MediaElementScreenState screenState);
+
+	/// <summary>
+	/// Shows or hides the picture-in-picture button of the transport controls. The MediaElement shows it for a video while
+	/// <see cref="IMediaElement.ShouldAllowPictureInPicture"/> is <see langword="true"/>, and always while picture-in-picture shows, so that the user can leave it.
+	/// </summary>
+	/// <param name="isPictureInPictureButtonShown">Whether the picture-in-picture button is shown.</param>
+	void SetIsPictureInPictureButtonShown(bool isPictureInPictureButtonShown);
 }

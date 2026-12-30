@@ -1,3 +1,4 @@
+using CommunityToolkit.Maui.Core;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
@@ -23,9 +24,8 @@ namespace CommunityToolkit.Maui.PlayReady;
 sealed partial class DrmTransportOverlay : MediaTransportControls
 {
 	readonly DispatcherTimer autoHideTimer;
-	readonly string enterFullScreenText;
-	readonly string exitFullScreenText;
-	bool isViewShownFullScreen;
+	MediaElementScreenState screenState = MediaElementScreenState.Default;
+	bool isPictureInPictureButtonShown;
 
 	AppBarButton? playPauseButton;
 	SymbolIcon? playPauseSymbol;
@@ -38,6 +38,7 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 	SymbolIcon? audioMuteSymbol;
 	WinSlider? volumeSlider;
 	AppBarButton? fullWindowButton;
+	AppBarButton? pictureInPictureButton;
 	AppBarButton? stopButton;
 	AppBarButton? zoomButton;
 	AppBarButton? skipBackwardButton;
@@ -78,6 +79,9 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 	/// <summary>Raised when the user requests fullscreen toggle.</summary>
 	public event EventHandler? FullScreenRequested;
 
+	/// <summary>Raised when the user requests picture-in-picture, or to leave it.</summary>
+	public event EventHandler? PictureInPictureRequested;
+
 	/// <summary>Raised when the user requests playback to stop.</summary>
 	public event EventHandler? StopRequested;
 
@@ -100,13 +104,8 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 	/// Initializes a new instance of the <see cref="DrmTransportOverlay"/> class. The player gives it the style of the
 	/// MediaElement's transport controls (IProtectedMediaPlayerHost.TransportControlsStyle).
 	/// </summary>
-	/// <param name="enterFullScreenText">The name and tooltip of the full-screen button while the view is in the page.</param>
-	/// <param name="exitFullScreenText">The name and tooltip of the full-screen button while the view is shown full screen.</param>
-	public DrmTransportOverlay(string enterFullScreenText, string exitFullScreenText)
+	public DrmTransportOverlay()
 	{
-		this.enterFullScreenText = enterFullScreenText;
-		this.exitFullScreenText = exitFullScreenText;
-
 		IsVolumeButtonVisible = true;
 		IsSeekBarVisible = true;
 		IsZoomButtonVisible = true;	
@@ -146,6 +145,18 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 		SizeChanged += (_, _) => LayOutButtons();
 	}
 
+	/// <summary>The name and tooltip of the full-screen button while the view is not shown full screen.</summary>
+	public required string EnterFullScreenText { get; init; }
+
+	/// <summary>The name and tooltip of the full-screen button while the view is shown full screen.</summary>
+	public required string ExitFullScreenText { get; init; }
+
+	/// <summary>The name and tooltip of the picture-in-picture button while the view is not in picture-in-picture.</summary>
+	public required string EnterPictureInPictureText { get; init; }
+
+	/// <summary>The name and tooltip of the picture-in-picture button while the view is in picture-in-picture.</summary>
+	public required string ExitPictureInPictureText { get; init; }
+
 	/// <summary>Fades the button and slider bar in or out.</summary>
 	void SetControlPanelVisible(bool isVisible)
 	{
@@ -170,6 +181,7 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 		audioMuteSymbol = GetTemplateChild("AudioMuteSymbol") as SymbolIcon;
 		volumeSlider = GetTemplateChild("VolumeSlider") as WinSlider;
 		fullWindowButton = GetTemplateChild("FullWindowButton") as AppBarButton;
+		pictureInPictureButton = GetTemplateChild("PictureInPictureButton") as AppBarButton;
 		stopButton = GetTemplateChild("StopButton") as AppBarButton;
 		zoomButton = GetTemplateChild("ZoomButton") as AppBarButton;
 		skipBackwardButton = GetTemplateChild("SkipBackwardButton") as AppBarButton;
@@ -193,7 +205,8 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 		audioMuteButton?.Click += OnMuteToggleClick;
 		volumeSlider?.ValueChanged += OnVolumeSliderChanged;
 		fullWindowButton?.Click += OnFullWindowClick;
-		ApplyFullScreenButtonState();
+		pictureInPictureButton?.Click += OnPictureInPictureClick;
+		ApplyScreenState();
 		stopButton?.Click += OnStopClick;
 		zoomButton?.Click += OnZoomClick;
 		skipBackwardButton?.Click += OnSkipBackwardClick;
@@ -209,6 +222,7 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 		ccSelectionButton?.IsEnabled = true;
 		audioTracksSelectionButton?.IsEnabled = true;
 		fullWindowButton?.IsEnabled = true;
+		pictureInPictureButton?.IsEnabled = true;
 		playPauseButton?.IsEnabled = true;
 		volumeMuteButton?.IsEnabled = true;
 		progressSlider?.IsEnabled = true;
@@ -307,7 +321,7 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 		var shownButtons = buttons.Where(IsOffered).ToList();
 		while (shownButtons.Sum(b => b.Width) > ActualWidth && shownButtons.Count > 1)
 		{
-			shownButtons.Remove(shownButtons.MinBy(b => MediaTransportControlsHelper.GetDropoutOrder(b) ?? 0) ?? shownButtons[0]);
+			shownButtons.Remove(shownButtons.MinBy(GetDropoutOrder) ?? shownButtons[0]);
 		}
 
 		foreach (var button in buttons)
@@ -318,6 +332,11 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 		CenterMiddleButtons(shownButtons);
 	}
 
+	// The template gives the picture-in-picture button a negative order, with which WinUI never drops it: without it, the user could not leave
+	// picture-in-picture, whose window is narrow
+	int GetDropoutOrder(AppBarButton button) =>
+		button == pictureInPictureButton ? int.MaxValue : MediaTransportControlsHelper.GetDropoutOrder(button) ?? 0;
+
 	// The Cast button is left out: it casts the media of a MediaPlayerElement, and does nothing here
 	bool IsOffered(AppBarButton button) =>
 		button == volumeMuteButton
@@ -327,6 +346,7 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 		|| button == playPauseButton
 		|| button == skipForwardButton
 		|| button == zoomButton
+		|| (button == pictureInPictureButton && isPictureInPictureButtonShown)
 		|| button == fullWindowButton;
 
 	void CenterMiddleButtons(List<AppBarButton> shownButtons)
@@ -418,6 +438,11 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 		FullScreenRequested?.Invoke(this, EventArgs.Empty);
 	}
 
+	void OnPictureInPictureClick(object sender, RoutedEventArgs e)
+	{
+		PictureInPictureRequested?.Invoke(this, EventArgs.Empty);
+	}
+
 	void OnStopClick(object sender, RoutedEventArgs e)
 	{
 		StopRequested?.Invoke(this, EventArgs.Empty);
@@ -505,6 +530,8 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 
 		fullWindowButton?.Click -= OnFullWindowClick;
 
+		pictureInPictureButton?.Click -= OnPictureInPictureClick;
+
 		stopButton?.Click -= OnStopClick;
 
 		zoomButton?.Click -= OnZoomClick;
@@ -520,29 +547,48 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 		commandBar?.Loaded -= OnCommandBarLoaded;
 	}
 
-	/// <summary>Shows the full-screen button's icon, name and tooltip for where the view is: the button leaves full screen while the view is shown full screen.</summary>
-	public void UpdateFullScreenButton(bool isShownFullScreen)
+	/// <summary>Shows the icons, names and tooltips of the full-screen and picture-in-picture buttons for where the view is: each button leaves what it entered.</summary>
+	public void UpdateScreenState(MediaElementScreenState screenState)
 	{
-		isViewShownFullScreen = isShownFullScreen;
-		ApplyFullScreenButtonState();
+		this.screenState = screenState;
+		ApplyScreenState();
 	}
 
-	// The template can load after the state was set. WinUI names the other buttons of the template, but not this one: the code that did is
-	// compiled out (DISABLE_FULL_WINDOW), so Narrator would read a button without a name.
-	void ApplyFullScreenButtonState()
+	/// <summary>Shows or hides the picture-in-picture button.</summary>
+	public void UpdateIsPictureInPictureButtonShown(bool isPictureInPictureButtonShown)
 	{
-		if (fullWindowButton is null)
+		if (this.isPictureInPictureButtonShown == isPictureInPictureButtonShown)
 		{
 			return;
 		}
 
-		fullWindowButton.Icon = isViewShownFullScreen
-			? new SymbolIcon(Symbol.BackToWindow)
-			: new FontIcon { Glyph = "" };
+		this.isPictureInPictureButtonShown = isPictureInPictureButtonShown;
+		LayOutButtons();
+	}
 
-		var text = isViewShownFullScreen ? exitFullScreenText : enterFullScreenText;
-		Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(fullWindowButton, text);
-		ToolTipService.SetToolTip(fullWindowButton, text);
+	// The template can load after the state was set
+	void ApplyScreenState()
+	{
+		ShowWhatTheButtonOffers(fullWindowButton, screenState is MediaElementScreenState.FullScreen, "\uE740", EnterFullScreenText, ExitFullScreenText);
+		ShowWhatTheButtonOffers(pictureInPictureButton, screenState is MediaElementScreenState.PictureInPicture, "\uE8B9", EnterPictureInPictureText, ExitPictureInPictureText);
+	}
+
+	// WinUI names the other buttons of the template, but not these: the code that did is compiled out (DISABLE_FULL_WINDOW), so Narrator would
+	// read a button without a name
+	static void ShowWhatTheButtonOffers(AppBarButton? button, bool isExitOffered, string enterGlyph, string enterText, string exitText)
+	{
+		if (button is null)
+		{
+			return;
+		}
+
+		button.Icon = isExitOffered
+			? new SymbolIcon(Symbol.BackToWindow)
+			: new FontIcon { Glyph = enterGlyph };
+
+		var text = isExitOffered ? exitText : enterText;
+		Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, text);
+		ToolTipService.SetToolTip(button, text);
 	}
 
 	/// <summary>Stops hiding the controls after a pause in the pointer's moves, for good: the player is being disposed.</summary>

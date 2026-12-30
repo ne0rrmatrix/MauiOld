@@ -77,6 +77,7 @@ public partial class MauiMediaElement
 				&& GetAppWindowOfThisElement() is not null);
 
 		customTransportControls.UpdatePictureInPictureButtonVisibility(isButtonVisible);
+		protectedMediaPlayer?.SetIsPictureInPictureButtonShown(isButtonVisible);
 	}
 
 	void OnPictureInPictureButtonClick(object sender, RoutedEventArgs e)
@@ -101,8 +102,9 @@ public partial class MauiMediaElement
 	void EnterPictureInPicture(AppWindow appWindow)
 	{
 		screenStateBeforePictureInPicture = screenState;
+		var activeSurface = ActiveSurface;
 
-		if (fullScreenGrid.Children.Contains(mediaPlayerElement))
+		if (fullScreenGrid.Children.Contains(activeSurface))
 		{
 			// The navigation bar stays hidden and the presenter of before full screen stays saved: the PiP button returns to full screen
 			popup.IsOpen = false;
@@ -132,7 +134,7 @@ public partial class MauiMediaElement
 		pictureInPicturePopup.XamlRoot = XamlRoot;
 		pictureInPicturePopup.HorizontalOffset = 0;
 		pictureInPicturePopup.VerticalOffset = 0;
-		pictureInPicturePopup.Child = mediaPlayerElement;
+		pictureInPicturePopup.Child = activeSurface;
 		pictureInPicturePopup.IsOpen = true;
 
 		// Sized from the window, not from the display as in full screen: a popup the size of the display would cover the whole screen.
@@ -185,7 +187,7 @@ public partial class MauiMediaElement
 				break;
 
 			case (MediaElementScreenState.FullScreen, _):
-				Children.Add(mediaPlayerElement);
+				Children.Add(ActiveSurface);
 				EnterFullScreen(appWindow, GetCurrentPageOfWindow(appWindow));
 				break;
 
@@ -244,15 +246,24 @@ public partial class MauiMediaElement
 
 	void SizeElementToPictureInPictureWindow(XamlRoot xamlRoot)
 	{
-		mediaPlayerElement.Width = xamlRoot.Size.Width;
-		mediaPlayerElement.Height = xamlRoot.Size.Height;
+		var activeSurface = ActiveSurface;
+		activeSurface.Width = xamlRoot.Size.Width;
+		activeSurface.Height = xamlRoot.Size.Height;
 	}
 
 	void OnAppWindowClosingDuringPictureInPicture(AppWindow sender, AppWindowClosingEventArgs args)
 	{
 		args.Cancel = true;
 		LeavePictureInPicture(sender, MediaElementScreenState.Default);
-		mediaPlayerElement.MediaPlayer?.Pause();
+		if (protectedMediaPlayer is not null)
+		{
+			protectedMediaPlayer.Pause();
+		}
+		else
+		{
+			mediaPlayerElement.MediaPlayer?.Pause();
+		}
+
 		fullScreenEventManager.HandleEvent(this, EventArgs.Empty, nameof(PictureInPictureClosed));
 	}
 }

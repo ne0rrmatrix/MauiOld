@@ -222,7 +222,7 @@ public partial class MauiMediaElementWindowsTests
 			context.View.FullScreenStateChanged += (_, e) => changes.Add(e);
 
 			// Act
-			PostMessage(Microsoft.UI.Win32Interop.GetWindowFromWindowId(context.AppWindow.Id), closeMessage, 0, 0);
+			PressTheCloseButton(context.AppWindow);
 
 			// Assert
 			await context.WaitForPresenterAsync(kind => kind == windowedKind, "The close button did not leave picture-in-picture.");
@@ -266,7 +266,7 @@ public partial class MauiMediaElementWindowsTests
 				Assert.True(IsPlayRequested());
 
 				// Act
-				PostMessage(Microsoft.UI.Win32Interop.GetWindowFromWindowId(window.AppWindow.Id), closeMessage, 0, 0);
+				PressTheCloseButton(window.AppWindow);
 
 				// Assert
 				await AssertionExtensions.AssertEventually(() => mediaElement.FullScreenState is MediaElementScreenState.Default, 5000, 50, "The close button did not leave picture-in-picture.");
@@ -302,7 +302,7 @@ public partial class MauiMediaElementWindowsTests
 			// Act
 			if (isLeftByTheCloseButton)
 			{
-				PostMessage(Microsoft.UI.Win32Interop.GetWindowFromWindowId(context.AppWindow.Id), closeMessage, 0, 0);
+				PressTheCloseButton(context.AppWindow);
 			}
 			else
 			{
@@ -858,6 +858,9 @@ public partial class MauiMediaElementWindowsTests
 
 	[UnsafeAccessor(UnsafeAccessorKind.Method)]
 	static extern DependencyObject? GetTemplateChild(Microsoft.UI.Xaml.Controls.Control control, string childName);
+
+	internal static void PressTheCloseButton(AppWindow appWindow) =>
+		PostMessage(Microsoft.UI.Win32Interop.GetWindowFromWindowId(appWindow.Id), closeMessage, 0, 0);
 
 	[DllImport("user32.dll", EntryPoint = "PostMessageW")]
 	[return: MarshalAs(UnmanagedType.Bool)]
