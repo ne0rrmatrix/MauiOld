@@ -1,0 +1,380 @@
+using Microsoft.UI.Xaml;
+
+namespace CommunityToolkit.Maui.PlayReady;
+
+/// <summary>
+/// One media of a <see cref="PlayReadyPlayerElement"/>, played by the native PlayReady component (<see cref="PlayReadyNativePlayer"/>). The
+/// native component publishes its state in snapshots, which a timer reads on the UI thread and reports to the element.
+/// </summary>
+sealed partial class PlayReadyPlayback : IDisposable
+{
+	readonly PlayReadyOpenRequest openRequest;
+	readonly IReadOnlyList<DashTrack> audioTracks;
+	readonly IReadOnlyList<DashTrack> captionTracks;
+	readonly AdaptiveVideoQuality videoQuality;
+	readonly PlayReadyPlayerElement element;
+	readonly HttpClient captionHttpClient = new();
+	readonly DrmTransportOverlay transportControls;
+	readonly DispatcherTimer snapshotTimer;
+	readonly GraphicsDeviceRecovery graphicsDeviceRecovery = new();
+
+	PlayReadyNativePlayer nativePlayer = new();
+	CaptionTrackReader? captionTrackReader;
+
+	int audioTrackIndex;
+
+	// Where playback continues after the media was opened again, until the new native session can seek there
+	TimeSpan? positionAfterReopening;
+	bool isReopening;
+
+	PlayReadyNativeState lastState = PlayReadyNativeState.Idle;
+	TimeSpan lastPosition;
+	TimeSpan lastDuration;
+
+	// The newest seek asked of the native player and the newest one it applied: until it applies a seek, its snapshot
+	// still shows the position the seek leaves
+	ulong requestedSeekSequence;
+	TimeSpan requestedSeekPosition;
+	ulong appliedSeekSequence;
+	double volume = 1;
+	bool isMuted;
+	bool hasReportedMediaOpened;
+	bool isDisposed;
+
+	// The native player has no stopped state: Stop pauses it at the start, and its pause is reported as Stopped until Play
+	bool isStopped;
+
+	/// <summary>
+	/// Prepares <paramref name="request"/>, which <see cref="Start"/> opens with the first of <paramref name="audioTracks"/>. Create it on the UI thread.
+	/// </summary>
+	public PlayReadyPlayback(PlayReadyOpenRequest request, IReadOnlyList<DashTrack> audioTracks, IReadOnlyList<DashTrack> captionTracks, PlayReadyPlayerElement element, DrmTransportOverlay transportControls)
+	{
+		openRequest = request;
+		videoQuality = new AdaptiveVideoQuality(request.VideoTracks);
+		this.audioTracks = audioTracks;
+		this.captionTracks = captionTracks;
+		this.element = element;
+		this.transportControls = transportControls;
+
+		foreach (var (name, value) in request.SegmentRequestHeaders)
+		{
+			captionHttpClient.DefaultRequestHeaders.TryAddWithoutValidation(name, value);
+		}
+
+		transportControls.SetTracks([.. captionTracks.Select(t => t.Label)], [.. audioTracks.Select(t => t.Label)]);
+
+		snapshotTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
+		snapshotTimer.Tick += (_, _) => ReportSnapshot();
+	}
+
+	public bool IsLooping { get; set; }
+
+	/// <summary>Opens the media, which then plays unless <see cref="Pause"/> was called.</summary>
+	public void Start()
+	{
+		nativePlayer.Start(openRequest with { AudioTrack = audioTracks.FirstOrDefault() });
+		snapshotTimer.Start();
+	}
+
+	public void Play()
+	{
+		// As on the other platforms, Play at the end of the media plays it again from the start. The native player would
+		// stay at the end: it plays on only from a position before it.
+		if (IsAtEnd())
+		{
+			Seek(TimeSpan.Zero);
+		}
+
+		isStopped = false;
+		nativePlayer.Play();
+	}
+
+	public void Pause()
+	{
+		isStopped = false;
+		nativePlayer.Pause();
+	}
+
+	public void Stop()
+	{
+		isStopped = true;
+		nativePlayer.Pause();
+		Seek(TimeSpan.Zero);
+	}
+
+	public void Seek(TimeSpan position)
+	{
+		requestedSeekPosition = ClampToTheMedia(position, lastDuration);
+		if (positionAfterReopening is not null)
+		{
+			positionAfterReopening = requestedSeekPosition;
+			return;
+		}
+
+		requestedSeekSequence = nativePlayer.Seek(requestedSeekPosition);
+	}
+
+	/// <summary>Moves by <paramref name="seconds"/> from the current position, back when it is negative.</summary>
+	public void SeekRelative(double seconds) => Seek(lastPosition + TimeSpan.FromSeconds(seconds));
+
+	public void SetSpeed(double speed) => nativePlayer.SetRate(speed);
+
+	public void SetVideoWindow(nint windowHandle) => nativePlayer.SetVideoWindow(windowHandle);
+
+	public void SetVolume(double volume)
+	{
+		this.volume = volume;
+		ApplyVolume();
+	}
+
+	public void SetIsMuted(bool isMuted)
+	{
+		this.isMuted = isMuted;
+		ApplyVolume();
+	}
+
+	public void Dispose()
+	{
+		if (isDisposed)
+		{
+			return;
+		}
+
+		isDisposed = true;
+		snapshotTimer.Stop();
+		captionTrackReader?.Dispose();
+		captionHttpClient.Dispose();
+		nativePlayer.Dispose();
+	}
+
+	// A new native session plays the start of the media until it can seek: that must not be heard when the media is opened again
+	void ApplyVolume() => nativePlayer.SetVolume(isMuted || isReopening ? 0 : volume);
+
+	public void ShowCaptionTrack(int? index)
+	{
+		if (isDisposed)
+		{
+			return;
+		}
+
+		captionTrackReader?.Dispose();
+		captionTrackReader = index is int selectedIndex ? new CaptionTrackReader(captionTracks[selectedIndex], captionHttpClient) : null;
+		element.ShowCaption(captionTrackReader?.GetText(lastPosition) ?? string.Empty);
+	}
+
+	// A native session keeps the audio track it was opened with
+	public void SwitchAudioTrack(int index)
+	{
+		if (isDisposed || lastState is PlayReadyNativeState.Error)
+		{
+			return;
+		}
+
+		audioTrackIndex = index;
+		Reopen();
+	}
+
+	/// <summary>
+	/// Opens the media again at the position where it is, with the selected audio track and the current video quality. It keeps the speed and
+	/// whether the media plays.
+	/// </summary>
+	void Reopen()
+	{
+		var isSeekPending = appliedSeekSequence < requestedSeekSequence;
+		positionAfterReopening ??= isSeekPending ? requestedSeekPosition : lastPosition;
+		isReopening = true;
+		ApplyVolume();
+
+		if (lastState is PlayReadyNativeState.Playing)
+		{
+			// Playing is reported again once the media plays on
+			lastState = PlayReadyNativeState.Loading;
+			element.ReportStateChanged(PlayReadyPlaybackState.Buffering);
+		}
+
+		nativePlayer.Dispose();
+		nativePlayer = nativePlayer.CreateReplacement();
+
+		// The sequence numbers of a new player start at 0. A seek that is pending stays pending until the new player applies it.
+		appliedSeekSequence = 0;
+		requestedSeekSequence = isSeekPending ? 1UL : 0;
+		element.ForgetSwapChain();
+		videoQuality.ForgetRequest();
+		nativePlayer.Start(openRequest with { AudioTrack = audioTracks.ElementAtOrDefault(audioTrackIndex), VideoTrackIndex = videoQuality.CurrentIndex });
+	}
+
+	/// <summary>
+	/// Moves the opening after <see cref="Reopen"/> on; returns whether it has completed, so that the snapshot shows the media where it was before.
+	/// </summary>
+	bool TryCompleteReopening(PlayReadyNativeSnapshot snapshot)
+	{
+		if (positionAfterReopening is TimeSpan position)
+		{
+			// A session forgets the seeks from before it started, and publishes its surface when it starts to apply them
+			if (snapshot.Handle is not 0)
+			{
+				positionAfterReopening = null;
+				Seek(position);
+			}
+
+			return false;
+		}
+
+		if (snapshot.SeekAppliedSeq < requestedSeekSequence)
+		{
+			return false;
+		}
+
+		isReopening = false;
+		ApplyVolume();
+		return true;
+	}
+
+	// The native player reads as ended when it reaches the end while playing, and as paused when a seek puts it there while paused.
+	// While a seek is pending, the snapshot still shows the position it leaves: a seek away from the end is not at the end.
+	bool IsAtEnd() => appliedSeekSequence >= requestedSeekSequence
+		&& (lastState is PlayReadyNativeState.Ended
+			|| (lastDuration > TimeSpan.Zero && lastPosition >= lastDuration - TimeSpan.FromMilliseconds(50)));
+
+	/// <summary>
+	/// Keeps a seek inside the media, as the MediaElement does for other media: skipping forward near the end goes to the end.
+	/// <paramref name="duration"/> is <see cref="TimeSpan.Zero"/> while it is not known.
+	/// </summary>
+	internal static TimeSpan ClampToTheMedia(TimeSpan position, TimeSpan duration)
+	{
+		if (position < TimeSpan.Zero)
+		{
+			return TimeSpan.Zero;
+		}
+
+		return duration > TimeSpan.Zero && position > duration ? duration : position;
+	}
+
+	void ReportSnapshot()
+	{
+		if (isDisposed || !nativePlayer.TryGetSnapshot(out var snapshot))
+		{
+			return;
+		}
+
+		if (isReopening && (PlayReadyNativeState)snapshot.State is not PlayReadyNativeState.Error && !TryCompleteReopening(snapshot))
+		{
+			return;
+		}
+
+		// The license of a better quality can require a display that this one is not, or allow fewer pixels. Windows only says so once the video
+		// plays, and ends the session
+		if ((PlayReadyNativeState)snapshot.State is PlayReadyNativeState.Error && PlayReadyError.IsRestrictionOfALicense(snapshot.ErrorHr) && videoQuality.TryGoBackToTheLowest())
+		{
+			Reopen();
+			return;
+		}
+
+		if ((PlayReadyNativeState)snapshot.State is PlayReadyNativeState.Error && graphicsDeviceRecovery.TryBeginAttempt(snapshot.ErrorHr, Environment.TickCount64))
+		{
+			Reopen();
+			return;
+		}
+
+		videoQuality.Update(nativePlayer);
+		element.ShowSwapChain(snapshot.Handle);
+		element.SetVideoSize(snapshot.Width, snapshot.Height);
+
+		var position = TimeSpan.FromMilliseconds(snapshot.PositionMs);
+		var duration = TimeSpan.FromMilliseconds(snapshot.DurationMs);
+
+		if (!hasReportedMediaOpened && snapshot.Width > 0 && snapshot.Height > 0)
+		{
+			hasReportedMediaOpened = true;
+			element.ReportMediaOpened(snapshot.Width, snapshot.Height, duration);
+
+			// The app can open other media from the events of the element
+			if (isDisposed)
+			{
+				return;
+			}
+		}
+
+		lastPosition = position;
+		lastDuration = duration;
+		appliedSeekSequence = snapshot.SeekAppliedSeq;
+		element.ReportPosition(position, duration);
+		if (isDisposed)
+		{
+			return;
+		}
+
+		transportControls.UpdatePosition(position);
+		transportControls.UpdateDuration(duration);
+		element.ShowCaption(captionTrackReader?.GetText(position) ?? string.Empty);
+
+		var state = (PlayReadyNativeState)snapshot.State;
+		if (isStopped && state is PlayReadyNativeState.Paused)
+		{
+			state = PlayReadyNativeState.Stopped;
+		}
+
+		// A seek away from the end is pending (Play at the end seeks to the start): until the native player applies it, it
+		// still reads as ended, which is not a new end of the media
+		if (state is PlayReadyNativeState.Ended && appliedSeekSequence < requestedSeekSequence)
+		{
+			return;
+		}
+
+		if (state == lastState)
+		{
+			return;
+		}
+
+		if (state is PlayReadyNativeState.Ended && IsLooping)
+		{
+			// Until the native player applies this seek, its snapshots still read as ended, and the check above leaves them out
+			Seek(TimeSpan.Zero);
+			nativePlayer.Play();
+			return;
+		}
+
+		lastState = state;
+
+		switch (state)
+		{
+			case PlayReadyNativeState.Loading:
+				element.ReportStateChanged(PlayReadyPlaybackState.Opening);
+				break;
+
+			case PlayReadyNativeState.Playing:
+				transportControls.UpdateIsPlaying(true);
+				element.ReportStateChanged(PlayReadyPlaybackState.Playing);
+				break;
+
+			case PlayReadyNativeState.Buffering:
+				transportControls.UpdateIsPlaying(true);
+				element.ReportStateChanged(PlayReadyPlaybackState.Buffering);
+				break;
+
+			case PlayReadyNativeState.Paused:
+				transportControls.UpdateIsPlaying(false);
+				element.ReportStateChanged(PlayReadyPlaybackState.Paused);
+				break;
+
+			case PlayReadyNativeState.Stopped:
+				transportControls.UpdateIsPlaying(false);
+				element.ReportStateChanged(PlayReadyPlaybackState.Stopped);
+				break;
+
+			case PlayReadyNativeState.Ended:
+				// As on the other platforms, the media rests at its end: a seek from there does not start it again, Play does.
+				// The native player keeps the play request otherwise, and would play from wherever a seek takes it.
+				isStopped = true;
+				nativePlayer.Pause();
+				transportControls.UpdateIsPlaying(false);
+				element.ReportMediaEnded();
+				break;
+
+			case PlayReadyNativeState.Error:
+				snapshotTimer.Stop();
+				element.ReportMediaFailed(PlayReadyError.GetMessage(snapshot.ErrorHr, nativePlayer.LastLicenseError));
+				break;
+		}
+	}
+}

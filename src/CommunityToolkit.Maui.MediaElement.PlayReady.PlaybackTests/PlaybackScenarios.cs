@@ -286,7 +286,7 @@ static class PlaybackScenarios
 		var (errorCode, positionMs) = await session.PlayUntilErrorOrPositionAsync(5_000);
 
 		// Assert
-		var message = PlayReadyMediaPlayer.GetErrorMessage(errorCode, session.Player.LastLicenseError);
+		var message = PlayReadyError.GetMessage(errorCode, session.Player.LastLicenseError);
 		Console.WriteLine(errorCode is 0 ? $"  it played to {positionMs} ms" : $"  {message}");
 		PlaybackSession.AssertTrue(errorCode is 0 || message.Contains("SL3000", StringComparison.Ordinal), $"the message is '{message}'");
 	}
@@ -294,7 +294,7 @@ static class PlaybackScenarios
 	static async Task LicenseForHardwareDrmOnly_FailsWithAMessageThatNamesTheSecurityLevel(PlaybackSession session)
 	{
 		// Act
-		var message = PlayReadyMediaPlayer.GetErrorMessage(await session.WaitForErrorAsync(), session.Player.LastLicenseError);
+		var message = PlayReadyError.GetMessage(await session.WaitForErrorAsync(), session.Player.LastLicenseError);
 
 		// Assert
 		Console.WriteLine($"  {message}");
@@ -307,13 +307,13 @@ static class PlaybackScenarios
 		var errorCode = await session.WaitForErrorAsync();
 
 		// Assert
-		Console.WriteLine($"  {PlayReadyMediaPlayer.GetErrorMessage(errorCode)}");
+		Console.WriteLine($"  {PlayReadyError.GetMessage(errorCode)}");
 		AssertMessageContains(errorCode, expected);
 	}
 
 	static void AssertMessageContains(int errorCode, string expected)
 	{
-		var message = PlayReadyMediaPlayer.GetErrorMessage(errorCode);
+		var message = PlayReadyError.GetMessage(errorCode);
 		PlaybackSession.AssertTrue(message.Contains(expected, StringComparison.Ordinal), $"it failed with 0x{errorCode:X8}, whose message is: {message}");
 	}
 
@@ -432,7 +432,7 @@ static class PlaybackScenarios
 	static async Task LaterKeyWithoutALicense_FailsWithAMessageThatSaysSo(PlaybackSession session)
 	{
 		// Act
-		var message = PlayReadyMediaPlayer.GetErrorMessage(await session.WaitForErrorAsync());
+		var message = PlayReadyError.GetMessage(await session.WaitForErrorAsync());
 
 		// Assert
 		Console.WriteLine($"  {message}");
@@ -494,7 +494,7 @@ static class PlaybackScenarios
 		var (errorCode, positionMs) = await session.PlayUntilErrorOrPositionAsync((long)session.Duration.TotalMilliseconds);
 
 		// Assert
-		Console.WriteLine($"  it failed at {positionMs} ms: {PlayReadyMediaPlayer.GetErrorMessage(errorCode)}");
+		Console.WriteLine($"  it failed at {positionMs} ms: {PlayReadyError.GetMessage(errorCode)}");
 		AssertMessageContains(errorCode, "could not be downloaded");
 		PlaybackSession.AssertTrue(positionMs >= expectedMs, $"it failed at {positionMs} ms, although it was buffered to {expectedMs} ms");
 	}

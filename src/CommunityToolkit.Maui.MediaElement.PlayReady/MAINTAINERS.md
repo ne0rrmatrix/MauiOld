@@ -4,6 +4,16 @@ This guide is for toolkit maintainers who have to build, review, fix or release 
 
 The package plays PlayReady-protected DASH media in `MediaElement` on Windows, because `MediaPlayerElement` cannot. It is the only toolkit package with C++ code: a native DLL that uses the PlayReady client built into Windows. It contains no PlayReady SDK code, keys or certificates.
 
+The code has three layers, and each one knows only the ones above it in this table:
+
+| Layer | Folder | Knows about |
+| --- | --- | --- |
+| Native engine | `Native/` | Windows only |
+| WinUI 3 control, `PlayReadyPlayerElement` | `WinUI/` | The engine and WinUI |
+| MAUI adapter | The package folder itself | The control and `MediaElement` |
+
+An app gets one package with all three. The engine and the control are internal: the toolkit has no WinUI 3 product. The layers keep the MAUI part small, and let the player move to another owner if the toolkit ever hands it over.
+
 - [Build](#build)
 - [How a video plays](#how-a-video-plays)
 - [Code map](#code-map)
@@ -38,18 +48,18 @@ Two properties change this:
 ## How a video plays
 
 1. `MediaElement` gets a source with a `DrmConfiguration` and asks the registered `IProtectedMediaPlayerFactory` for a player.
-2. `PlayReadyMediaPlayerFactory` downloads the DASH manifest, and `DashManifest` turns it into a list of segment URLs and times for each track.
+2. `PlayReadyMediaPlayerFactory` creates a `PlayReadyMediaPlayer` with a `PlayReadyPlayerElement`, which downloads the DASH manifest. `DashManifest` turns it into a list of segment URLs and times for each track.
 3. `PlayReadyNativePlayer` creates a native session and runs it on a thread of its own.
 4. The session downloads the first segments and splits them into samples, which stay encrypted.
 5. It creates a content decryption module (CDM), the part of Windows that holds the keys. The CDM produces a license request, C# sends it to the license server, and the answer goes back to the CDM. The request is for software DRM first. If the server refuses that license, the session tries hardware DRM.
 6. A Media Foundation media engine takes the encrypted samples. Windows decrypts and decodes them in a protected process (`mfpmp.exe`), so neither the app nor our code sees a key or a decrypted frame.
-7. The engine draws into a swap chain. `PlayReadyVideoView` shows it in a `SwapChainPanel`, with the captions and the transport controls on top.
+7. The engine draws into a swap chain. `PlayReadyPlayerElement` shows it in a `SwapChainPanel`, with the captions and the transport controls on top.
 
 ### Threads
 
 | Thread | What runs there |
 | --- | --- |
-| UI thread | `PlayReadyMediaPlayer`. A timer reads a snapshot of the native state every 100 ms and reports it to `MediaElement`. Calls such as play and seek only store a request in the session |
+| UI thread | `PlayReadyPlayerElement` and `PlayReadyPlayback`. A timer reads a snapshot of the native state every 100 ms and reports it to `MediaElement`. Calls such as play and seek only store a request in the session |
 | Session thread (`maui-playready-native`) | `CtmPlayReadyRunEx`, which returns only when the session ends. It opens the media, then runs a loop every 80 ms that applies the stored requests |
 | Feeder thread | Downloads the next segments, requests the licenses of new keys and switches the video quality |
 | Windows' own threads | Callbacks of the CDM, the media engine and the media source. The license request to the server runs here |
@@ -94,22 +104,34 @@ Where to start in `CencMediaSource.h`:
 | `BuildVideoMediaType`, `BuildAacMediaType` | How the format is described to Windows |
 | `CencMediaStream`, `CencMediaSource` | Buffering, seeking, quality switches, and the Media Foundation events |
 
-### C# code
+### MAUI adapter (the package folder)
 
 | File | What it has |
 | --- | --- |
-| `PlayReadyMediaPlayerFactory`, `PlayReadyMediaPlayer` | The extension point of `MediaElement`, error messages, and opening media again |
+| `PlayReadyAppBuilderExtensions` | The only public API of the package |
+| `PlayReadyMediaPlayerFactory`, `PlayReadyMediaPlayer` | The extension point of `MediaElement`, passed on to the control |
+
+### WinUI 3 control (`WinUI/`)
+
+| File | What it has |
+| --- | --- |
+| `PlayReadyPlayerElement` | The control: its view, properties and events |
+| `PlayReadyPlayback` | One media of the control: state, seeking, and opening the media again |
+| `PlayReadyMediaSource`, `PlayReadyPlaybackState` | The other types of the control's API |
+| `PlayReadyError` | The error codes of Windows and their messages |
 | `PlayReadyNativePlayer` | All calls into the DLL, the C# copies of its structs, and the license request |
 | `DashManifest`, `DashTrack`, `DashUrlTemplate` | The DASH manifest |
 | `AdaptiveVideoQuality`, `VideoQualitySelector` | Which video quality plays |
 | `CaptionTrackReader`, `WebVttSegmentReader` | Captions |
 | `LicenseServerFaultReader` | The reason a license server gives for a refusal |
 | `GraphicsDeviceRecovery` | When to open the media again after Windows lost the graphics device |
-| `PlayReadyVideoView`, `SwapChainPanelInterop`, `DrmTransportOverlay` | The view and its transport controls |
+| `SwapChainPanelInterop`, `DrmTransportOverlay` | The swap chain in the view, and the transport controls |
 
 The extension point itself is in the MediaElement package: `IProtectedMediaPlayer`, `IProtectedMediaPlayerFactory` and `IProtectedMediaPlayerHost` in `src/CommunityToolkit.Maui.MediaElement/Primitives`. It is marked experimental (`CTMPROTECTEDMEDIA001`), and both packages are released together, so it can still change.
 
 ## Rules for changes
+
+**Keep .NET MAUI out of `WinUI/`.** The build does not check this, so look for MAUI types and namespaces in a review. Code that needs them belongs in the MAUI adapter.
 
 **Keep the C++ and C# structs the same.** No tool checks them. Change both sides in one commit, with the same fields, types and order:
 
@@ -125,7 +147,7 @@ The DLL refuses a `CtmPlayReadyOpenDesc` of another size, but fields of the same
 
 **No exception may leave the DLL or one of its threads.** Either one ends the app. `Run`, `CtmPlayReadyCreateSession` and the feeder thread catch them, and a new export or thread that can throw must do the same.
 
-**Report a failure with `SurfaceSessionError`.** After it, the session stays failed. Give a new error code that an app can act on a text in `PlayReadyMediaPlayer.DescribeError`.
+**Report a failure with `SurfaceSessionError`.** After it, the session stays failed. Give a new error code that an app can act on a text in `PlayReadyError.Describe`.
 
 **Treat every number in a media file as hostile.** Check a length or count against the bytes that are there before using it, and keep the limits at the top of `CencMediaSource.h`. Then run the parser tests and the fuzzer.
 
@@ -165,7 +187,7 @@ CI runs the parser tests on every Windows build and fuzzes for 60 seconds on x64
 
 - **The log.** The DLL writes what it does to the debugger output and to stderr, for example `[cdm]` for licenses and `[cenc-feed]` for the feeder. In Visual Studio, turn on native code debugging for the app to see it. The playback tests print it to the console.
 - **Step through the C++ code.** Build `PlayReadyNative.vcxproj` in Visual Studio with the Debug configuration, and point `CTM_PLAYREADY_NATIVE_DLL` at the result to use it in the playback tests. The apps always use the Release DLL.
-- **Error codes.** `MediaFailed` ends with the code from Windows, such as `(0x8004B8CE)`. The constants at the top of `PlayReadyMediaPlayer.windows.cs` name the known ones.
+- **Error codes.** `MediaFailed` ends with the code from Windows, such as `(0x8004B8CE)`. The constants at the top of `PlayReadyError.windows.cs` name the known ones.
 - **Is it Windows or our code?** Play the same media in Microsoft Edge, which uses the same PlayReady client. If Edge fails in the same way, we can usually not fix it. Note it under Limitations in `ReadMe.txt`.
 
 ## Security

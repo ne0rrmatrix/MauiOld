@@ -166,6 +166,53 @@ public class PlayReadyPlaybackWindowsTests : WinMediaTestBase
 		});
 	}
 
+	// Without a MediaElement, which makes a new player for each source
+	[Fact]
+	public async Task OnePlayerElementPlaysTwoMediaInTurnAndKeepsItsVolumeAndSpeed()
+	{
+		// Arrange
+		SetupWindowsBuilder();
+		await RequireTestServersAsync();
+		PlayReadyMediaSource[] sources = [.. new TestVector[] { testVector, new MicrosoftTestVector("allowunknownhd:true") }.Select(vector => new PlayReadyMediaSource
+		{
+			ManifestUrl = vector.ManifestUrl,
+			LicenseServerUrl = vector.LicenseServerUrl,
+			LicenseRequestHeaders = vector.LicenseRequestHeaders,
+		})];
+		List<string> failures = [];
+		List<(int Width, int Height)> openedSizes = [];
+		var element = await InvokeOnMainThreadAsync(() => new PlayReadyPlayerElement { Width = 640, Height = 360, Volume = 0.1, Speed = 1.5 });
+
+		await HostAsync(element, async _ =>
+		{
+			element.MediaFailed += (_, message) => failures.Add(message);
+			element.MediaOpened += (_, _) => openedSizes.Add((element.VideoWidth, element.VideoHeight));
+
+			foreach (var source in sources)
+			{
+				// Act
+				await element.OpenAsync(source);
+
+				// Assert
+				Assert.Equal(TimeSpan.Zero, element.Position);
+				await WaitUntilOnUiAsync(() => element.Position > TimeSpan.FromSeconds(2) || failures.Count > 0, $"{source.ManifestUrl.Host} never played 2 s.", openTimeoutMilliseconds);
+				Assert.Empty(failures);
+				Assert.Equal(PlayReadyPlaybackState.Playing, element.State);
+			}
+
+			Assert.Equal(2, openedSizes.Count);
+			Assert.NotEqual(openedSizes[0], openedSizes[1]);
+			Assert.Equal((0.1, 1.5), (element.Volume, element.Speed));
+
+			// Act
+			element.Close();
+
+			// Assert
+			Assert.Equal((PlayReadyPlaybackState.None, TimeSpan.Zero, 0), (element.State, element.Duration, element.VideoWidth));
+		});
+		await InvokeOnMainThreadAsync(element.Dispose);
+	}
+
 	[Fact]
 	public async Task ProtectedMediaThatLoopsPlaysFromItsStartAgainWithoutEndingUntilLoopingIsTurnedOff()
 	{
@@ -220,7 +267,7 @@ public class PlayReadyPlaybackWindowsTests : WinMediaTestBase
 
 		await RunInThePageAsync(view, async () =>
 		{
-			PlayReadyVideoView? FindVideoView() => ((WinMediaHandler?)view.Handler)?.MauiView.Children.OfType<PlayReadyVideoView>().FirstOrDefault();
+			PlayReadyPlayerElement? FindVideoView() => ((WinMediaHandler?)view.Handler)?.MauiView.Children.OfType<PlayReadyPlayerElement>().FirstOrDefault();
 			Visibility? GetControlsVisibility() => FindVideoView()?.Children.OfType<DrmTransportOverlay>().Single().Visibility;
 
 			// Act
@@ -429,7 +476,7 @@ public class PlayReadyPlaybackWindowsTests : WinMediaTestBase
 			await WaitUntilOnUiAsync(() => view.Position > TimeSpan.FromSeconds(1) || failures.Any(), "The protected media never played 1 s.", openTimeoutMilliseconds);
 			Assert.Empty(failures.Select(f => f.ErrorMessage));
 			states.Clear();
-			var videoView = Assert.Single(Assert.IsType<WinMediaHandler>(view.Handler).MauiView.Children.OfType<PlayReadyVideoView>());
+			var videoView = Assert.Single(Assert.IsType<WinMediaHandler>(view.Handler).MauiView.Children.OfType<PlayReadyPlayerElement>());
 			var controls = Assert.Single(videoView.Children.OfType<DrmTransportOverlay>());
 			var button = Assert.IsType<Microsoft.UI.Xaml.Controls.AppBarButton>(PlayReadyMediaPlayerWindowsTests.FindButton(controls, "PictureInPictureButton"));
 			Assert.Equal(Visibility.Visible, button.Visibility);
@@ -480,6 +527,6 @@ public class PlayReadyPlaybackWindowsTests : WinMediaTestBase
 		// Not inlined, so that no local of the test keeps the view alive
 		[MethodImpl(MethodImplOptions.NoInlining)]
 		static WeakReference? FindVideoView(MediaElement view) =>
-			((WinMediaHandler?)view.Handler)?.MauiView.Children.OfType<PlayReadyVideoView>().FirstOrDefault() is PlayReadyVideoView videoView ? new WeakReference(videoView) : null;
+			((WinMediaHandler?)view.Handler)?.MauiView.Children.OfType<PlayReadyPlayerElement>().FirstOrDefault() is PlayReadyPlayerElement videoView ? new WeakReference(videoView) : null;
 	}
 }

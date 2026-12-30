@@ -2,6 +2,7 @@ using System.Text;
 using CommunityToolkit.Maui.Core;
 using CommunityToolkit.Maui.PlayReady;
 using CommunityToolkit.Maui.Primitives;
+using Microsoft.UI.Windowing;
 using AppBarButton = Microsoft.UI.Xaml.Controls.AppBarButton;
 using Border = Microsoft.UI.Xaml.Controls.Border;
 using DependencyObject = Microsoft.UI.Xaml.DependencyObject;
@@ -99,10 +100,10 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 	// The controls share the template of the MediaElement's controls, in which WinUI names every button except these two: without the name, Narrator
 	// reads only "app bar button" and hovering shows no tooltip (#3499).
 	[Theory]
-	[InlineData(MediaElementScreenState.Default, MediaElementScreenState.FullScreen)]
-	[InlineData(MediaElementScreenState.FullScreen, MediaElementScreenState.PictureInPicture)]
-	[InlineData(MediaElementScreenState.PictureInPicture, MediaElementScreenState.Default)]
-	public async Task TheScreenButtonsAreNamedForWhatTheyOfferAlsoWhenTheStateWasSetBeforeTheTemplateLoaded(MediaElementScreenState stateBeforeTheTemplateLoads, MediaElementScreenState laterState)
+	[InlineData(AppWindowPresenterKind.Default, AppWindowPresenterKind.FullScreen)]
+	[InlineData(AppWindowPresenterKind.FullScreen, AppWindowPresenterKind.CompactOverlay)]
+	[InlineData(AppWindowPresenterKind.CompactOverlay, AppWindowPresenterKind.Default)]
+	public async Task TheScreenButtonsAreNamedForWhatTheyOfferAlsoWhenTheStateWasSetBeforeTheTemplateLoaded(AppWindowPresenterKind stateBeforeTheTemplateLoads, AppWindowPresenterKind laterState)
 	{
 		// Arrange
 		SetupWindowsBuilder();
@@ -112,7 +113,7 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 		{
 			var controls = NewControls(width: 480);
 			controls.Style = handler.MauiView.TransportControlsStyle;
-			controls.UpdateScreenState(stateBeforeTheTemplateLoads);
+			controls.UpdatePresentation(stateBeforeTheTemplateLoads);
 			controls.UpdateIsPictureInPictureButtonShown(true);
 			return controls;
 		});
@@ -126,16 +127,16 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 			AssertTheButtonsOfferToLeave(stateBeforeTheTemplateLoads);
 
 			// Act
-			controls.UpdateScreenState(laterState);
+			controls.UpdatePresentation(laterState);
 
 			// Assert
 			AssertTheButtonsOfferToLeave(laterState);
 		});
 
-		void AssertTheButtonsOfferToLeave(MediaElementScreenState state)
+		void AssertTheButtonsOfferToLeave(AppWindowPresenterKind state)
 		{
-			AssertTheButtonOffers("FullWindowButton", state is MediaElementScreenState.FullScreen, controls.EnterFullScreenText, controls.ExitFullScreenText);
-			AssertTheButtonOffers("PictureInPictureButton", state is MediaElementScreenState.PictureInPicture, controls.EnterPictureInPictureText, controls.ExitPictureInPictureText);
+			AssertTheButtonOffers("FullWindowButton", state is AppWindowPresenterKind.FullScreen, controls.EnterFullScreenText, controls.ExitFullScreenText);
+			AssertTheButtonOffers("PictureInPictureButton", state is AppWindowPresenterKind.CompactOverlay, controls.EnterPictureInPictureText, controls.ExitPictureInPictureText);
 		}
 
 		void AssertTheButtonOffers(string buttonName, bool isLeaveOffered, string enterText, string exitText)
@@ -193,7 +194,7 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 	public void ASeekStaysInsideTheMediaOnceItsDurationIsKnown(int positionSeconds, int durationSeconds, int expectedSeconds)
 	{
 		// Act
-		var position = PlayReadyMediaPlayer.ClampToTheMedia(TimeSpan.FromSeconds(positionSeconds), TimeSpan.FromSeconds(durationSeconds));
+		var position = PlayReadyPlayback.ClampToTheMedia(TimeSpan.FromSeconds(positionSeconds), TimeSpan.FromSeconds(durationSeconds));
 
 		// Assert
 		Assert.Equal(TimeSpan.FromSeconds(expectedSeconds), position);
@@ -225,7 +226,7 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 	public void TheMessageOfAFailureSaysWhy(uint errorCode, string expected)
 	{
 		// Act
-		var message = PlayReadyMediaPlayer.GetErrorMessage(unchecked((int)errorCode));
+		var message = PlayReadyError.GetMessage(unchecked((int)errorCode));
 
 		// Assert
 		Assert.Contains(expected, message, StringComparison.Ordinal);
@@ -240,7 +241,7 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 	public void TheReasonOfTheLicenseServerIsShownWhenItFailedTheMedia(uint errorCode, string expected)
 	{
 		// Act
-		var message = PlayReadyMediaPlayer.GetErrorMessage(unchecked((int)errorCode), "refused by the server");
+		var message = PlayReadyError.GetMessage(unchecked((int)errorCode), "refused by the server");
 
 		// Assert
 		Assert.Equal(expected, message);
@@ -382,7 +383,7 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 	{
 		// Arrange
 		SetupWindowsBuilder();
-		var view = await InvokeOnMainThreadAsync(() => new PlayReadyVideoView(NewControls(width: 480)) { Width = 480, Height = 270 });
+		var view = await InvokeOnMainThreadAsync(() => new PlayReadyPlayerElement { Width = 480, Height = 270 });
 
 		await HostAsync(view, async _ =>
 		{
@@ -404,11 +405,11 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 	}
 
 	[Fact]
-	public async Task TheVideoViewKnowsItsWindowOnceItIsInOne()
+	public async Task ThePlayerElementKnowsItsWindowOnceItIsInOne()
 	{
 		// Arrange
 		SetupWindowsBuilder();
-		var view = await InvokeOnMainThreadAsync(() => new PlayReadyVideoView(NewControls(width: 480)) { Width = 480, Height = 270 });
+		var view = await InvokeOnMainThreadAsync(() => new PlayReadyPlayerElement { Width = 480, Height = 270 });
 		var isInWindowBeforeItIsShown = await InvokeOnMainThreadAsync(() => view.TryGetWindowHandle(out _));
 
 		await HostAsync(view, window =>
