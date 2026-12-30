@@ -59,7 +59,7 @@ Two properties change this:
 
 | Thread | What runs there |
 | --- | --- |
-| UI thread | `PlayReadyPlayerElement` and `PlayReadyPlayback`. A timer reads a snapshot of the native state every 100 ms and reports it to `MediaElement`. Calls such as play and seek only store a request in the session |
+| UI thread | `PlayReadyPlayerElement` and `PlayReadyPlayback`. A timer reads a snapshot of the native state every 100 ms, and `PlayReadyMediaPlayer` reports it to `MediaElement`. Calls such as play and seek only store a request in the session |
 | Session thread (`maui-playready-native`) | `CtmPlayReadyRunEx`, which returns only when the session ends. It opens the media, then runs a loop every 80 ms that applies the stored requests |
 | Feeder thread | Downloads the next segments, requests the licenses of new keys and switches the video quality |
 | Windows' own threads | Callbacks of the CDM, the media engine and the media source. The license request to the server runs here |
@@ -161,7 +161,7 @@ The DLL refuses a `CtmPlayReadyOpenDesc` of another size, but fields of the same
 | --- | --- | --- |
 | Parser tests | `pwsh src/CommunityToolkit.Maui.MediaElement.PlayReady.NativeTests/run.ps1` | C++ tools |
 | Parser fuzzer | The same, with `-FuzzSeconds 60` | x64, and Visual Studio's AddressSanitizer component (`VC.ASAN`) |
-| Playback tests | `pwsh src/CommunityToolkit.Maui.MediaElement.PlayReady.PlaybackTests/run.ps1` | Network: they use the public test servers of Axinom and Microsoft |
+| Playback tests | `pwsh src/CommunityToolkit.Maui.MediaElement.PlayReady.PlaybackTests/run.ps1` | Network: they use the public test servers of Axinom, Microsoft and Akamai |
 | Device tests without a license | [Device tests](../../eng/devices/README.md) with the filter `Category=ProtectedMediaWindows` | Nothing more |
 | Device tests with real licenses | The same, with the filter `Category=PlayReadyPlaybackWindows` | Network |
 

@@ -32,8 +32,8 @@ public interface IProtectedMediaPlayerFactory
 	/// Cancels the creation when the source changes or the MediaElement is disposed. It is valid only until the returned task completes.
 	/// </param>
 	/// <returns>
-	/// The player, which the MediaElement shows and disposes of. Once the task completes, the MediaElement sets the player's aspect, volume,
-	/// mute, speed, looping and whether its transport controls are shown, then calls <see cref="IProtectedMediaPlayer.Play"/> or <see cref="IProtectedMediaPlayer.Pause"/>: the player should not
+	/// The player, which the MediaElement shows and disposes of. Once the task completes, the MediaElement sets the player's screen state, aspect,
+	/// volume, mute, speed, looping, and whether its transport controls and their picture-in-picture button are shown, then calls <see cref="IProtectedMediaPlayer.Play"/> or <see cref="IProtectedMediaPlayer.Pause"/>: the player should not
 	/// start playing before that.
 	/// </returns>
 	/// <exception cref="OperationCanceledException"><paramref name="token"/> was cancelled: the MediaElement reports no failure.</exception>

@@ -8,7 +8,8 @@ namespace CommunityToolkit.Maui.Core;
 /// <remarks>
 /// The MediaElement calls it on the UI thread, shows <see cref="View"/> in place of its
 /// <see cref="Microsoft.UI.Xaml.Controls.MediaPlayerElement"/>, and disposes of it when the source changes or the MediaElement is disposed.
-/// Right after creating it, the MediaElement sets its aspect, volume, mute, speed, looping and whether its transport controls are shown, then calls <see cref="Play"/> or <see cref="Pause"/>.
+/// Right after creating it, the MediaElement sets its screen state, aspect, volume, mute, speed, looping, and whether its transport controls and their
+/// picture-in-picture button are shown, then calls <see cref="Play"/> or <see cref="Pause"/>.
 /// <para>Experimental (CTMPROTECTEDMEDIA001): it can change in any release while the CommunityToolkit.Maui.MediaElement.PlayReady package is in preview.</para>
 /// </remarks>
 [Experimental("CTMPROTECTEDMEDIA001", UrlFormat = "https://github.com/CommunityToolkit/Maui/issues/3488")]
