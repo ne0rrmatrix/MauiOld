@@ -92,6 +92,7 @@ Where to start in `PlayReadyNative.cpp`:
 | `PlaybackSession::RunCustomSourceAttempt` | Everything between them, in numbered steps: 1 first segments, 2 graphics device, 3 CDM and license, 4 media source, 4b feeder, then the engine and the playback loop |
 | `PlaybackSession::ReconcileTransport` | Play, pause, seek, volume and speed |
 | `HandleCdmKeyMessage`, `RequestLicense`, `EnsureKey` | License requests and which keys can be used |
+| `ChooseInitData` (in `CencMediaSource.h`) | Which PlayReady header a license is requested with: that of the media, that of the manifest, or one that is built. Some license services choose the license by the address in it |
 | `CreateAndPrepareCdm`, `DesktopPmpHostApp`, `MediaEngineProtectionManager` | The connection to Windows' protected process |
 | `HttpGetBytes`, `FetchWithRetries` | Downloads, their size limit and retries |
 | `Exports`, at the end | The functions that C# calls |
@@ -123,6 +124,7 @@ Where to start in `CencMediaSource.h`:
 | `PlayReadyError` | The error codes of Windows and their messages |
 | `PlayReadyNativePlayer` | All calls into the DLL, the C# copies of its structs, and the license request |
 | `DashManifest`, `DashTrack`, `DashUrlTemplate` | The DASH manifest |
+| `PlayReadyPsshReader` | The PlayReady header in the manifest |
 | `AdaptiveVideoQuality`, `VideoQualitySelector` | Which video quality plays |
 | `CaptionTrackReader`, `WebVttSegmentReader` | Captions |
 | `LicenseServerFaultReader` | The reason a license server gives for a refusal |
@@ -163,7 +165,7 @@ The DLL refuses a `CtmPlayReadyOpenDesc` of another size, but fields of the same
 | --- | --- | --- |
 | Parser tests | `pwsh src/CommunityToolkit.Maui.MediaElement.PlayReady.NativeTests/run.ps1` | C++ tools |
 | Parser fuzzer | The same, with `-FuzzSeconds 60` | x64, and Visual Studio's AddressSanitizer component (`VC.ASAN`) |
-| Playback tests | `pwsh src/CommunityToolkit.Maui.MediaElement.PlayReady.PlaybackTests/run.ps1` | Network: they use the public test servers of Axinom, Microsoft and Akamai |
+| Playback tests | `pwsh src/CommunityToolkit.Maui.MediaElement.PlayReady.PlaybackTests/run.ps1` | Network: they use the public test servers of Axinom, Microsoft, Akamai, EZDRM and the DASH Industry Forum |
 | Device tests without a license | [Device tests](../../eng/devices/README.md) with the filter `Category=ProtectedMediaWindows` | Nothing more |
 | Device tests with real licenses | The same, with the filter `Category=PlayReadyPlaybackWindows` | Network |
 

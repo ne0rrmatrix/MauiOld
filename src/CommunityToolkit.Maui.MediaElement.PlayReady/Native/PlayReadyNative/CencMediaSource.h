@@ -112,6 +112,7 @@ struct InitInfo
     uint8_t cryptByteBlock = 0, skipByteBlock = 0; // cbcs pattern
     std::vector<uint8_t> constIv;      // tenc default constant IV (when perSampleIvSize == 0)
     std::vector<uint8_t> pssh;         // concatenated pssh box(es) — the "cenc" init data for GenerateRequest
+    std::vector<uint8_t> manifestPssh; // the PlayReady header of the manifest in a pssh box, see ChooseInitData
     std::vector<std::vector<uint8_t>> encryptionGroups;   // the 'seig' entries of stbl, which the fragments can refer to
     bool isFromEncryptionGroup = false;                   // see ReadEncryptionGroup: pssh can then be for another key
     uint8_t nalLenSize = 4;            // NAL length prefix size (from decoderConfig)
@@ -1780,12 +1781,24 @@ static std::string KeyIdText(const uint8_t kidBE[16])
     return CencBase64(g, 16);
 }
 
+// Whether a PlayReady header in these pssh boxes, which is in UTF-16, contains this ASCII text
+static bool HasTextInPssh(const std::vector<uint8_t>& pssh, const std::string& text)
+{
+    std::vector<uint8_t> utf16;
+    for (char c : text) { utf16.push_back((uint8_t)c); utf16.push_back(0); }
+    return std::search(pssh.begin(), pssh.end(), utf16.begin(), utf16.end()) != pssh.end();
+}
+
 // Whether a PlayReady header in these pssh boxes names the key
 static bool IsPlayReadyPsshFor(const std::vector<uint8_t>& pssh, const uint8_t kidBE[16])
 {
-    std::vector<uint8_t> utf16;
-    for (char c : KeyIdText(kidBE)) { utf16.push_back((uint8_t)c); utf16.push_back(0); }
-    return std::search(pssh.begin(), pssh.end(), utf16.begin(), utf16.end()) != pssh.end();
+    return HasTextInPssh(pssh, KeyIdText(kidBE));
+}
+
+// Whether a PlayReady header in these pssh boxes names the algorithm of the other scheme
+static bool IsPlayReadyPsshForOtherScheme(const std::vector<uint8_t>& pssh, cenc::EncryptionScheme scheme)
+{
+    return HasTextInPssh(pssh, scheme == cenc::EncryptionScheme::Cbcs ? "AESCTR" : "AESCBC");
 }
 
 // Build a PlayReady 'pssh' box (system id 9A04F079-9840-4286-AB92-E65BE0885F95) wrapping a WRMHEADER for the given KID
@@ -1841,4 +1854,16 @@ static std::vector<uint8_t> BuildPlayReadyPssh(const uint8_t kidBE[16], cenc::En
     putBE32((uint32_t)pro.size());
     box.insert(box.end(), pro.begin(), pro.end());
     return box;
+}
+
+// The init data that asks for the license of the key of `format`. A header of the service is better than one that is built here: a service
+// can put its own ID and address in it, and issue a license that doesn't fit when it finds the address of the app's own server there.
+static std::vector<uint8_t> ChooseInitData(const cenc::InitInfo& format, const std::wstring& laUrl)
+{
+    if (IsPlayReadyPsshFor(format.pssh, format.kid)) return format.pssh;
+    // Some packagers write the algorithm of cenc into the manifest of media in cbcs, and Windows refuses the license for it
+    if (IsPlayReadyPsshFor(format.manifestPssh, format.kid) && !IsPlayReadyPsshForOtherScheme(format.manifestPssh, format.scheme)) return format.manifestPssh;
+    // The PSSH of a segment can announce the next key instead
+    if (!format.pssh.empty() && !format.isFromEncryptionGroup) return format.pssh;
+    return BuildPlayReadyPssh(format.kid, format.scheme, laUrl);
 }

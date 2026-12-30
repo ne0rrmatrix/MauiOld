@@ -16,6 +16,8 @@ struct CtmPlayReadyPeriod
     int64_t        start;               // when the Period starts in the presentation
     int64_t        timeOffset;          // what to add to a time in its segments to get the time in the presentation
     int32_t        firstSegment;        // the index in the track of its first segment
+    int32_t        psshLength;
+    const uint8_t* pssh;                // the PlayReady header that the manifest has for it, in a pssh box, or null
 };
 
 struct CtmPlayReadyTrack
@@ -36,6 +38,7 @@ struct TrackPeriod
     int64_t start = 0;
     int64_t timeOffset = 0;
     int firstSegment = 0;
+    std::vector<uint8_t> pssh;          // the PlayReady header that the manifest has for it, in a pssh box, or empty
     int64_t end = INT64_MAX;            // where the next Period starts; the last one plays its segments to their end
 };
 
@@ -84,8 +87,9 @@ struct SegmentTimeline
             const bool isInOrder = i == 0 ? period.firstSegment == 0
                                           : period.firstSegment > timeline.periods.back().firstSegment && period.start > timeline.periods.back().start;
             if (!period.initUrl || !*period.initUrl || !isInOrder || period.firstSegment >= track.segmentCount) return false;
+            if (period.psshLength < 0 || (period.psshLength > 0 && !period.pssh)) return false;
             if (i > 0) timeline.periods.back().end = period.start;
-            timeline.periods.push_back({ period.initUrl, period.start, period.timeOffset, period.firstSegment });
+            timeline.periods.push_back({ period.initUrl, period.start, period.timeOffset, period.firstSegment, { period.pssh, period.pssh + period.psshLength } });
         }
         return timeline.Count() == track.segmentCount && std::is_sorted(timeline.boundaries.begin(), timeline.boundaries.end());
     }

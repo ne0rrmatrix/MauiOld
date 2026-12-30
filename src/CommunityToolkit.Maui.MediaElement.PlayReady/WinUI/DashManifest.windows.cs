@@ -395,6 +395,7 @@ sealed class DashManifest
 			SegmentsEnd = ToPresentationTime(endTime),
 			Start = period.Start,
 			TimeOffset = period.Start - TimeSpan.FromSeconds(timeOffset / (double)timescale),
+			PlayReadyPssh = PlayReadyPsshReader.Read(adaptationSet, representation, ns),
 			Bandwidth = bandwidth,
 			Width = GetSize("width"),
 			Height = GetSize("height"),

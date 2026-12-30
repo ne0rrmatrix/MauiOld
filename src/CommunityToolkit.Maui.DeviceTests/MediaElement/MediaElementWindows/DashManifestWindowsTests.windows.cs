@@ -562,4 +562,43 @@ public class DashManifestWindowsTests
 
 		static string FormatPeriods(DashTrack track) => string.Join(", ", track.Periods.Select(p => Path.GetFileNameWithoutExtension(p.InitUrl.AbsolutePath)));
 	}
+
+	const string psshOfSet = "AAAAIXBzc2gAAAAAmgTweZhAQoarkuZb4IhflQAAAAEB";
+	const string psshOfRepresentation = "AAAAIXBzc2gAAAAAmgTweZhAQoarkuZb4IhflQAAAAEC";
+	const string widevinePssh = "AAAAIXBzc2gAAAAA7e+LqXnWSs6jyCfc1R0h7QAAAAEB";
+
+	[Theory]
+	[InlineData($"<cenc:pssh>{psshOfSet}</cenc:pssh>", "", psshOfSet)]
+	[InlineData($"<cenc:pssh>\n  {psshOfSet}\n</cenc:pssh>", "", psshOfSet)]
+	[InlineData($"<cenc:pssh>{psshOfSet}</cenc:pssh>", $"<cenc:pssh>{psshOfRepresentation}</cenc:pssh>", psshOfRepresentation)]
+	[InlineData("<mspr:pro>AQ==</mspr:pro>", "", psshOfSet)]
+	[InlineData($"<mspr:pro>Ag==</mspr:pro><cenc:pssh>{psshOfSet}</cenc:pssh>", "", psshOfSet)]
+	[InlineData("<cenc:pssh>not base64</cenc:pssh><mspr:pro>AQ==</mspr:pro>", "", psshOfSet)]
+	[InlineData($"<cenc:pssh>{widevinePssh}</cenc:pssh>", "", "")]
+	[InlineData("<mspr:pro></mspr:pro>", "", "")]
+	[InlineData("", "", "")]
+	public async Task ThePlayReadyHeaderOfTheManifestIsReadIntoAPsshBox(string headersOfSet, string headersOfRepresentation, string expectedPssh)
+	{
+		// Arrange
+		var manifest = $"""
+			<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:cenc="urn:mpeg:cenc:2013" xmlns:mspr="urn:microsoft:playready" type="static" mediaPresentationDuration="PT8S">
+			  <Period>
+			    <AdaptationSet contentType="video" codecs="avc1.640028">
+			      <ContentProtection schemeIdUri="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"><cenc:pssh>{widevinePssh}</cenc:pssh></ContentProtection>
+			      <ContentProtection schemeIdUri="urn:uuid:9A04F079-9840-4286-AB92-E65BE0885F95">{headersOfSet}</ContentProtection>
+			      <Representation id="v">
+			        <ContentProtection schemeIdUri="urn:uuid:9a04f079-9840-4286-ab92-e65be0885f95">{headersOfRepresentation}</ContentProtection>
+			        <SegmentTemplate duration="4" initialization="i.mp4" media="$Number$.m4s" />
+			      </Representation>
+			    </AdaptationSet>
+			  </Period>
+			</MPD>
+			""";
+
+		// Act
+		var parsed = await LoadAsync(manifest);
+
+		// Assert
+		Assert.Equal(expectedPssh, Convert.ToBase64String(parsed.VideoTracks[0].Periods[0].PlayReadyPssh));
+	}
 }

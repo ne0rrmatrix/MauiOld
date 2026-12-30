@@ -792,6 +792,43 @@ namespace
         ExpectTrue(!isForAnotherKey, "the header is not for another key");
     }
 
+    void TheLicenseIsRequestedWithTheHeaderOfTheMediaOrTheManifestThatNamesTheKey()
+    {
+        // Arrange
+        const std::wstring appServer = L"https://app.example/";
+        cenc::InitInfo format, nextFormat;
+        format.kid[0] = 1;
+        nextFormat.kid[0] = 2;
+        const auto mediaPssh = BuildPlayReadyPssh(format.kid, format.scheme, L"https://media.example/");
+        const auto manifestPssh = BuildPlayReadyPssh(format.kid, format.scheme, L"https://manifest.example/");
+        const auto otherSystemPssh = std::vector<uint8_t>(40, 7);
+        const auto choose = [&](cenc::InitInfo info, const std::vector<uint8_t>& ofMedia, const std::vector<uint8_t>& ofManifest)
+        {
+            info.pssh = ofMedia;
+            info.manifestPssh = ofManifest;
+            return ChooseInitData(info, appServer);
+        };
+
+        // Act & Assert
+        ExpectTrue(choose(format, mediaPssh, manifestPssh) == mediaPssh, "the header of the media comes first");
+        ExpectTrue(choose(format, {}, manifestPssh) == manifestPssh, "without one, the header of the manifest");
+        ExpectTrue(choose(format, otherSystemPssh, manifestPssh) == manifestPssh, "the media only has a header for another DRM system");
+        ExpectTrue(ContainsUtf16(choose(format, {}, {}), appServer.c_str()), "without any, one is built");
+        for (auto scheme : { cenc::EncryptionScheme::Cenc, cenc::EncryptionScheme::Cbcs })
+        {
+            auto encrypted = format;
+            encrypted.scheme = scheme;
+            const auto otherScheme = scheme == cenc::EncryptionScheme::Cbcs ? cenc::EncryptionScheme::Cenc : cenc::EncryptionScheme::Cbcs;
+            const auto fitting = BuildPlayReadyPssh(format.kid, scheme, L"https://manifest.example/");
+            const auto wrong = BuildPlayReadyPssh(format.kid, otherScheme, L"https://manifest.example/");
+            ExpectTrue(choose(encrypted, {}, fitting) == fitting, "the header of the manifest is for the algorithm of the media");
+            ExpectTrue(ContainsUtf16(choose(encrypted, {}, wrong), appServer.c_str()), "the header of the manifest is for the algorithm of the other scheme");
+        }
+        ExpectTrue(ContainsUtf16(choose(nextFormat, {}, manifestPssh), appServer.c_str()), "the header of the manifest is for another key");
+        nextFormat.isFromEncryptionGroup = true;
+        ExpectTrue(ContainsUtf16(choose(nextFormat, mediaPssh, manifestPssh), appServer.c_str()), "both headers are for the key before a key change");
+    }
+
     constexpr int64_t second = 10'000'000;
 
     // Video segments of 2 s, and audio ones that are a little longer, as an encoder cuts them on whole audio frames
@@ -870,6 +907,24 @@ namespace
         ExpectTrue(!SegmentTimeline::TryCreate(NewNativeTrack(periods, L"a\nb", { 0, 2 * second, second }), timeline), "times that go back");
         ExpectTrue(!SegmentTimeline::TryCreate(NewNativeTrack(periods, nullptr, boundaries), timeline), "no URLs");
         ExpectTrue(!SegmentTimeline::TryCreate(NewNativeTrack(periods, L"", { 0 }), timeline), "no segments");
+    }
+
+    void APeriodKeepsTheHeaderThatTheManifestHasForIt()
+    {
+        // Arrange
+        const uint8_t pssh[] = { 1, 2, 3 };
+        const std::vector<int64_t> boundaries{ 0, second, 2 * second };
+        SegmentTimeline timeline, refused;
+
+        // Act
+        const bool wasCreated = SegmentTimeline::TryCreate(NewNativeTrack({ { L"i0", 0, 0, 0, 3, pssh }, { L"i1", second, 0, 1 } }, L"a\nb", boundaries), timeline);
+
+        // Assert
+        ExpectTrue(wasCreated, "a header is optional");
+        ExpectBytes({ 1, 2, 3 }, timeline.periods[0].pssh, "the header of the first Period");
+        ExpectTrue(timeline.periods[1].pssh.empty(), "the second Period has none");
+        ExpectTrue(timeline.periods[0].end == second, "the first Period ends where the second one starts");
+        ExpectTrue(!SegmentTimeline::TryCreate(NewNativeTrack({ { L"i0", 0, 0, 0, 3, nullptr } }, L"a\nb", boundaries), refused), "a length without a header");
     }
 
     void EveryPeriodOfATimelineHasAnInitSegmentAndSegments()
@@ -1247,11 +1302,13 @@ namespace
         { "APeriodInAnotherCodecCannotPlay", APeriodInAnotherCodecCannotPlay },
         { "TheLicenseIsRequestedForTheAlgorithmOfTheScheme", TheLicenseIsRequestedForTheAlgorithmOfTheScheme },
         { "APlayReadyHeaderIsOnlyForTheKeyThatItNames", APlayReadyHeaderIsOnlyForTheKeyThatItNames },
+        { "TheLicenseIsRequestedWithTheHeaderOfTheMediaOrTheManifestThatNamesTheKey", TheLicenseIsRequestedWithTheHeaderOfTheMediaOrTheManifestThatNamesTheKey },
         { "ATimeIsInTheSegmentThatStartsAtOrBeforeIt", ATimeIsInTheSegmentThatStartsAtOrBeforeIt },
         { "TheFirstSegmentFromATimeStartsAtOrAfterIt", TheFirstSegmentFromATimeStartsAtOrAfterIt },
         { "AudioFollowsVideoUpToWhereTheVideoEnds", AudioFollowsVideoUpToWhereTheVideoEnds },
         { "AudioIsBehindUntilItsEndOnceTheVideoIsComplete", AudioIsBehindUntilItsEndOnceTheVideoIsComplete },
         { "ATimelineNeedsAUrlForEverySegmentAndAscendingTimes", ATimelineNeedsAUrlForEverySegmentAndAscendingTimes },
+        { "APeriodKeepsTheHeaderThatTheManifestHasForIt", APeriodKeepsTheHeaderThatTheManifestHasForIt },
         { "EveryPeriodOfATimelineHasAnInitSegmentAndSegments", EveryPeriodOfATimelineHasAnInitSegmentAndSegments },
         { "SamplesMoveToWhereTheirPeriodPlays", SamplesMoveToWhereTheirPeriodPlays },
         { "MediaFromBeforeItsPeriodIsCutFromAudioAndOnlyDecodedAsVideo", MediaFromBeforeItsPeriodIsCutFromAudioAndOnlyDecodedAsVideo },

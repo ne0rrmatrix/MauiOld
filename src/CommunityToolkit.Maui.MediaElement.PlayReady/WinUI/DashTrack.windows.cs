@@ -27,6 +27,9 @@ sealed record DashTrackPeriod
 	/// <summary>What to add to a time in the segments to get the time in the presentation.</summary>
 	public TimeSpan TimeOffset { get; init; }
 
+	/// <summary>The PlayReady header that the manifest has for the media, in a <c>pssh</c> box, or empty.</summary>
+	public byte[] PlayReadyPssh { get; init; } = [];
+
 	/// <summary>The bits per second that the manifest states, or 0.</summary>
 	public int Bandwidth { get; init; }
 

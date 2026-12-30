@@ -286,6 +286,8 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 				Start = period.Start.Ticks,
 				TimeOffset = period.TimeOffset.Ticks,
 				FirstSegment = firstSegment,
+				PsshLength = period.PlayReadyPssh.Length,
+				Pssh = CopyToNativeMemory<byte>(period.PlayReadyPssh),
 			};
 			firstSegment += period.SegmentStarts.Count;
 		}
@@ -312,6 +314,7 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 		foreach (var period in new ReadOnlySpan<NativePeriod>((void*)track.Periods, track.PeriodCount))
 		{
 			Marshal.FreeHGlobal(period.InitUrl);
+			Marshal.FreeHGlobal(period.Pssh);
 		}
 
 		Marshal.FreeHGlobal(track.Periods);
@@ -609,6 +612,8 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 		public long Start;
 		public long TimeOffset;
 		public int FirstSegment;
+		public int PsshLength;
+		public nint Pssh;
 	}
 
 	/// <summary>Blittable mirror of the native <c>CtmPlayReadyTrack</c>: the URLs in one string, one on each line, and the start of each segment

@@ -87,6 +87,7 @@ static class PlaybackScenarios
 		new("cbcsseek", "media encrypted with cbcs: a seek to 10 min fetches the segments that contain it and plays on", SeekFarAhead_FetchesTheSegmentsOfBothTracksThatContainIt) { Vector = new AxinomMultiFormatTestVector("Cbcs") },
 		new("cbcsquality", "media encrypted with cbcs: the video becomes 1080p without standing still", FastConnection_PlaysTheBestQuality) { Vector = new AxinomMultiFormatTestVector("Cbcs") },
 		new("schemes", "media encrypted with cenc, and then the same media with the same key encrypted with cbcs, both play", MediaEncryptedWithCencAndThenWithCbcs_BothPlay) { Vector = new AxinomMultiFormatTestVector("Cenc") },
+		new("manifestheader", "media whose license service needs the PlayReady header of the manifest plays 8 s when the app sends the license requests to its own server", ProtectedMedia_GetsALicenseAndPlays) { Vector = new EzdrmTestVector(), IsLicenseServerBehindProxy = true },
 		new("hevc", "HEVC video gets a license and plays 8 s", ProtectedMedia_GetsALicenseAndPlays) { Vector = new AxinomTestVector(isHevc: true) },
 		new("hevcseek", "HEVC video: a seek to 10 min fetches the segments that contain it and plays on", SeekFarAhead_FetchesTheSegmentsOfBothTracksThatContainIt) { Vector = new AxinomTestVector(isHevc: true) },
 		new("hevcquality", "HEVC video with 10 bits per color becomes 1080p without standing still", FastConnection_PlaysTheBestQuality) { Vector = new AxinomTenBitTestVector(unrestrictedLicense) },

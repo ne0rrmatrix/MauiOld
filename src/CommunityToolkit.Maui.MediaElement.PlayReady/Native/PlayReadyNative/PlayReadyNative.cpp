@@ -135,7 +135,7 @@ struct CtmPlayReadyOpenDesc
     CtmPlayReadyTrack video;
     CtmPlayReadyTrack audio;        // no periods => video only
     const wchar_t* httpHeaders;     // optional "Name: Value\n" lines applied to segment fetches (null => none)
-    const wchar_t* licenseServerUrl;// license server; only used as LA_URL when a PSSH has to be synthesized
+    const wchar_t* licenseServerUrl;// license server; only used as LA_URL when neither the media nor the manifest has a PlayReady header
     // The CDM session type that is tried first (the other one follows when the server issues a license of the other type).
     // 0 = MF_MEDIAKEYSESSION_TYPE_TEMPORARY, 1 = MF_MEDIAKEYSESSION_TYPE_PERSISTENT_LICENSE.
     int32_t        persistentLicense;
@@ -1346,9 +1346,7 @@ HRESULT PlaybackSession::EnsureKey(const cenc::InitInfo& format, bool isRequired
     const auto timeout = std::chrono::seconds(isRequired ? 30 : 5);
     DataStoreTurn dataStoreTurn(this);
     if (StopRequested()) return S_OK;
-    // The PSSH of a segment can announce the next key instead
-    const bool hasPssh = !format.pssh.empty() && (!format.isFromEncryptionGroup || IsPlayReadyPsshFor(format.pssh, format.kid));
-    const auto initData = hasPssh ? format.pssh : BuildPlayReadyPssh(format.kid, format.scheme, m_openLicenseUrl);
+    const auto initData = ChooseInitData(format, m_openLicenseUrl);
 
     // The session type must match the license's persistence, which only the license server knows: Update() rejects a
     // persistent license in a TEMPORARY session and the other way round. Browsers always use temporary sessions, so a
@@ -1469,6 +1467,7 @@ FetchResult PlaybackSession::FetchFormat(FetchedTrack& track, int period, const 
         LogLine(name + " cannot be played: " + problem);
         return FetchResult::Unsupported;
     }
+    format->manifestPssh = track.segments.periods[(size_t)period].pssh;
     if (format->encrypted && !track.encryptedFormat) track.encryptedFormat = format;
     track.formats[(size_t)period] = std::move(format);
     return FetchResult::Fetched;
