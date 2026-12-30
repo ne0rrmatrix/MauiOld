@@ -90,9 +90,18 @@
     <ClCompile>
       <Optimization>MaxSpeed</Optimization>
       <IntrinsicFunctions>true</IntrinsicFunctions>
-      <RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary>
+      <!-- Not every PC has the Visual C++ runtime, and an app cannot know that this DLL would need it. The universal C runtime stays
+           a DLL: it is part of Windows. -->
+      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+      <!-- Without this, C++/WinRT puts the full paths of the source files on the build PC into the DLL. PDBALTPATH below does the same
+           for the path of the PDB. -->
+      <PreprocessorDefinitions>WINRT_NO_SOURCE_LOCATION;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link>
+      <!-- The last three make the link fail if the Visual C++ runtime ever becomes a DLL again -->
+      <IgnoreSpecificDefaultLibraries>libucrt.lib;msvcrt.lib;msvcprt.lib;vcruntime.lib</IgnoreSpecificDefaultLibraries>
+      <AdditionalDependencies>ucrt.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalOptions>/PDBALTPATH:%25_PDB%25 %(AdditionalOptions)</AdditionalOptions>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
     </Link>

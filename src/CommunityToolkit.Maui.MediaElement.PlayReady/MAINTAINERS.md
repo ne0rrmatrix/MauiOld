@@ -40,7 +40,9 @@ The project file finds Visual Studio's MSBuild with `vswhere` and runs it on `Na
 | `CTMPLAYREADY002` (warning) | Building without the C++ tools: the DLL is left out, and protected media fails with `MediaFailed` | Install them, or ignore it if you don't work on this package |
 | `CTMPLAYREADY003` (error) | Packing, and the DLL of one architecture did not build | Read the compiler errors above it. Usually the ARM64 tools are missing |
 
-Two properties change this:
+The Release DLL contains the Visual C++ runtime, so that it also loads on PCs without it. The link fails with unresolved externals if that changes. A security fix in that runtime therefore only reaches apps through a new version of this package, built with updated C++ tools.
+
+Two properties change how the DLL is built:
 
 - `PlayReadyNativeMSBuildPath`: the full path of the `MSBuild.exe` to use instead of the one that `vswhere` finds.
 - `PlayReadyNativePackMode=HostOnly`: packs only the DLL for your PC. It is for checks such as `eng/trim-audit`. Never use it for a release.
@@ -230,7 +232,7 @@ The package has the same version as `CommunityToolkit.Maui.MediaElement`, and th
 
 1. The playback tests and the PlayReady device tests passed on x64 and ARM64 for the commit that you tag, and did not skip a server.
 2. **The picture looks right.** Open the "MediaElement DRM" page of the Sample app on a real PC and watch it, in the page, full screen and in picture-in-picture. The tests check sizes, positions and frame counts, but not what is on the screen.
-3. The package contains the DLL in `runtimes/win-x64/native` and in `runtimes/win-arm64/native`, both signed, and `LICENSE-fluent-gpu.txt`.
+3. The package contains the DLL in `runtimes/win-x64/native` and in `runtimes/win-arm64/native`, both signed, and `LICENSE-fluent-gpu.txt`. The DLLs don't need `VCRUNTIME140.dll` or `MSVCP140.dll` (`dumpbin -dependents`).
 4. `ReadMe.txt` still matches what the package does.
 
 ## Origin of the native code
