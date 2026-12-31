@@ -285,6 +285,34 @@ public class DashManifestWindowsTests
 	}
 
 	[Theory]
+	[InlineData("sign", "", "movie")]
+	[InlineData("alternate", "main", "movie")]
+	[InlineData("main", "alternate", "other")]
+	[InlineData("alternate", "alternate", "other")]
+	public async Task TheVideoOfTheMovieIsChosenAlsoWhenAnotherVideoNeedsLessBandwidth(string roleOfOther, string roleOfMovie, string expectedInitName)
+	{
+		// Arrange
+		static string NewVideoSet(string id, int bandwidth, string role) => $"""
+			<AdaptationSet contentType="video" codecs="avc1.640028">
+			  {(role.Length is 0 ? string.Empty : $"""<Role schemeIdUri="urn:mpeg:dash:role:2011" value="{role}" />""")}
+			  <SegmentTemplate duration="4" initialization="{id}.mp4" media="{id}$Number$.m4s" />
+			  <Representation id="{id}" bandwidth="{bandwidth}" />
+			</AdaptationSet>
+			""";
+		var manifest = $"""
+			<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S">
+			  <Period>{NewVideoSet("other", 1, roleOfOther)}{NewVideoSet("movie", 9, roleOfMovie)}</Period>
+			</MPD>
+			""";
+
+		// Act
+		var parsed = await LoadAsync(manifest);
+
+		// Assert
+		Assert.Equal(expectedInitName, FormatPeriods(parsed.VideoTracks[0]));
+	}
+
+	[Theory]
 	[InlineData(hevcSet, new[] { "h" })]
 	[InlineData(hevcSet + h264Set, new[] { "i" })]
 	[InlineData(hevcSet + h264Set + """</Period><Period start="PT4S">""" + h264Set, new[] { "i", "i" })]

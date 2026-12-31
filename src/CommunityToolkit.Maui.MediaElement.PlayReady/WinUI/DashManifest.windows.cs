@@ -12,6 +12,7 @@ sealed class DashManifest
 	const string encryptionSchemeUri = "urn:mpeg:dash:mp4protection:2011";
 	const string trickModeSchemeUri = "http://dashif.org/guidelines/trickmode";
 	const string setSwitchingSchemeUri = "urn:mpeg:dash:adaptation-set-switching:2016";
+	const string roleSchemeUri = "urn:mpeg:dash:role:2011";
 	const string emptyRemotePeriodUri = "urn:mpeg:dash:resolve-to-zero:2013";
 
 	// In the order of preference: every PlayReady license server can issue a license for cenc, but only newer ones for cbcs
@@ -198,7 +199,7 @@ sealed class DashManifest
 
 		var commonCodec = supportedVideoCodecs.FirstOrDefault(codec => videoByPeriod.TrueForAll(video => HasVideo(video, codec)))
 			?? throw new NotSupportedException($"The Periods have no video codec in common: {string.Join(" and ", videoByPeriod.Select(JoinCodecs).Distinct())}.");
-		return videoByPeriod.ConvertAll(video => SelectPlayableEncryption(video.FindAll(v => IsEncodedAs(v, commonCodec)), ns));
+		return videoByPeriod.ConvertAll(video => SelectMainVideo(SelectPlayableEncryption(video.FindAll(v => IsEncodedAs(v, commonCodec)), ns), ns));
 
 		static bool HasVideo(List<(XElement Set, XElement Representation)> video, VideoCodec codec) => video.Exists(v => IsEncodedAs(v, codec));
 
@@ -221,6 +222,22 @@ sealed class DashManifest
 		}
 
 		throw new NotSupportedException($"The video is encrypted with {GetEncryptionScheme(video[0], ns)}. Only {JoinNames(supportedEncryptionSchemes)} encryption are supported.");
+	}
+
+	// A Period can also have other pictures than the movie, such as a sign language interpreter or another camera, often at a lower bandwidth
+	static List<(XElement Set, XElement Representation)> SelectMainVideo(List<(XElement Set, XElement Representation)> video, XNamespace ns)
+	{
+		var mainVideo = video.FindAll(v => IsMainContent(v.Set, ns));
+		return mainVideo.Count > 0 ? mainVideo : video;
+	}
+
+	static bool IsMainContent(XElement adaptationSet, XNamespace ns)
+	{
+		var roles = adaptationSet.Elements(ns + "Role")
+			.Where(r => (string?)r.Attribute("schemeIdUri") is roleSchemeUri)
+			.Select(r => (string?)r.Attribute("value"))
+			.ToList();
+		return roles.Count is 0 || roles.Contains("main", StringComparer.Ordinal);
 	}
 
 	static string JoinNames(IEnumerable<string> names) => string.Join(" and ", names);
