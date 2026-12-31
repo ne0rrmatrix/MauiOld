@@ -92,6 +92,12 @@ public static class MauiProgram
 									fonts.AddFont("Font Awesome 6 Brands-Regular-400.otf", FontFamilies.FontAwesomeBrands);
 								});
 
+		// It only does something on Windows, where PlayReady needs Windows 10 version 2004 (10.0.19041), newer than this app's minimum
+		if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041))
+		{
+			builder.UseMauiCommunityToolkitMediaElementPlayReady();
+		}
+
 		builder.ConfigureLifecycleEvents(events =>
 		{
 #if WINDOWS10_0_17763_0_OR_GREATER
@@ -258,6 +264,7 @@ public static class MauiProgram
 		services.AddTransientWithShellRoute<MediaElementsPage, MediaElementsViewModel>();
 		services.AddTransientWithShellRoute<MediaElementPage, MediaElementViewModel>();
 		services.AddTransientWithShellRoute<MediaElementFromStreamPage, MediaElementFromStreamViewModel>();
+		services.AddTransientWithShellRoute<MediaElementDrmPage, MediaElementDrmViewModel>();
 		services.AddTransientWithShellRoute<MediaElementCarouselViewPage, MediaElementCarouselViewViewModel>();
 		services.AddTransientWithShellRoute<MediaElementCollectionViewPage, MediaElementCollectionViewViewModel>();
 		services.AddTransientWithShellRoute<MediaElementMultipleWindowsPage, MediaElementMultipleWindowsViewModel>();

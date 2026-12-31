@@ -13,7 +13,7 @@ import re
 import sys
 
 LIBRARIES = ('CommunityToolkit.Maui', 'CommunityToolkit.Maui.Core', 'CommunityToolkit.Maui.Camera',
-             'CommunityToolkit.Maui.MediaElement')
+             'CommunityToolkit.Maui.MediaElement', 'CommunityToolkit.Maui.MediaElement.PlayReady')
 
 
 def main(assets_path, feed, packages):
@@ -21,7 +21,7 @@ def main(assets_path, feed, packages):
     failures = []
     feed_versions = {}
     for nupkg in glob.glob(os.path.join(feed, '*.nupkg')):
-        match = re.match(r'(CommunityToolkit\.Maui(?:\.[A-Za-z]+)?)\.(\d+\.\d+\.\d+.*)\.nupkg$', os.path.basename(nupkg))
+        match = re.match(r'(CommunityToolkit\.Maui(?:\.[A-Za-z]+)*)\.(\d+\.\d+\.\d+.*)\.nupkg$', os.path.basename(nupkg))
         if match and match.group(1) in LIBRARIES:
             feed_versions[match.group(1)] = (match.group(2), nupkg)
 

@@ -27,6 +27,7 @@ env:
     PathToCommunityToolkitCoreCsproj: 'src/CommunityToolkit.Maui.Core/CommunityToolkit.Maui.Core.csproj'
     PathToCommunityToolkitCameraCsproj: 'src/CommunityToolkit.Maui.Camera/CommunityToolkit.Maui.Camera.csproj'
     PathToCommunityToolkitMediaElementCsproj: 'src/CommunityToolkit.Maui.MediaElement/CommunityToolkit.Maui.MediaElement.csproj'
+    PathToCommunityToolkitMediaElementPlayReadyCsproj: 'src/CommunityToolkit.Maui.MediaElement.PlayReady/CommunityToolkit.Maui.MediaElement.PlayReady.csproj'
     PathToCommunityToolkitSampleCsproj: 'samples/CommunityToolkit.Maui.Sample/CommunityToolkit.Maui.Sample.csproj'
     PathToCommunityToolkitUnitTestProjectDirectory: 'src/CommunityToolkit.Maui.UnitTests'
     PathToCommunityToolkitAnalyzersCsproj: 'src/CommunityToolkit.Maui.Analyzers/CommunityToolkit.Maui.Analyzers.csproj'
@@ -205,6 +206,12 @@ jobs:
             -   name: 'Build CommunityToolkit.Maui.MediaElement'
                 run: dotnet build ${{ env.PathToCommunityToolkitMediaElementCsproj }} -c Release -p:PackageVersion=${{ env.NugetPackageVersionMediaElement }} -p:Version=${{ env.NugetPackageVersionMediaElement }}
 
+            # Released with MediaElement (the -mediaelement tags), whose Windows extension point it implements. On Windows the build makes its
+            # native PlayReady component for the runner's architecture, and the pack step makes it for x64 and ARM64, with the C++ tools of the
+            # runner's Visual Studio; elsewhere it has no Windows target.
+            -   name: 'Build CommunityToolkit.Maui.MediaElement.PlayReady'
+                run: dotnet build ${{ env.PathToCommunityToolkitMediaElementPlayReadyCsproj }} -c Release -p:PackageVersion=${{ env.NugetPackageVersionMediaElement }} -p:Version=${{ env.NugetPackageVersionMediaElement }}
+
             -   name: 'Build CommunityToolkit.Maui.Core'
                 run: dotnet build ${{ env.PathToCommunityToolkitCoreCsproj }} -c Release -p:PackageVersion=${{ env.NugetPackageVersion }} -p:Version=${{ env.NugetPackageVersion }}
 
@@ -230,6 +237,16 @@ jobs:
                 run: |
                     cd ${{ env.PathToCommunityToolkitUnitTestProjectDirectory }}
                     dotnet test -c Release --report-gh -report-xunit-trx --report-xunit-trx-filename "ut.trx" --results-directory "${{ runner.temp }}"
+
+            # The media parser of the native PlayReady component parses segments from the network; these tests need the C++ tools that
+            # built it, and no network, license or GPU.
+            -   name: Run the PlayReady native parser tests
+                if: ${{ runner.os == 'Windows' }}
+                run: pwsh ./src/CommunityToolkit.Maui.MediaElement.PlayReady.NativeTests/run.ps1
+
+            -   name: Fuzz the PlayReady native parser
+                if: ${{ runner.os == 'Windows' && runner.arch == 'X64' }}
+                run: pwsh ./src/CommunityToolkit.Maui.MediaElement.PlayReady.NativeTests/run.ps1 -FuzzSeconds 60
 
             # Servicing releases change behavior: dotnet/maui#38063 (11.0.10) broke three TouchBehavior unit tests that passed on 11.0.0,
             # and only the device tests caught it. Tag builds skip this run, as they skip the device tests: a new .NET MAUI release must not block one.
@@ -275,6 +292,9 @@ jobs:
 
             -   name: Pack CommunityToolkit.Maui.MediaElement NuGet
                 run: dotnet pack -c Release ${{ env.PathToCommunityToolkitMediaElementCsproj }} -p:PackageVersion=${{ env.NugetPackageVersionMediaElement }} -p:Version=${{ env.NugetPackageVersionMediaElement }}
+
+            -   name: Pack CommunityToolkit.Maui.MediaElement.PlayReady NuGet
+                run: dotnet pack -c Release ${{ env.PathToCommunityToolkitMediaElementPlayReadyCsproj }} -p:PackageVersion=${{ env.NugetPackageVersionMediaElement }} -p:Version=${{ env.NugetPackageVersionMediaElement }}
 
             -   name: Copy NuGet Packages to Staging Directory
                 if: ${{ runner.os == 'Windows' }}
@@ -333,6 +353,75 @@ jobs:
                     if-no-files-found: ignore
                     retention-days: 14
     
+    # Plays PlayReady-protected media with the native player of CommunityToolkit.Maui.MediaElement.PlayReady, from the public test
+    # servers of Axinom, Microsoft, Akamai, EZDRM and the DASH Industry Forum, so it needs the network. The tests of a server that cannot
+    # be reached are skipped with a warning. windows-11-arm is the only CI coverage of the package's ARM64 native component. Tag builds skip it, as they skip
+    # the device tests.
+    playready_playback_tests:
+        name: PlayReady Playback Tests (${{ matrix.os }})
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 90
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [ windows-latest, windows-11-arm ]
+        steps:
+            -   name: Checkout code
+                uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+            -   name: Load shared environment variables
+                uses: ./.github/actions/load-shared-env
+
+            # As in device-tests.yml: the Windows Server runner images do not install Media Foundation, which PlayReady playback needs.
+            # Client Windows (windows-11-arm) has it built in.
+            -   name: Install Media Foundation
+                shell: powershell
+                run: |
+                    if (-not (Get-Command Get-WindowsFeature -ErrorAction SilentlyContinue)) {
+                        Write-Output 'No ServerManager module (client Windows): Media Foundation is part of the operating system.'
+                        exit 0
+                    }
+                    $feature = Get-WindowsFeature -Name Server-Media-Foundation
+                    if ($null -eq $feature) {
+                        throw 'This Windows Server has no Server-Media-Foundation feature.'
+                    }
+                    if ($feature.InstallState -ne 'Installed') {
+                        $result = Install-WindowsFeature -Name Server-Media-Foundation
+                        if (-not $result.Success) {
+                            throw "Install-WindowsFeature Server-Media-Foundation failed (exit code $($result.ExitCode))."
+                        }
+                        if ("$($result.RestartNeeded)" -ne 'No') {
+                            Write-Output "::warning::Server-Media-Foundation reports RestartNeeded=$($result.RestartNeeded); the runner cannot restart, so the playback tests show whether PlayReady works without it."
+                        }
+                    }
+                    Get-WindowsFeature -Name Server-Media-Foundation | Format-Table -AutoSize Name, InstallState
+
+            -   name: Pin the .NET SDK to the feature band of workload set v${{ env.CommunityToolkitLibrary_WorkloadSet_Version }}
+                id: sdk-band
+                uses: ./.github/actions/pin-dotnet-sdk-band
+                with:
+                    workload-set: ${{ env.CommunityToolkitLibrary_WorkloadSet_Version }}
+                    sdk-version: ${{ env.TOOLKIT_NET_VERSION }}
+
+            -   name: Install .NET SDK v${{ env.TOOLKIT_NET_VERSION }}
+                uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+                with:
+                    dotnet-version: ${{ env.TOOLKIT_NET_VERSION }}
+                    dotnet-quality: 'ga'
+
+            -   name: Install .NET MAUI Workload
+                run: dotnet workload install maui --version ${{ env.CommunityToolkitLibrary_WorkloadSet_Version }}
+
+            -   name: Run the PlayReady playback tests
+                run: pwsh ./src/CommunityToolkit.Maui.MediaElement.PlayReady.PlaybackTests/run.ps1
+
+            # The same media in a MediaElement: the only device tests that use the network, so device-tests.yml declares them missing.
+            -   name: Run the PlayReady device tests
+                if: ${{ !cancelled() }}
+                shell: powershell
+                run: .\eng\devices\run.ps1 -Platform windows-unpackaged -Target buildAndTest -Configuration Release -TestFilter 'Category=PlayReadyPlaybackWindows' -Timeout 00:15:00
+
     # Tag builds only build, sign and publish the packages, so they skip the device tests.
     device_tests:
         name: Device Tests

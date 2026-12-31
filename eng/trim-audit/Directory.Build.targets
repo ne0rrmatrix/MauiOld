@@ -30,10 +30,12 @@
     <_CtmTrimAuditLibrary Include="@(ProjectReference->WithMetadataValue('Filename', 'CommunityToolkit.Maui.Core'))" />
     <_CtmTrimAuditLibrary Include="@(ProjectReference->WithMetadataValue('Filename', 'CommunityToolkit.Maui.Camera'))" />
     <_CtmTrimAuditLibrary Include="@(ProjectReference->WithMetadataValue('Filename', 'CommunityToolkit.Maui.MediaElement'))" />
+    <_CtmTrimAuditLibrary Include="@(ProjectReference->WithMetadataValue('Filename', 'CommunityToolkit.Maui.MediaElement.PlayReady'))" />
     <PackageReference Include="CommunityToolkit.Maui" Version="$(CtmTrimAuditVersionMaui)" Condition="'@(_CtmTrimAuditLibrary->WithMetadataValue('Filename', 'CommunityToolkit.Maui'))' != ''" />
     <PackageReference Include="CommunityToolkit.Maui.Core" Version="$(CtmTrimAuditVersionCore)" Condition="'@(_CtmTrimAuditLibrary->WithMetadataValue('Filename', 'CommunityToolkit.Maui.Core'))' != ''" />
     <PackageReference Include="CommunityToolkit.Maui.Camera" Version="$(CtmTrimAuditVersionCamera)" Condition="'@(_CtmTrimAuditLibrary->WithMetadataValue('Filename', 'CommunityToolkit.Maui.Camera'))' != ''" />
     <PackageReference Include="CommunityToolkit.Maui.MediaElement" Version="$(CtmTrimAuditVersionMediaElement)" Condition="'@(_CtmTrimAuditLibrary->WithMetadataValue('Filename', 'CommunityToolkit.Maui.MediaElement'))' != ''" />
+    <PackageReference Include="CommunityToolkit.Maui.MediaElement.PlayReady" Version="$(CtmTrimAuditVersionMediaElementPlayReady)" Condition="'@(_CtmTrimAuditLibrary->WithMetadataValue('Filename', 'CommunityToolkit.Maui.MediaElement.PlayReady'))' != ''" />
 
     <_CtmTrimAuditLibrary Include="@(ProjectReference->WithMetadataValue('Filename', 'CommunityToolkit.Maui.Analyzers'))" />
     <_CtmTrimAuditLibrary Include="@(ProjectReference->WithMetadataValue('Filename', 'CommunityToolkit.Maui.Analyzers.CodeFixes'))" />
@@ -97,7 +99,7 @@
   </PropertyGroup>
 
   <ItemGroup Condition="'$(_CtmTrimAuditApp)' == 'true' and ('$(CtmTrimAuditMode)' == 'rootlibs' or '$(CtmTrimAuditMode)' == 'aotroot')">
-    <TrimmerRootAssembly Include="CommunityToolkit.Maui;CommunityToolkit.Maui.Core;CommunityToolkit.Maui.Camera;CommunityToolkit.Maui.MediaElement" />
+    <TrimmerRootAssembly Include="CommunityToolkit.Maui;CommunityToolkit.Maui.Core;CommunityToolkit.Maui.Camera;CommunityToolkit.Maui.MediaElement;CommunityToolkit.Maui.MediaElement.PlayReady" />
   </ItemGroup>
 
   <!-- Full trimming (and NativeAOT) removes what xunit and the XHarness runner find by reflection (TypeLoadException: Xunit.Sdk.ReflectionAssemblyInfo,

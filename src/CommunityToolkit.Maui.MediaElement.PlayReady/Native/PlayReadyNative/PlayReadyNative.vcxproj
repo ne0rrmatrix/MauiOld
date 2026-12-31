@@ -1,0 +1,121 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Builds CommunityToolkit.Maui.MediaElement.PlayReady.Native.dll: the in-process Win32 native DLL (PlayReadyNative.cpp + CencMediaSource.h,
+  adapted from christosk92/fluent-gpu, MIT licensed) that CommunityToolkit.Maui.MediaElement.PlayReady's
+  PlayReadyNativePlayer.windows.cs P/Invokes into. Built for x64 and ARM64 explicitly (see the BuildPlayReadyNative
+  target in the parent .csproj): a vcxproj's Platform axis doesn't line up with the managed project's AnyCPU build,
+  so it is never built by simply tracking whatever platform the csproj targets.
+-->
+<Project DefaultTargets="Build" ToolsVersion="17.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Debug|ARM64">
+      <Configuration>Debug</Configuration>
+      <Platform>ARM64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|ARM64">
+      <Configuration>Release</Configuration>
+      <Platform>ARM64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>17.0</VCProjectVersion>
+    <ProjectGuid>{6E8E3F1A-6F2B-4E3E-9C7D-4B7C9A6F2E11}</ProjectGuid>
+    <RootNamespace>CommunityToolkitMauiPlayReadyNative</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+    <Keyword>Win32Proj</Keyword>
+  </PropertyGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>DynamicLibrary</ConfigurationType>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Debug'">true</UseDebugLibraries>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Release'">false</UseDebugLibraries>
+    <!-- Not statically pinned to one toolset name: leaving PlatformToolset unset falls back to the ancient v100 on
+         some installs, so map from VisualStudioVersion instead (VS 2022 = 17.0 -> v143, VS "18" = 18.0 -> v145) and
+         fall back to whatever is newest otherwise, so this builds unmodified on both a dev box and a CI runner
+         with a different VS version installed. -->
+    <PlatformToolset Condition="'$(PlatformToolset)'=='' and '$(VisualStudioVersion)'=='17.0'">v143</PlatformToolset>
+    <PlatformToolset Condition="'$(PlatformToolset)'=='' and '$(VisualStudioVersion)'=='18.0'">v145</PlatformToolset>
+    <PlatformToolset Condition="'$(PlatformToolset)'==''">v143</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+
+  <PropertyGroup>
+    <TargetName>CommunityToolkit.Maui.MediaElement.PlayReady.Native</TargetName>
+    <OutDir>$(MSBuildProjectDirectory)\bin\$(Platform)\$(Configuration)\</OutDir>
+    <IntDir>$(MSBuildProjectDirectory)\obj\$(Platform)\$(Configuration)\</IntDir>
+  </PropertyGroup>
+
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <PreprocessorDefinitions>WIN32;_UNICODE;UNICODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <SDLCheck>true</SDLCheck>
+      <ConformanceMode>true</ConformanceMode>
+      <!-- The component parses media from the network in the app's process -->
+      <ControlFlowGuard>Guard</ControlFlowGuard>
+      <!-- As an option, not as the SpectreMitigation property: that one fails the build where Visual Studio's optional Spectre
+           libraries are not installed, and this component's own code is what reads the untrusted media -->
+      <AdditionalOptions>/Qspectre %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
+    <Link>
+      <AdditionalDependencies>WindowsApp.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+      <SubSystem>Windows</SubSystem>
+      <CETCompat Condition="'$(Platform)'=='x64'">true</CETCompat>
+    </Link>
+  </ItemDefinitionGroup>
+
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
+    <ClCompile>
+      <Optimization>Disabled</Optimization>
+      <RuntimeLibrary>MultiThreadedDebugDLL</RuntimeLibrary>
+      <!-- The default, Edit and Continue, does not work with ControlFlowGuard -->
+      <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
+    </ClCompile>
+  </ItemDefinitionGroup>
+
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
+    <ClCompile>
+      <Optimization>MaxSpeed</Optimization>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+      <!-- Not every PC has the Visual C++ runtime, and an app cannot know that this DLL would need it. The universal C runtime stays
+           a DLL: it is part of Windows. -->
+      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+      <!-- Without this, C++/WinRT puts the full paths of the source files on the build PC into the DLL. PDBALTPATH below does the same
+           for the path of the PDB. -->
+      <PreprocessorDefinitions>WINRT_NO_SOURCE_LOCATION;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <!-- The last three make the link fail if the Visual C++ runtime ever becomes a DLL again -->
+      <IgnoreSpecificDefaultLibraries>libucrt.lib;msvcrt.lib;msvcprt.lib;vcruntime.lib</IgnoreSpecificDefaultLibraries>
+      <AdditionalDependencies>ucrt.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalOptions>/PDBALTPATH:%25_PDB%25 %(AdditionalOptions)</AdditionalOptions>
+      <EnableCOMDATFolding>true</EnableCOMDATFolding>
+      <OptimizeReferences>true</OptimizeReferences>
+    </Link>
+  </ItemDefinitionGroup>
+
+  <ItemGroup>
+    <ClCompile Include="PlayReadyNative.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="CencMediaSource.h" />
+    <ClInclude Include="SegmentTimeline.h" />
+  </ItemGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

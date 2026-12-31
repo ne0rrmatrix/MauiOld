@@ -1,12 +1,14 @@
 # Agent instructions
 
-This is the .NET MAUI Community Toolkit: four NuGet packages (`CommunityToolkit.Maui`, `.Core`, `.Camera`, `.MediaElement`) in `src/`, a sample app in `samples/`, unit tests (`src/CommunityToolkit.Maui.UnitTests`) and device tests (`src/CommunityToolkit.Maui.DeviceTests`).
+This is the .NET MAUI Community Toolkit: five NuGet packages (`CommunityToolkit.Maui`, `.Core`, `.Camera`, `.MediaElement`, `.MediaElement.PlayReady`) in `src/`, a sample app in `samples/`, unit tests (`src/CommunityToolkit.Maui.UnitTests`) and device tests (`src/CommunityToolkit.Maui.DeviceTests`).
 
 ## Build and test
 
 * Solution: `src/CommunityToolkit.Maui.slnx`. Pinned SDK: `global.json`.
 * Build a library: `dotnet build src/CommunityToolkit.Maui/CommunityToolkit.Maui.csproj -c Release`
 * Unit tests: `dotnet test --project src/CommunityToolkit.Maui.UnitTests -c Release`. For code that touches strings, numbers or cultures also run `-- --culture tr-TR`.
+* PlayReady native parser tests (Windows, with Visual Studio's C++ tools): `pwsh src/CommunityToolkit.Maui.MediaElement.PlayReady.NativeTests/run.ps1`. Run them after every change under `src/CommunityToolkit.Maui.MediaElement.PlayReady/Native/`.
+* PlayReady playback tests (Windows, and they reach the public test servers of Axinom, Microsoft, Akamai, EZDRM and the DASH Industry Forum): `pwsh src/CommunityToolkit.Maui.MediaElement.PlayReady.PlaybackTests/run.ps1`. Run them after every change to how `CommunityToolkit.Maui.MediaElement.PlayReady` fetches, plays, seeks or licenses media.
 * Analyzer, code fix and source generator tests: the unit test command above with `--project src/CommunityToolkit.Maui.Analyzers.UnitTests`, `src/CommunityToolkit.Maui.SourceGenerators.UnitTests` or `src/CommunityToolkit.Maui.MediaElement.SourceGenerators.UnitTests`. Run them when you change an analyzer, a code fix or a source generator.
 * Code coverage: `dotnet test --project src/CommunityToolkit.Maui.UnitTests -c Release --coverage --coverage-output-format cobertura --coverage-output "$PWD/artifacts/coverage/unit-tests.cobertura.xml"`, then `pwsh eng/coverage-report.ps1 -Report artifacts/coverage` writes `artifacts/coverage-report/summary.md` and `artifacts/coverage-report/report/index.html`. CI's `Code Coverage` job publishes one report of the unit and device tests together (job summary and the `code-coverage-report` artifact). Device test coverage: see [eng/devices/README.md](eng/devices/README.md#code-coverage).
 * Format and member order: a nightly bot runs `eng/format.ps1` and opens a pull request with the result. Running `pwsh eng/format.ps1` yourself is optional.
@@ -14,7 +16,7 @@ This is the .NET MAUI Community Toolkit: four NuGet packages (`CommunityToolkit.
 
 ## Trimming and NativeAOT are required
 
-Every change to the four packages must keep them fully trim-safe and NativeAOT-safe. The trim, AOT and single-file analyzers run in every library build, every `IL2xxx`, `IL3xxx` and `IL4xxx` warning is an error, and a guard fails the build with `CTMTRIM001-004` if an analyzer is ever off or `IsAotCompatible` is not `true`. Do not use reflection on unannotated types or string-path bindings, and do not add `[RequiresUnreferencedCode]`, `[RequiresDynamicCode]` or trim or AOT (`IL`) warning suppressions. Read [.github/instructions/trimming-aot.instructions.md](.github/instructions/trimming-aot.instructions.md) before changing code, and check your change with `pwsh eng/trim-audit/run.ps1` (packs the libraries, builds the Sample with NativeAOT or full trimming and prints PASS or FAIL).
+Every change to the five packages must keep them fully trim-safe and NativeAOT-safe. The trim, AOT and single-file analyzers run in every library build, every `IL2xxx`, `IL3xxx` and `IL4xxx` warning is an error, and a guard fails the build with `CTMTRIM001-004` if an analyzer is ever off or `IsAotCompatible` is not `true`. Do not use reflection on unannotated types or string-path bindings, and do not add `[RequiresUnreferencedCode]`, `[RequiresDynamicCode]` or trim or AOT (`IL`) warning suppressions. Read [.github/instructions/trimming-aot.instructions.md](.github/instructions/trimming-aot.instructions.md) before changing code, and check your change with `pwsh eng/trim-audit/run.ps1` (packs the libraries, builds the Sample with NativeAOT or full trimming and prints PASS or FAIL).
 
 ## Mark OS-version limits with [SupportedOSPlatform]
 
@@ -87,4 +89,5 @@ When a feature needs a newer OS version than the library's minimum for that plat
 * [.github/instructions/device-tests.instructions.md](.github/instructions/device-tests.instructions.md): device tests
 * [.github/instructions/mobile-memory-leaks.instructions.md](.github/instructions/mobile-memory-leaks.instructions.md): memory leaks on mobile
 * [.github/instructions/handler-lifecycle.instructions.md](.github/instructions/handler-lifecycle.instructions.md): handler lifecycle (`CreatePlatformView` runs once per handler)
+* [src/CommunityToolkit.Maui.MediaElement.PlayReady/MAINTAINERS.md](src/CommunityToolkit.Maui.MediaElement.PlayReady/MAINTAINERS.md): the PlayReady package: build, native code map, rules for changes, tests, security reports
 * [CONTRIBUTING.md](CONTRIBUTING.md): contribution process

@@ -2,7 +2,6 @@ using System.Reflection;
 using CommunityToolkit.Maui.Extensions;
 using CommunityToolkit.Maui.Primitives;
 using CommunityToolkit.Maui.Views;
-using Microsoft.Maui.Controls;
 using Microsoft.Maui.Devices;
 using Microsoft.UI;
 using Microsoft.UI.Windowing;
@@ -31,6 +30,11 @@ public partial class MauiMediaElement : Grid, IDisposable
 	readonly Popup pictureInPicturePopup = new() { ShouldConstrainToRootBounds = true };
 	readonly MediaPlayerElement mediaPlayerElement;
 	readonly CustomTransportControls? customTransportControls;
+
+	// The view of an IProtectedMediaPlayer, shown in place of mediaPlayerElement while protected (DRM) media plays
+	Microsoft.UI.Xaml.FrameworkElement? protectedMediaView;
+	IProtectedMediaPlayer? protectedMediaPlayer;
+
 	bool doesNavigationBarExistBeforeFullScreen;
 	bool didPageSetNavigationBarVisibility;
 	Page? pageWithHiddenNavigationBar;
@@ -104,6 +108,53 @@ public partial class MauiMediaElement : Grid, IDisposable
 		PageExtensions.GetCurrentPage(Application.Current?.Windows.FirstOrDefault()?.Page ?? throw new InvalidOperationException($"{nameof(Page)} cannot be null."));
 
 	/// <summary>
+	/// Gets the style of the transport controls, for the transport controls of an <see cref="IProtectedMediaPlayer"/>.
+	/// </summary>
+	internal Microsoft.UI.Xaml.Style? TransportControlsStyle =>
+		Resources.TryGetValue("customTransportcontrols", out var style) ? style as Microsoft.UI.Xaml.Style : null;
+
+	/// <summary>
+	/// Shows the view of an <see cref="IProtectedMediaPlayer"/> in place of the <see cref="MediaPlayerElement"/>, which cannot
+	/// render protected media. The view takes the player's place in full screen and in picture-in-picture too.
+	/// </summary>
+	internal void ShowProtectedMediaView(IProtectedMediaPlayer player)
+	{
+		RemoveProtectedMediaView();
+
+		protectedMediaView = player.View;
+		protectedMediaPlayer = player;
+		ReplaceShownView(mediaPlayerElement, player.View);
+		player.SetScreenState(screenState);
+		RefreshPictureInPictureButton();
+	}
+
+	/// <summary>
+	/// Removes the view of an <see cref="IProtectedMediaPlayer"/> and shows the <see cref="MediaPlayerElement"/> again, where the view was.
+	/// </summary>
+	internal void RemoveProtectedMediaView()
+	{
+		if (protectedMediaView is null)
+		{
+			return;
+		}
+
+		var shownView = protectedMediaView;
+		protectedMediaView = null;
+		protectedMediaPlayer = null;
+		ReplaceShownView(shownView, mediaPlayerElement);
+	}
+
+	/// <summary>
+	/// Toggles full screen. An <see cref="IProtectedMediaPlayer"/> calls it from its transport controls.
+	/// </summary>
+	internal void ToggleFullScreen() => OnFullScreenButtonClick(this, new RoutedEventArgs());
+
+	/// <summary>
+	/// Toggles picture-in-picture. An <see cref="IProtectedMediaPlayer"/> calls it from its transport controls.
+	/// </summary>
+	internal void TogglePictureInPicture() => OnPictureInPictureButtonClick(this, new RoutedEventArgs());
+
+	/// <summary>
 	/// Releases the managed and unmanaged resources used by the <see cref="MauiMediaElement"/>.
 	/// </summary>
 	public void Dispose()
@@ -124,6 +175,8 @@ public partial class MauiMediaElement : Grid, IDisposable
 
 		if (disposing)
 		{
+			RemoveProtectedMediaView();
+
 			// The button is a XAML object: only Dispose(true) may touch it, Dispose(false) runs on the finalizer thread
 			if (customTransportControls?.FullScreenButton is not null)
 			{
@@ -187,6 +240,32 @@ public partial class MauiMediaElement : Grid, IDisposable
 		isDisposed = true;
 	}
 
+	// The view that is shown: the view of an IProtectedMediaPlayer while protected media plays, otherwise mediaPlayerElement
+	FrameworkElement ActiveSurface => protectedMediaView ?? mediaPlayerElement;
+
+	// A playlist can go from unprotected to protected media and back wherever the video is shown. A view that was not shown there has another
+	// size, such as the one it had in the page; leaving full screen or picture-in-picture restores that one.
+	void ReplaceShownView(FrameworkElement shownView, FrameworkElement newView)
+	{
+		if (pictureInPicturePopup.Child == shownView)
+		{
+			newView.Width = shownView.Width;
+			newView.Height = shownView.Height;
+			pictureInPicturePopup.Child = newView;
+		}
+		else if (fullScreenGrid.Children.Remove(shownView))
+		{
+			newView.Width = fullScreenGrid.Width;
+			newView.Height = fullScreenGrid.Height;
+			fullScreenGrid.Children.Add(newView);
+		}
+		else
+		{
+			Children.Remove(shownView);
+			Children.Add(newView);
+		}
+	}
+
 	static Microsoft.Maui.Controls.Window? GetMauiWindow(AppWindow appWindow) =>
 		Application.Current?.Windows.FirstOrDefault(window => window.Handler?.PlatformView is Microsoft.UI.Xaml.Window platformWindow && platformWindow.AppWindow.Id == appWindow.Id);
 
@@ -217,11 +296,11 @@ public partial class MauiMediaElement : Grid, IDisposable
 		{
 			return;
 		}
-		this.Resources.MergedDictionaries.Add(resourceDictionary);
+		Resources.MergedDictionaries.Add(resourceDictionary);
 	}
 	void ApplyCustomStyle()
 	{
-		if (this.Resources.TryGetValue("customTransportcontrols", out object styleObj) &&
+		if (Resources.TryGetValue("customTransportcontrols", out object styleObj) &&
 			styleObj is Microsoft.UI.Xaml.Style customStyle && mediaPlayerElement is not null && mediaPlayerElement.TransportControls is not null)
 		{
 			mediaPlayerElement.TransportControls.Style = customStyle;
@@ -284,7 +363,7 @@ public partial class MauiMediaElement : Grid, IDisposable
 
 		// The app can also put its window in or out of full screen (a kiosk app, its own full-screen key), so the presenter of the window does not
 		// tell where the element is: the click does what the icon offers for the element.
-		if (fullScreenGrid.Children.Contains(mediaPlayerElement))
+		if (fullScreenGrid.Children.Contains(ActiveSurface))
 		{
 			LeaveFullScreen(appWindow);
 		}
@@ -320,18 +399,26 @@ public partial class MauiMediaElement : Grid, IDisposable
 	void ShowElementInFullScreenPopup()
 	{
 		var displayInfo = DeviceDisplay.Current.MainDisplayInfo;
-		mediaPlayerElement.Width = displayInfo.Width / displayInfo.Density;
-		mediaPlayerElement.Height = displayInfo.Height / displayInfo.Density;
+		var fullScreenWidth = displayInfo.Width / displayInfo.Density;
+		var fullScreenHeight = displayInfo.Height / displayInfo.Density;
+		var activeSurface = ActiveSurface;
+		activeSurface.Width = fullScreenWidth;
+		activeSurface.Height = fullScreenHeight;
+
+		// A Popup measures its child without a limit, so the grid gets the display's size too
+		fullScreenGrid.Width = fullScreenWidth;
+		fullScreenGrid.Height = fullScreenHeight;
 
 		Children.Clear();
-		fullScreenGrid.Children.Add(mediaPlayerElement);
+		fullScreenGrid.Children.Add(activeSurface);
 
-		popup.XamlRoot = mediaPlayerElement.XamlRoot;
+		// The grid has the display's size, so pinning it at the top left of the root covers the screen
+		popup.XamlRoot = activeSurface.XamlRoot;
 		popup.HorizontalOffset = 0;
 		popup.VerticalOffset = 0;
 		popup.ShouldConstrainToRootBounds = false;
-		popup.VerticalAlignment = Microsoft.UI.Xaml.VerticalAlignment.Center;
-		popup.HorizontalAlignment = Microsoft.UI.Xaml.HorizontalAlignment.Center;
+		popup.VerticalAlignment = Microsoft.UI.Xaml.VerticalAlignment.Top;
+		popup.HorizontalAlignment = Microsoft.UI.Xaml.HorizontalAlignment.Left;
 		popup.Child = fullScreenGrid;
 
 		if (!popup.IsOpen)
@@ -376,11 +463,19 @@ public partial class MauiMediaElement : Grid, IDisposable
 		popup.IsOpen = false;
 		popup.Child = null;
 		fullScreenGrid.Children.Clear();
-		Children.Add(mediaPlayerElement);
+		fullScreenGrid.ClearValue(WidthProperty);
+		fullScreenGrid.ClearValue(HeightProperty);
 
-		var parent = mediaPlayerElement.Parent as FrameworkElement;
-		mediaPlayerElement.Width = parent?.Width ?? mediaPlayerElement.Width;
-		mediaPlayerElement.Height = parent?.Height ?? mediaPlayerElement.Height;
+		var activeSurface = ActiveSurface;
+		Children.Add(activeSurface);
+
+		var parent = activeSurface.Parent as FrameworkElement;
+		activeSurface.Width = parent?.Width ?? activeSurface.Width;
+		activeSurface.Height = parent?.Height ?? activeSurface.Height;
+
+		// Protected media can have replaced the MediaPlayerElement in full screen or picture-in-picture: it still has the size of there then, and shows again later
+		mediaPlayerElement.Width = activeSurface.Width;
+		mediaPlayerElement.Height = activeSurface.Height;
 
 		customTransportControls?.UpdateFullScreenButtonIcon(isElementShownFullScreen: false);
 		ReportScreenState(MediaElementScreenState.Default);
@@ -395,6 +490,7 @@ public partial class MauiMediaElement : Grid, IDisposable
 
 		var previousState = screenState;
 		screenState = newState;
+		protectedMediaPlayer?.SetScreenState(newState);
 		RefreshPictureInPictureButton();
 		fullScreenEventManager.HandleEvent(this, new FullScreenStateChangedEventArgs(previousState, newState), nameof(FullScreenStateChanged));
 	}

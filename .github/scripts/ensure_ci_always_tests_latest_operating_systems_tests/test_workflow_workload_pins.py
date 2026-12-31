@@ -9,7 +9,7 @@ from typing import Dict, List, NamedTuple
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..'))
 WORKFLOWS_FOLDER = os.environ.get('WORKFLOWS_FOLDER_UNDER_TEST', os.path.join(REPO_ROOT, '.github', 'workflows'))
 EXPECTED_JOBS_THAT_INSTALL_WORKLOADS = {
-    'dotnet-build.yml': ['build_sample', 'build_library'],
+    'dotnet-build.yml': ['build_sample', 'build_library', 'playready_playback_tests'],
     'device-tests.yml': ['device_tests_android', 'device_tests_android_app', 'device_tests_android_runtime', 'device_tests_ios',
                          'device_tests_ios_app', 'device_tests_ios_runtime', 'device_tests_maccatalyst', 'device_tests_windows'],
     'benchmarks.yml': ['run_benchmarks'],

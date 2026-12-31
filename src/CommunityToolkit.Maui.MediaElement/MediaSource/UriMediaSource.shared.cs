@@ -1,6 +1,7 @@
 ﻿using System.Collections;
 using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
+using CommunityToolkit.Maui.Core;
 using Microsoft.Maui.Controls;
 using UriTypeConverter = Microsoft.Maui.Controls.UriTypeConverter;
 
@@ -30,9 +31,40 @@ public sealed partial class UriMediaSource : MediaSource
 	/// </summary>
 	/// <remarks>
 	/// Use this to provide authentication tokens (e.g. <c>Authorization: Bearer &lt;token&gt;</c>) or other custom HTTP headers.
+	/// They can be sent to every server that the media names, such as one for advertisements in a DASH manifest: when that is a server of
+	/// another company, sign the URLs instead of sending a token.
 	/// Mutating the contents of the returned dictionary triggers a source update on the underlying platform player.
 	/// </remarks>
 	public IDictionary<string, string> HttpHeaders { get; } = new ObservableDictionary<string, string>();
+
+	/// <summary>
+	/// Gets or sets the DRM configuration for this URI media source.
+	/// </summary>
+	/// <remarks>
+	/// <para>When set to a non-<see langword="null"/> value with a <see cref="DrmConfiguration.Scheme"/>
+	/// other than <see cref="DrmScheme.Unknown"/>, the platform media player will configure
+	/// Digital Rights Management (DRM) protection using the specified scheme, license server URL,
+	/// and request headers.</para>
+	/// <para>Setting this property updates the source on every platform. Changing the properties of the
+	/// <see cref="DrmConfiguration"/> that it holds does not: assign the configuration again to apply them.</para>
+	/// <para><b>Platform support:</b></para>
+	/// <list type="bullet">
+	/// <item><description><b>Windows:</b> <see cref="DrmScheme.PlayReady"/>, with the CommunityToolkit.Maui.MediaElement.PlayReady package</description></item>
+	/// <item><description><b>Android:</b> <see cref="DrmScheme.Widevine"/>, and <see cref="DrmScheme.PlayReady"/> on devices that support it</description></item>
+	/// <item><description><b>iOS / Mac Catalyst:</b> <see cref="DrmScheme.FairPlay"/></description></item>
+	/// </list>
+	/// <para>A scheme that the platform or the device does not support fails the source with MediaElement.MediaFailed. The requirements of each
+	/// platform are in the remarks of <see cref="Core.DrmConfiguration"/>.</para>
+	/// </remarks>
+	public DrmConfiguration? DrmConfiguration
+	{
+		get;
+		set
+		{
+			field = value;
+			OnSourceChanged();
+		}
+	}
 
 	/// <summary>
 	/// Gets or sets the URI to use as a media source.

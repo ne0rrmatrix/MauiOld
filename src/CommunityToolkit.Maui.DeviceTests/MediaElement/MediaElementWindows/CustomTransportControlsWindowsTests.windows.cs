@@ -229,6 +229,21 @@ public class CustomTransportControlsWindowsTests : WinMediaTestBase
 		Assert.Equal(expectedExitFullScreenText, WinMediaUILanguages.LoadInLanguage(languageName, CustomTransportControls.LoadExitFullScreenText));
 	}
 
+	[Theory]
+	[InlineData("en-US", new[] { "Play", "Pause", "Mute", "Unmute" })]
+	[InlineData("de-DE", new[] { "Wiedergeben", "Anhalten", "Stumm", "Ton ein" })]
+	public void ThePlaybackButtonTextsAreWinUIsTranslations(string languageName, string[] expectedTexts)
+	{
+		// Arrange
+		Func<string>[] loadTexts = [CustomTransportControls.LoadPlayText, CustomTransportControls.LoadPauseText, CustomTransportControls.LoadMuteText, CustomTransportControls.LoadUnmuteText];
+
+		// Act
+		var texts = loadTexts.Select(loadText => WinMediaUILanguages.LoadInLanguage(languageName, loadText));
+
+		// Assert
+		Assert.Equal(expectedTexts, texts);
+	}
+
 	[Fact]
 	public void LoadStringOrDefaultReturnsTheDefaultTextWhenTheModuleOrTheStringIsMissing()
 	{

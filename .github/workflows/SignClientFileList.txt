@@ -1,1 +1,2 @@
 **/CommunityToolkit.*
+**/CommunityToolkit.Maui.MediaElement.PlayReady.Native.dll

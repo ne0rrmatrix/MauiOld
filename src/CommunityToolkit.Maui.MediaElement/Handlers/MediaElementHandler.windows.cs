@@ -1,6 +1,5 @@
 ﻿using CommunityToolkit.Maui.Core.Views;
 using CommunityToolkit.Maui.Views;
-using Microsoft.Maui.Dispatching;
 using Microsoft.Maui.Handlers;
 
 namespace CommunityToolkit.Maui.Core.Handlers;
@@ -26,7 +25,9 @@ public partial class MediaElementHandler : ViewHandler<MediaElement, MauiMediaEl
 								Dispatcher.GetForCurrentThread() ?? throw new InvalidOperationException($"{nameof(IDispatcher)} cannot be null"));
 
 		var mediaPlatform = MediaManager.CreatePlatformView();
-		return new(mediaPlatform);
+		var mediaElement = new MauiMediaElement(mediaPlatform);
+		MediaManager.SetMauiMediaElement(mediaElement);
+		return mediaElement;
 	}
 
 	/// <inheritdoc/>

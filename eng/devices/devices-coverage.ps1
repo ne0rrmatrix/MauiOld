@@ -21,6 +21,7 @@ $script:DeviceTestCoverageAssemblies = @(
     'CommunityToolkit.Maui'
     'CommunityToolkit.Maui.Core'
     'CommunityToolkit.Maui.MediaElement'
+    'CommunityToolkit.Maui.MediaElement.PlayReady'
     'CommunityToolkit.Maui.Camera'
 )
 

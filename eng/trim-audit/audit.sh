@@ -14,7 +14,7 @@
 #       warnings.log has IL warnings that the parser could not read. 'none' is refused on iOS (exit 2): the iOS SDK requires
 #       PublishTrimmed=true, and an untrimmed iOS build needs MtouchLink=None, which this leg does not run.
 #       'aot' and 'aotroot' are NativeAOT and run `dotnet publish` (PublishAot needs it; iOS builds with _IsPublishing); the others run
-#       `dotnet build`. aotroot roots the four toolkit assemblies so that ILC analyzes all toolkit code.
+#       `dotnet build`. aotroot roots the five toolkit assemblies so that ILC analyzes all toolkit code.
 #   eng/trim-audit/audit.sh gate <leg-dir> [--github] [--max-annotations <n>] [--summary <file>] [--report-only]   (n: this gate's share)
 #       the CI check on a finished leg (<out-root>/<platform>-<variant>): fails on a toolkit or toolkit-api warning that allow.tsv does
 #       not list. Exit: 0 clean, 1 new warnings, 2 usage or a bad allow-list, 3 assets or roots check not OK, 4 build failed, result.json,
@@ -23,7 +23,7 @@
 #   eng/trim-audit/audit.sh run <platform[,platform]> <variant> (--repo <source-repo> [--version <v>] | --feed <folder-of-nupkgs>)
 #                               [--out-root <dir>] [--github] [--max-annotations <n>] [--summary <file>] [--report-only]
 #       the one command a CI step runs: with --repo it packs that checkout first (into <out-root>/feed); with --feed it uses the nupkgs
-#       a CI pack step left in <folder> (the four libraries, one version each, any other files are ignored). Then it builds the leg and
+#       a CI pack step left in <folder> (the five libraries, one version each, any other files are ignored). Then it builds the leg and
 #       gates it. A platform list (`run android,ios aotroot --feed ...`) packs once, then builds and gates every platform even when an
 #       earlier one fails, and exits with the first non-zero code. Exit: the gate's (0, 1, 3, 4 above; 4 also when Python 3 is missing),
 #       2 for a usage error, 5 when packing failed. --github prints ::error annotations. GitHub shows 10 error annotations per step and
@@ -32,7 +32,7 @@
 #       a later leg is never hidden behind the warnings of an earlier one. --summary appends a Markdown report (give it
 #       $GITHUB_STEP_SUMMARY; it lists every leg); a failure before the gate runs is annotated and summarized too.
 #   eng/trim-audit/audit.sh pack <source-repo> [version] [feed]
-#       packs the four libraries of <source-repo> (any checkout of the toolkit; Release; its bin and obj are written to) into the feed
+#       packs the five libraries of <source-repo> (any checkout of the toolkit; Release; its bin and obj are written to) into the feed
 #       (default $CTM_TRIM_AUDIT_FEED or eng/trim-audit/feed) as version [version] (default $CTM_TRIM_AUDIT_VERSION or 99.0.0-trim1),
 #       and writes feed/SHA256SUMS. Use one feed, one version and one out-root per source tree so that two trees can never mix.
 #   eng/trim-audit/audit.sh env [out-root]
@@ -55,7 +55,7 @@ case $1 in pack|env) ;; *) command -v "$python" > /dev/null 2>&1 || { echo "Pyth
 sha256() { if command -v shasum > /dev/null 2>&1; then shasum -a 256 "$@"; else sha256sum "$@"; fi; }
 file_size() { wc -c < "$1" | tr -d ' '; }
 
-# $feed holds one nupkg per library; Camera and MediaElement have their own version on release tags.
+# $feed holds one nupkg per library; Camera, MediaElement and MediaElement.PlayReady have their own version on release tags.
 version_of() {
   local id=$1 found=() file name
   for file in "$feed/$id".[0-9]*.nupkg; do [ -e "$file" ] && found+=("$file"); done
@@ -64,7 +64,8 @@ version_of() {
 }
 resolve_versions() {
   version_maui=$(version_of CommunityToolkit.Maui) && version_core=$(version_of CommunityToolkit.Maui.Core) &&
-  version_camera=$(version_of CommunityToolkit.Maui.Camera) && version_media=$(version_of CommunityToolkit.Maui.MediaElement) || exit 2
+  version_camera=$(version_of CommunityToolkit.Maui.Camera) && version_media=$(version_of CommunityToolkit.Maui.MediaElement) &&
+  version_playready=$(version_of CommunityToolkit.Maui.MediaElement.PlayReady) || exit 2
   version=$version_core
 }
 
@@ -160,7 +161,8 @@ if [ "$1" = pack ]; then
            CommunityToolkit.Maui.MediaElement.SourceGenerators; do
     dotnet build "$source_repo/src/$p/$p.csproj" -c Release -v q -nologo || exit 1
   done
-  for p in CommunityToolkit.Maui.Core CommunityToolkit.Maui CommunityToolkit.Maui.Camera CommunityToolkit.Maui.MediaElement; do
+  # MediaElement.PlayReady has code only for Windows: a feed packed elsewhere holds only its empty Android, iOS and Mac Catalyst libraries.
+  for p in CommunityToolkit.Maui.Core CommunityToolkit.Maui CommunityToolkit.Maui.Camera CommunityToolkit.Maui.MediaElement CommunityToolkit.Maui.MediaElement.PlayReady; do
     dotnet pack "$source_repo/src/$p/$p.csproj" -c Release "-p:Version=$version" "-p:PackageVersion=$version" -o "$feed" -nologo || exit 1
   done
   rm -f "$feed"/*.snupkg
@@ -201,7 +203,7 @@ mkdir -p "$packages"
   echo '  <fallbackPackageFolders><clear /></fallbackPackageFolders>'
   echo '  <packageSourceMapping>'
   echo '    <packageSource key="ctm-audit-feed">'
-  for id in CommunityToolkit.Maui CommunityToolkit.Maui.Core CommunityToolkit.Maui.Camera CommunityToolkit.Maui.MediaElement; do
+  for id in CommunityToolkit.Maui CommunityToolkit.Maui.Core CommunityToolkit.Maui.Camera CommunityToolkit.Maui.MediaElement CommunityToolkit.Maui.MediaElement.PlayReady; do
     echo "      <package pattern=\"$id\" />"
   done
   echo '    </packageSource>'
@@ -218,6 +220,7 @@ props=(
   "-p:CtmTrimAuditPackageVersion=$version"
   "-p:CtmTrimAuditVersionMaui=$version_maui" "-p:CtmTrimAuditVersionCore=$version_core"
   "-p:CtmTrimAuditVersionCamera=$version_camera" "-p:CtmTrimAuditVersionMediaElement=$version_media"
+  "-p:CtmTrimAuditVersionMediaElementPlayReady=$version_playready"
   "-p:CtmTrimAuditNuGetConfig=$config"
   "-p:CtmTrimAuditPackagesPath=$packages"
 )
@@ -226,7 +229,7 @@ if [ "$platform" = env ]; then
   # MSBuild reads environment variables as properties, so these reach every project of a build that the caller cannot pass -p: to.
   echo "export DirectoryBuildPropsPath='$here/Directory.Build.props' DirectoryBuildTargetsPath='$here/Directory.Build.targets'"
   echo "export CtmTrimAuditPackageVersion='$version' CtmTrimAuditNuGetConfig='$config' CtmTrimAuditPackagesPath='$packages'"
-  echo "export CtmTrimAuditVersionMaui='$version_maui' CtmTrimAuditVersionCore='$version_core' CtmTrimAuditVersionCamera='$version_camera' CtmTrimAuditVersionMediaElement='$version_media'"
+  echo "export CtmTrimAuditVersionMaui='$version_maui' CtmTrimAuditVersionCore='$version_core' CtmTrimAuditVersionCamera='$version_camera' CtmTrimAuditVersionMediaElement='$version_media' CtmTrimAuditVersionMediaElementPlayReady='$version_playready'"
   echo "# then set CtmTrimAuditMode=none|partial|full (full roots the test harness in the device-test app)"
   exit 0
 fi
@@ -277,7 +280,7 @@ if [ "$variant" = aotroot ]; then
   {
     echo "ilc.rsp: ${rsp:-not found}"
     missing=0
-    for id in CommunityToolkit.Maui CommunityToolkit.Maui.Core CommunityToolkit.Maui.Camera CommunityToolkit.Maui.MediaElement; do
+    for id in CommunityToolkit.Maui CommunityToolkit.Maui.Core CommunityToolkit.Maui.Camera CommunityToolkit.Maui.MediaElement CommunityToolkit.Maui.MediaElement.PlayReady; do
       if [ -n "$rsp" ] && grep -Fxq -e "--root:$id" -e "--root:$id.dll" "$rsp"; then echo "root $id: yes"; else echo "root $id: MISSING"; missing=1; fi
     done
     [ $missing -eq 0 ] && echo ROOTS-CHECK=OK || echo ROOTS-CHECK=FAIL
@@ -300,12 +303,13 @@ echo "$app" > "$out/app.txt"
 # Sizes show whether a leg trimmed at all: an untrimmed toolkit DLL equals the package's, so a leg that silently trimmed nothing is a bad baseline.
 {
   echo "# assembly | package bytes | trimmed bytes (none: not trimmed)"
-  for id in CommunityToolkit.Maui CommunityToolkit.Maui.Core CommunityToolkit.Maui.Camera CommunityToolkit.Maui.MediaElement; do
+  for id in CommunityToolkit.Maui CommunityToolkit.Maui.Core CommunityToolkit.Maui.Camera CommunityToolkit.Maui.MediaElement CommunityToolkit.Maui.MediaElement.PlayReady; do
     lower=$(echo "$id" | LC_ALL=C tr '[:upper:]' '[:lower:]')
     case $id in
       CommunityToolkit.Maui) id_version=$version_maui ;;
       CommunityToolkit.Maui.Core) id_version=$version_core ;;
       CommunityToolkit.Maui.Camera) id_version=$version_camera ;;
+      CommunityToolkit.Maui.MediaElement.PlayReady) id_version=$version_playready ;;
       *) id_version=$version_media ;;
     esac
     original=$(find "$packages/$lower/$id_version/lib" -path "*$platform*" -name "$id.dll" 2>/dev/null | head -1)

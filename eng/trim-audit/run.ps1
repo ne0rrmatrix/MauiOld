@@ -3,7 +3,7 @@
     Checks that the toolkit's NuGet packages are trim-safe and NativeAOT-safe, with one command.
 
 .DESCRIPTION
-    Packs the four libraries from this checkout (or uses packages that are already packed), builds the Sample against those packages for
+    Packs the five libraries from this checkout (or uses packages that are already packed), builds the Sample against those packages for
     every platform this machine can build, in the modes CI gates on, and fails when the toolkit adds a trim or NativeAOT warning that
     eng/trim-audit/allow.tsv does not list. It prints a short verdict at the end: PASS or FAIL, the warnings per bucket for every leg,
     and the folder of the logs and warning lists. The exit code is the gate's, or 0 when every leg passed.
@@ -39,7 +39,7 @@
     One harness variant for every platform, in place of -Mode: none, partial, full, rootlibs, aot or aotroot (see audit.sh).
 
 .PARAMETER Feed
-    A folder of the four packed nupkgs (one version each), so that nothing is packed. 'auto' finds the nupkgs a CI pack step left:
+    A folder of the five packed nupkgs (one version each), so that nothing is packed. 'auto' finds the nupkgs a CI pack step left:
     $env:GITHUB_WORKSPACE/nuget when it has them, else src/*/bin/Release. Default: pack this checkout.
 
 .PARAMETER Version

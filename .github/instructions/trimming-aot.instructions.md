@@ -1,18 +1,18 @@
 ---
-description: 'Trimming and NativeAOT are required: every change to the CommunityToolkit.Maui, .Core, .Camera and .MediaElement packages must stay fully trim-safe and NativeAOT-safe. Rules for code, MSBuild and generators, and how to check'
+description: 'Trimming and NativeAOT are required: every change to the CommunityToolkit.Maui, .Core, .Camera, .MediaElement and .MediaElement.PlayReady packages must stay fully trim-safe and NativeAOT-safe. Rules for code, MSBuild and generators, and how to check'
 applyTo: '**/*.cs,**/*.csproj,**/*.props,**/*.targets,**/*.xml,**/*.yml,**/.editorconfig,**/*.globalconfig,**/.globalconfig,.github/workflows/*.yml,eng/trim-audit/**'
 ---
 
 # Trimming and NativeAOT Are Required
 
-The four NuGet packages (`CommunityToolkit.Maui`, `.Core`, `.Camera`, `.MediaElement`) must stay fully trim-safe and NativeAOT-safe, without losing features (issue [#3381](https://github.com/CommunityToolkit/Maui/issues/3381)). This file is the single source of truth for contributors, coding agents and code reviewers (including Copilot).
+The five NuGet packages (`CommunityToolkit.Maui`, `.Core`, `.Camera`, `.MediaElement`, `.MediaElement.PlayReady`) must stay fully trim-safe and NativeAOT-safe, without losing features (issue [#3381](https://github.com/CommunityToolkit/Maui/issues/3381)). This file is the single source of truth for contributors, coding agents and code reviewers (including Copilot).
 
 ## The requirement
 
 * Every change to a package keeps it trim-safe and NativeAOT-safe. Apps that publish trimmed or with `PublishAot=true` must get no warning from the toolkit.
 * The trim, AOT and single-file analyzers run in every library build (`IsAotCompatible=true`).
 * Every `IL2xxx`, `IL3xxx` and `IL4xxx` warning is an error (`WarningsAsErrors` in `Directory.Build.props`, all configurations). Never remove codes from that list.
-* A guard target in `Directory.Build.targets` fails the build with `CTMTRIM001` (trim analyzer), `CTMTRIM002` (AOT analyzer) or `CTMTRIM003` (single-file analyzer) when an analyzer is off, and with `CTMTRIM004` when `IsAotCompatible` is not `true`. It selects the four package projects by name, not by `IsPackable` or `IsAotCompatible`, so removing either property cannot skip it. Fix the cause. Never disable or weaken the guard.
+* A guard target in `Directory.Build.targets` fails the build with `CTMTRIM001` (trim analyzer), `CTMTRIM002` (AOT analyzer) or `CTMTRIM003` (single-file analyzer) when an analyzer is off, and with `CTMTRIM004` when `IsAotCompatible` is not `true`. It selects the five package projects by name, not by `IsPackable` or `IsAotCompatible`, so removing either property cannot skip it. Fix the cause. Never disable or weaken the guard.
 * Each library `.csproj` sets `<TrimMode>full</TrimMode>`. Why: `Microsoft.Maui.Controls` turns the trim analyzer off in library builds unless `TrimMode` is `full` ([xamarin/xamarin-macios#21351](https://github.com/xamarin/xamarin-macios/pull/21351)). `TrimMode` only changes analysis and feature-switch defaults in a library build; none of it reaches the package, so keep the line.
 * Never pass a global `-p:TrimMode=<not full>`: it overrides the project value and breaks every build that compiles the libraries, such as the Sample or the device tests through `ProjectReference` (`CTMTRIM001`). Package consumers are not affected.
 * Never add `IL` codes to `NoWarn` or `WarningsNotAsErrors`, and never lower their severity in `.editorconfig` or `.globalconfig`.
@@ -60,7 +60,7 @@ Do:
 Run these before opening a PR that touches package code, MSBuild files or generators.
 
 1. Build the library you changed in Release (the analyzers run on every build):
-   `dotnet build src/CommunityToolkit.Maui.Core/CommunityToolkit.Maui.Core.csproj -c Release`. One build covers every target framework your OS builds. macOS and Linux skip the Windows TFM; CI's Windows leg builds it. Repeat for each of the four libraries your change reaches.
+   `dotnet build src/CommunityToolkit.Maui.Core/CommunityToolkit.Maui.Core.csproj -c Release`. One build covers every target framework your OS builds. macOS and Linux skip the Windows TFM; CI's Windows leg builds it. Repeat for each of the five libraries your change reaches.
 2. Pack the libraries and build the Sample against the packages with NativeAOT (macOS, Linux) or full trimming (Windows), then gate on toolkit warnings. One command does it all and prints a PASS or FAIL verdict; see [eng/trim-audit/README.md](../../eng/trim-audit/README.md):
 
    ```bash

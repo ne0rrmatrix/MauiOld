@@ -28,6 +28,8 @@ public partial class MediaManager : IDisposable
 	Metadata? metaData;
 	StreamAssetResourceLoader? streamResourceLoader;
 	CancellationTokenSource? playerItemCancellationTokenSource;
+	FairPlayContentKeySessionDelegate? fairPlayKeyDelegate;
+	AVContentKeySession? fairPlayKeySession;
 
 	PlayerViewControllerDelegate? playerViewControllerDelegate;
 	float? previousSpeed;
@@ -286,6 +288,9 @@ public partial class MediaManager : IDisposable
 			streamResourceLoader?.Dispose();
 			streamResourceLoader = null;
 		}
+
+		// A FairPlay source creates its own key session (CreateFairPlayAsset): the previous one is released whatever the new source is
+		ReleaseFairPlayKeySession();
 
 		// Metadata is retained for the app's lifetime by the shared MPRemoteCommandCenter, so pass a weak-reference
 		// playback callback. Passing PlayAtSpeed directly would give Metadata a strong reference to this MediaManager and,
@@ -553,6 +558,7 @@ public partial class MediaManager : IDisposable
 
 			streamResourceLoader?.Dispose();
 			streamResourceLoader = null;
+			ReleaseFairPlayKeySession();
 
 			// An event handler raised above (for example a StateChanged handler of the Pause()) can have set a source, whose update created a
 			// new Metadata
@@ -676,6 +682,21 @@ public partial class MediaManager : IDisposable
 		return ((int)width, (int)height);
 	}
 
+	static AVUrlAsset CreateUrlAsset(NSUrl nsUrl, IDictionary<string, string> headers)
+	{
+		if (headers.Count is 0)
+		{
+			return new AVUrlAsset(nsUrl);
+		}
+
+		var pairs = headers.ToArray();
+		var nativeHeaders = NSDictionary.FromObjectsAndKeys(
+			pairs.Select(p => p.Value).ToArray<object>(),
+			pairs.Select(p => p.Key).ToArray<object>());
+		var options = new NSDictionary("AVURLAssetHTTPHeaderFieldsKey", nativeHeaders);
+		return new AVUrlAsset(nsUrl, new AVUrlAssetOptions(options));
+	}
+
 	static async Task<AVAssetTrack?> GetTrack(AVAsset asset, CancellationToken token)
 	{
 		var tracks = await asset.LoadTracksWithMediaTypeAsync(AVMediaTypes.Video.GetConstant() ?? "0").WaitAsync(token);
@@ -702,6 +723,49 @@ public partial class MediaManager : IDisposable
 			&& asset.Tracks.Length is 0;
 	}
 
+	// Expire ends the key requests that are still running before the session and its delegate (with its HttpClient) are disposed
+	void ReleaseFairPlayKeySession()
+	{
+		fairPlayKeySession?.Expire();
+		fairPlayKeySession?.Dispose();
+		fairPlayKeySession = null;
+		fairPlayKeyDelegate?.Dispose();
+		fairPlayKeyDelegate = null;
+	}
+
+	// FairPlay needs both URLs: a source without them fails with a message that names the missing one
+	AVUrlAsset CreateFairPlayAsset(NSUrl nsUrl, IDictionary<string, string> headers, DrmConfiguration drmConfig)
+	{
+		var licenseServerUrl = drmConfig.LicenseServerUrl
+			?? throw new InvalidOperationException($"FairPlay needs the {nameof(DrmConfiguration.LicenseServerUrl)} of the {nameof(DrmConfiguration)}.");
+		var certificateUrl = drmConfig.FairPlayCertificateUrl
+			?? throw new InvalidOperationException($"FairPlay needs the {nameof(DrmConfiguration.FairPlayCertificateUrl)} of the {nameof(DrmConfiguration)}: the URL of the application certificate that the FairPlay provider issued.");
+
+		ReleaseFairPlayKeySession();
+
+		// The key session's queue reads the headers during the playback: it gets a copy, which the app can't change under it
+		fairPlayKeySession = FairPlayHelper.CreateFairPlayKeySession(
+			licenseServerUrl,
+			certificateUrl,
+			new Dictionary<string, string>(drmConfig.LicenseRequestHeaders),
+			Logger,
+			out fairPlayKeyDelegate);
+
+		var urlAsset = CreateUrlAsset(nsUrl, headers);
+
+		// Add binds addContentKeyRecipient:, which makes AVFoundation associate the key session with this asset
+		try
+		{
+			fairPlayKeySession.Add(urlAsset);
+		}
+		catch (Exception ex)
+		{
+			Logger.LogWarning(ex, "The FairPlay content key session could not be associated with the asset (addContentKeyRecipient:)");
+		}
+
+		return urlAsset;
+	}
+
 	AVAsset? CreateAsset()
 	{
 		AVAsset? asset = null;
@@ -712,19 +776,16 @@ public partial class MediaManager : IDisposable
 			{
 				var nsUrl = new NSUrl(uri.AbsoluteUri);
 				var headers = uriMediaSource.HttpHeaders;
-				if (headers.Count > 0)
+				asset = uriMediaSource.DrmConfiguration switch
 				{
-					var pairs = headers.ToArray();
-					var nativeHeaders = NSDictionary.FromObjectsAndKeys(
-						pairs.Select(p => p.Value).ToArray<object>(),
-						pairs.Select(p => p.Key).ToArray<object>());
-					var options = new NSDictionary("AVURLAssetHTTPHeaderFieldsKey", nativeHeaders);
-					asset = new AVUrlAsset(nsUrl, new AVUrlAssetOptions(options));
-				}
-				else
-				{
-					asset = AVAsset.FromUrl(nsUrl);
-				}
+					DrmConfiguration { Scheme: DrmScheme.FairPlay } drmConfig => CreateFairPlayAsset(nsUrl, headers, drmConfig),
+
+					// Like Android and Windows, a scheme that the platform cannot decrypt fails the source instead of loading the media
+					DrmConfiguration { Scheme: not DrmScheme.Unknown } drmConfig => throw new NotSupportedException(
+						$"{drmConfig.Scheme} is not supported on iOS and Mac Catalyst: use {nameof(DrmScheme.FairPlay)}."),
+
+					_ => CreateUrlAsset(nsUrl, headers),
+				};
 			}
 		}
 		else if (MediaElement.Source is FileMediaSource fileMediaSource)

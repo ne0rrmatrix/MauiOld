@@ -1,6 +1,6 @@
 # Running the device tests on your machine
 
-The device tests are one .NET MAUI app that runs the tests of every shipped package on a real platform: `src/CommunityToolkit.Maui.DeviceTests` (`CommunityToolkit.Maui`, `.Core`, `.MediaElement` and `.Camera`). `dotnet test` does not run it. The `Device Tests` job of every pull request builds and runs it on Android, iOS, Mac Catalyst and Windows with the `run.ps1` command that this guide starts with (its lines are in `.github/workflows/device-tests.yml`); this guide is for running them on your own machine.
+The device tests are one .NET MAUI app that runs the tests of every shipped package on a real platform: `src/CommunityToolkit.Maui.DeviceTests` (`CommunityToolkit.Maui`, `.Core`, `.MediaElement`, `.MediaElement.PlayReady` and `.Camera`). `dotnet test` does not run it. The `Device Tests` job of every pull request builds and runs it on Android, iOS, Mac Catalyst and Windows with the `run.ps1` command that this guide starts with (its lines are in `.github/workflows/device-tests.yml`); this guide is for running them on your own machine.
 
 * [Run everything with one command](#run-everything-with-one-command)
 * [Run an app from your IDE](#run-an-app-from-your-ide)
