@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 
@@ -35,6 +36,13 @@ static class Program
 		if (args is ["serve", ..])
 		{
 			return await ServeBroadcastAsync(hasTimeline: args.Contains("timeline"));
+		}
+
+		if (args is ["long", var minutes, ..])
+		{
+			var duration = TimeSpan.FromMinutes(int.Parse(minutes, CultureInfo.InvariantCulture));
+			TestVector vector = args.Contains("dashif") ? new EzdrmTestVector(isLive: true) : new BroadcastTestVector();
+			return (int)await RunScenarioAsync(new("long", $"{vector.Name} plays for {duration} without a standstill, a delay or a leak", session => new LongPlayback(session, duration).PlayAsync()) { Vector = vector });
 		}
 
 		var scenarios = new List<PlaybackScenario>();
