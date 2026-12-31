@@ -185,6 +185,11 @@ partial class MediaManager : IDisposable
 			Player?.MediaPlayer.Play();
 		}
 
+		KeepScreenOnIfRequested();
+	}
+
+	void KeepScreenOnIfRequested()
+	{
 		if (MediaElement.ShouldKeepScreenOn
 			&& !displayActiveRequested)
 		{
@@ -1361,6 +1366,9 @@ partial class MediaManager : IDisposable
 		if ((shouldPlayOpenedProtectedMedia ?? MediaElement.ShouldAutoPlay) && !IsZero<double>(MediaElement.Speed))
 		{
 			newPlayer.Play();
+
+			// Media that starts by itself does not go through PlatformPlay
+			KeepScreenOnIfRequested();
 		}
 		else
 		{

@@ -832,6 +832,31 @@ public class ProtectedMediaWindowsTests : WinMediaTestBase
 		Assert.DoesNotContain(new WinProtectedMediaCall(shouldAutoPlay ? nameof(IProtectedMediaPlayer.Pause) : nameof(IProtectedMediaPlayer.Play)), calls);
 	}
 
+	[Theory]
+	[InlineData(true, true, true)]
+	[InlineData(true, false, false)]
+	[InlineData(false, true, false)]
+	public async Task ProtectedMediaThatStartsByItselfKeepsTheScreenOnWhenTheAppAsksForIt(bool shouldKeepScreenOn, bool shouldAutoPlay, bool isRequestExpected)
+	{
+		// Act
+		var (view, handler, _) = await ConnectProtectedAsync(new WinFakeProtectedMediaPlayerFactory(), view =>
+		{
+			view.ShouldKeepScreenOn = shouldKeepScreenOn;
+			view.ShouldAutoPlay = shouldAutoPlay;
+		});
+		var manager = Assert.IsType<Core.Views.MediaManager>(handler.Manager, exactMatch: false);
+		Task<bool> IsDisplayRequestedAsync() => InvokeOnMainThreadAsync(() => WinMediaReflection.GetField<bool>(manager, "displayActiveRequested"));
+
+		// Assert
+		Assert.Equal(isRequestExpected, await IsDisplayRequestedAsync());
+
+		// Act
+		await InvokeOnMainThreadAsync(view.Pause);
+
+		// Assert
+		Assert.False(await IsDisplayRequestedAsync());
+	}
+
 	sealed record ProtectedMediaInThePage(
 		MediaElement View, WinMediaHandler Handler, WinFakeProtectedMediaPlayer Player, Popup Popup, Popup PictureInPicturePopup, Microsoft.UI.Windowing.AppWindow Window)
 	{
