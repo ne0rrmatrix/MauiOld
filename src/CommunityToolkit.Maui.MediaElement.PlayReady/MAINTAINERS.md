@@ -70,7 +70,7 @@ Two properties change how the DLL is built:
 
 Every player has its own session. These things are shared by all sessions of the app, or of the user:
 
-- **CDMs.** Windows keeps the `mfpmp.exe` of each CDM that requested a license until the app ends. So the app keeps its CDMs and lends each to one session at a time (`BorrowKeptCdm`, `ReleaseCdm`). A new session first waits up to 5 seconds for one that is closing (`WaitForClosingSessions`), so that it can use that CDM.
+- **CDMs.** Windows keeps the `mfpmp.exe` of each CDM that requested a license until the app ends. So the app keeps its CDMs and lends each to one session at a time (`BorrowKeptCdm`, `ReleaseCdm`). A new session first waits up to 5 seconds for one that is closing (`WaitForClosingSessions`), so that it can use that CDM. A session that failed drops its CDM (`ReleaseCdm`), and so does one that opens again in a lower quality because the license refused the better ones: each leaves one more `mfpmp.exe`. Keeping the CDM after such a refusal needs a playback test first.
 - **The license store**, a folder under `%LOCALAPPDATA%\CommunityToolkit.Maui\PlayReady`. Opening it from two places at once makes one of them fail, so sessions and apps take turns (`DataStoreTurn`, a named mutex).
 
 ## Code map
