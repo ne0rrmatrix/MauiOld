@@ -1351,10 +1351,14 @@ public class ProtectedMediaWindowsTests : WinMediaTestBase
 		var (_, _, player) = await ConnectProtectedAsync(new WinFakeProtectedMediaPlayerFactory());
 
 		// Act
+		var playbackTexts = await InvokeOnMainThreadAsync(() => (player.Host.PlayText, player.Host.PauseText, player.Host.MuteText, player.Host.UnmuteText));
 		var texts = await InvokeOnMainThreadAsync(() => (
 			player.Host.EnterFullScreenText, player.Host.ExitFullScreenText, player.Host.EnterPictureInPictureText, player.Host.ExitPictureInPictureText));
 
 		// Assert
+		AotSafeAssert.Equal((
+			CustomTransportControls.LoadPlayText(), CustomTransportControls.LoadPauseText(),
+			CustomTransportControls.LoadMuteText(), CustomTransportControls.LoadUnmuteText()), playbackTexts);
 		AotSafeAssert.Equal((
 			CustomTransportControls.LoadEnterFullScreenText(), CustomTransportControls.LoadExitFullScreenText(),
 			CustomTransportControls.LoadEnterPictureInPictureText(), CustomTransportControls.LoadExitPictureInPictureText()), texts);

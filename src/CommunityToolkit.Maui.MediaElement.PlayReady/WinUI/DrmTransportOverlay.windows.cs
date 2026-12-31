@@ -51,6 +51,8 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 	AppBarSeparator? rightSeparator;
 
 	bool isSeeking;
+	bool isUpdatingProgress;
+	bool hasKeyboardFocus;
 	bool isPlaying;
 	bool isMuted;
 	bool isUpdatingVolume;
@@ -124,26 +126,42 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 		autoHideTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
 		autoHideTimer.Tick += (s, e) =>
 		{
-			if (isPlaying && !isSeeking)
+			// As WinUI does for other media: the keyboard would move through buttons that nobody sees
+			if (isPlaying && !isSeeking && !hasKeyboardFocus)
 			{
 				SetControlPanelVisible(false);
 			}
 		};
 
-		PointerMoved += (s, e) =>
-		{
-			SetControlPanelVisible(true);
-			ResetAutoHide();
-		};
+		PointerMoved += (_, _) => ShowControlPanel();
+		PointerPressed += (_, _) => ShowControlPanel();
 
-		PointerPressed += (s, e) =>
+		// Also the keys that a button or a slider handles
+		AddHandler(KeyDownEvent, new KeyEventHandler((_, _) => ShowControlPanel()), true);
+		GotFocus += (_, e) =>
 		{
-			SetControlPanelVisible(true);
-			ResetAutoHide();
+			hasKeyboardFocus = e.OriginalSource is Control { FocusState: FocusState.Keyboard };
+			if (hasKeyboardFocus)
+			{
+				ShowControlPanel();
+			}
 		};
+		LostFocus += (_, _) => hasKeyboardFocus = false;
 
 		SizeChanged += (_, _) => LayOutButtons();
 	}
+
+	/// <summary>The name and tooltip of the play button while the media does not play.</summary>
+	public string PlayText { get; set; } = "Play";
+
+	/// <summary>The name and tooltip of the play button while the media plays.</summary>
+	public string PauseText { get; set; } = "Pause";
+
+	/// <summary>The name and tooltip of the mute button while the media is not muted.</summary>
+	public string MuteText { get; set; } = "Mute";
+
+	/// <summary>The name and tooltip of the mute button while the media is muted.</summary>
+	public string UnmuteText { get; set; } = "Unmute";
 
 	/// <summary>The name and tooltip of the full-screen button while the view is not shown full screen.</summary>
 	public string EnterFullScreenText { get; set; } = "Full screen";
@@ -156,6 +174,12 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 
 	/// <summary>The name and tooltip of the picture-in-picture button while the view is in picture-in-picture.</summary>
 	public string ExitPictureInPictureText { get; set; } = "Exit picture-in-picture";
+
+	void ShowControlPanel()
+	{
+		SetControlPanelVisible(true);
+		ResetAutoHide();
+	}
 
 	/// <summary>Fades the button and slider bar in or out.</summary>
 	void SetControlPanelVisible(bool isVisible)
@@ -198,6 +222,10 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 		{
 			progressSlider.AddHandler(PointerPressedEvent, new PointerEventHandler((s, e) => isSeeking = true), true);
 			progressSlider.AddHandler(PointerReleasedEvent, new PointerEventHandler(OnProgressSliderPointerReleased), true);
+
+			// Without these, a drag that Windows ends itself (another window takes the pointer) would never end here
+			progressSlider.AddHandler(PointerCaptureLostEvent, new PointerEventHandler(OnProgressSliderPointerReleased), true);
+			progressSlider.AddHandler(PointerCanceledEvent, new PointerEventHandler(OnProgressSliderPointerReleased), true);
 			progressSlider.ValueChanged += OnProgressSliderValueChanged;
 		}
 
@@ -259,7 +287,16 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 
 		if (!isSeeking && progressSlider is not null && duration.TotalSeconds > 0)
 		{
-			progressSlider.Value = pos.TotalSeconds / duration.TotalSeconds * 100;
+			// The slider raises ValueChanged for this too: only what the user changes is a seek
+			isUpdatingProgress = true;
+			try
+			{
+				progressSlider.Value = pos.TotalSeconds / duration.TotalSeconds * 100;
+			}
+			finally
+			{
+				isUpdatingProgress = false;
+			}
 		}
 	}
 
@@ -410,11 +447,27 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 
 	void OnProgressSliderValueChanged(object sender, RangeBaseValueChangedEventArgs e)
 	{
-		if (isSeeking && duration.TotalSeconds > 0 && timeElapsedElement is not null)
+		if (isUpdatingProgress || duration.TotalSeconds <= 0)
 		{
-			var targetSeconds = e.NewValue / 100 * duration.TotalSeconds;
-			timeElapsedElement.Text = FormatTime(TimeSpan.FromSeconds(targetSeconds));
+			return;
 		}
+
+		var targetSeconds = e.NewValue / 100 * duration.TotalSeconds;
+		timeElapsedElement?.Text = FormatTime(TimeSpan.FromSeconds(targetSeconds));
+		if (isSeeking)
+		{
+			return;
+		}
+
+		// The keyboard and Narrator move the slider without a pointer. A press of the pointer moves it before PointerPressed is raised: its
+		// seek waits until the pointer is released
+		DispatcherQueue.TryEnqueue(() =>
+		{
+			if (!isSeeking)
+			{
+				SeekRequested?.Invoke(this, targetSeconds);
+			}
+		});
 	}
 
 	void OnProgressSliderPointerReleased(object sender, PointerRoutedEventArgs e)
@@ -532,6 +585,7 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 	void UpdatePlayPauseVisual()
 	{
 		playPauseSymbol?.Symbol = isPlaying ? Symbol.Pause : Symbol.Play;
+		SetNameAndToolTip(playPauseButton, isPlaying ? PauseText : PlayText);
 
 		WinVisualStateManager.GoToState(this, isPlaying ? "PauseState" : "PlayState", true);
 	}
@@ -541,6 +595,7 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 		var isSilent = isMuted || currentVolume == 0;
 
 		audioMuteSymbol?.Symbol = isSilent ? Symbol.Mute : Symbol.Volume;
+		SetNameAndToolTip(audioMuteButton, isMuted ? UnmuteText : MuteText);
 
 		volumeMuteSymbol?.Symbol = isSilent ? Symbol.Mute : Symbol.Volume;
 
@@ -617,7 +672,16 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 			? new SymbolIcon(Symbol.BackToWindow)
 			: new FontIcon { Glyph = enterGlyph };
 
-		var text = isExitOffered ? exitText : enterText;
+		SetNameAndToolTip(button, isExitOffered ? exitText : enterText);
+	}
+
+	static void SetNameAndToolTip(AppBarButton? button, string text)
+	{
+		if (button is null)
+		{
+			return;
+		}
+
 		Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, text);
 		ToolTipService.SetToolTip(button, text);
 	}

@@ -18,6 +18,26 @@ public interface IProtectedMediaPlayerHost
 	Microsoft.UI.Xaml.Style? TransportControlsStyle { get; }
 
 	/// <summary>
+	/// Gets the name and tooltip of the play button while the media does not play, in the language of the other transport controls.
+	/// </summary>
+	string PlayText { get; }
+
+	/// <summary>
+	/// Gets the name and tooltip of the play button while the media plays, in the language of the other transport controls.
+	/// </summary>
+	string PauseText { get; }
+
+	/// <summary>
+	/// Gets the name and tooltip of the mute button while the media is not muted, in the language of the other transport controls.
+	/// </summary>
+	string MuteText { get; }
+
+	/// <summary>
+	/// Gets the name and tooltip of the mute button while the media is muted, in the language of the other transport controls.
+	/// </summary>
+	string UnmuteText { get; }
+
+	/// <summary>
 	/// Gets the name and tooltip of the full-screen button while the view is in the page, in the language of the other transport controls.
 	/// </summary>
 	string EnterFullScreenText { get; }

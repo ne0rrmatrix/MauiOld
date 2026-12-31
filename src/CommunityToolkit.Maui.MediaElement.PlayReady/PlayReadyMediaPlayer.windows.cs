@@ -17,6 +17,10 @@ sealed partial class PlayReadyMediaPlayer : IProtectedMediaPlayer
 
 	public PlayReadyMediaPlayer(IProtectedMediaPlayerHost host)
 	{
+		element.Overlay.PlayText = host.PlayText;
+		element.Overlay.PauseText = host.PauseText;
+		element.Overlay.MuteText = host.MuteText;
+		element.Overlay.UnmuteText = host.UnmuteText;
 		element.Overlay.EnterFullScreenText = host.EnterFullScreenText;
 		element.Overlay.ExitFullScreenText = host.ExitFullScreenText;
 		element.Overlay.EnterPictureInPictureText = host.EnterPictureInPictureText;

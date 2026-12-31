@@ -374,6 +374,79 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 	});
 
 	[Fact]
+	public Task MovingTheProgressSliderWithoutAPointerSeeksAndPlaybackMovesItWithoutASeek() => RunWithControlsAsync(700, [], [], async controls =>
+	{
+		// Arrange
+		var seekRequests = new List<double>();
+		controls.SeekRequested += (_, seconds) => seekRequests.Add(seconds);
+		controls.UpdateDuration(TimeSpan.FromSeconds(200));
+		var slider = GetDescendants(controls).OfType<WinSlider>().Single(s => s.Name is "ProgressSlider");
+
+		// Act
+		controls.UpdatePosition(TimeSpan.FromSeconds(20));
+		await Task.Delay(100);
+
+		// Assert
+		Assert.Equal(10, slider.Value, 3);
+		Assert.Empty(seekRequests);
+
+		// Act: what the arrow keys and Narrator do
+		slider.Value = 50;
+
+		// Assert
+		await AssertionExtensions.AssertEventually(() => seekRequests.Count > 0, 5000, 50, "The slider did not seek.");
+		Assert.Equal(100, Assert.Single(seekRequests), 3);
+	});
+
+	[Fact]
+	public Task TheControlsAreShownWhileTheKeyboardIsInThem() => RunWithControlsAsync(700, [], [], async controls =>
+	{
+		// Arrange
+		const string shownState = "ControlPanelFadeIn";
+		const string hiddenState = "ControlPanelFadeOut";
+		var states = GetDescendants(controls).OfType<FrameworkElement>()
+			.SelectMany(Microsoft.UI.Xaml.VisualStateManager.GetVisualStateGroups)
+			.Single(group => group.States.Any(s => s.Name is hiddenState));
+		var button = Assert.IsType<AppBarButton>(FindButton(controls, "PlayPauseButton"));
+
+		// Act
+		controls.UpdateIsPlaying(true);
+
+		// Assert
+		await AssertionExtensions.AssertEventually(() => states.CurrentState?.Name is hiddenState, 10000, 50, "The controls were never hidden.");
+
+		// Act
+		button.Focus(Microsoft.UI.Xaml.FocusState.Keyboard);
+
+		// Assert
+		await AssertionExtensions.AssertEventually(() => states.CurrentState?.Name is shownState, 5000, 50, "The keyboard did not show the controls.");
+		await Task.Delay(TimeSpan.FromSeconds(4));
+		Assert.Equal(shownState, states.CurrentState?.Name);
+	});
+
+	[Fact]
+	public Task ThePlayAndMuteButtonsAreNamedForWhatTheyDo() => RunWithControlsAsync(700, [], [], async controls =>
+	{
+		// Arrange
+		(controls.PlayText, controls.PauseText, controls.MuteText, controls.UnmuteText) = ("play it", "pause it", "mute it", "unmute it");
+		var playButton = Assert.IsType<AppBarButton>(FindButton(controls, "PlayPauseButton"));
+		var muteButton = Assert.IsType<AppBarButton>((await OpenVolumeFlyoutAsync(controls)).FindName("AudioMuteButton"));
+
+		foreach (var isOn in new[] { true, false })
+		{
+			// Act
+			controls.UpdateIsPlaying(isOn);
+			controls.UpdateIsMuted(isOn);
+
+			// Assert
+			Assert.Equal(isOn ? "pause it" : "play it", WinMediaAutomation.GetName(playButton));
+			Assert.Equal(isOn ? "pause it" : "play it", WinMediaAutomation.GetToolTipText(playButton));
+			Assert.Equal(isOn ? "unmute it" : "mute it", WinMediaAutomation.GetName(muteButton));
+			Assert.Equal(isOn ? "unmute it" : "mute it", WinMediaAutomation.GetToolTipText(muteButton));
+		}
+	});
+
+	[Fact]
 	public Task TheVolumeButtonOnlyOpensItsFlyoutInWhichTheMuteButtonMutes() => RunWithControlsAsync(700, [], [], async controls =>
 	{
 		// Arrange

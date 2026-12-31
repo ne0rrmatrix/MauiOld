@@ -18,6 +18,13 @@ sealed partial class CustomTransportControls : MediaTransportControls
 	const uint enterPictureInPictureStringId = 5526;
 	const uint exitPictureInPictureStringId = 5527;
 
+	// WinUI names these buttons itself, but only for the controls of a MediaPlayerElement (UIA_MEDIA_PLAY, UIA_MEDIA_PAUSE, UIA_MEDIA_MUTE and
+	// UIA_MEDIA_UNMUTE): the controls of protected media need the strings
+	const uint playStringId = 5252;
+	const uint pauseStringId = 5253;
+	const uint muteStringId = 5262;
+	const uint unmuteStringId = 5342;
+
 	public CustomTransportControls()
 	{
 		this.DefaultStyleKey = typeof(CustomTransportControls);
@@ -58,6 +65,14 @@ sealed partial class CustomTransportControls : MediaTransportControls
 		PictureInPictureButton.Visibility = visibility;
 		RemeasureCommandBar();
 	}
+
+	internal static string LoadPlayText() => LoadStringOrDefault(winUIModuleName, playStringId, "Play");
+
+	internal static string LoadPauseText() => LoadStringOrDefault(winUIModuleName, pauseStringId, "Pause");
+
+	internal static string LoadMuteText() => LoadStringOrDefault(winUIModuleName, muteStringId, "Mute");
+
+	internal static string LoadUnmuteText() => LoadStringOrDefault(winUIModuleName, unmuteStringId, "Unmute");
 
 	internal static string LoadEnterPictureInPictureText() => LoadStringOrDefault(winUIModuleName, enterPictureInPictureStringId, "Enter MiniView");
 

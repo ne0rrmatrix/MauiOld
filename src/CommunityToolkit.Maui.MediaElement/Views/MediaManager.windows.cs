@@ -1421,6 +1421,14 @@ partial class MediaManager : IDisposable
 
 		public Microsoft.UI.Xaml.Style? TransportControlsStyle => manager.mauiMediaElement?.TransportControlsStyle;
 
+		public string PlayText => CustomTransportControls.LoadPlayText();
+
+		public string PauseText => CustomTransportControls.LoadPauseText();
+
+		public string MuteText => CustomTransportControls.LoadMuteText();
+
+		public string UnmuteText => CustomTransportControls.LoadUnmuteText();
+
 		public string EnterFullScreenText => CustomTransportControls.LoadEnterFullScreenText();
 
 		public string ExitFullScreenText => CustomTransportControls.LoadExitFullScreenText();
