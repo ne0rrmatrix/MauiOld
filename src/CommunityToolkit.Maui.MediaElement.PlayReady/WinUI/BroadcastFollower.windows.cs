@@ -19,6 +19,7 @@ sealed partial class BroadcastFollower(LiveDashManifest manifest) : IDisposable
 
 	// Written by the thread that reads the manifest
 	volatile DashManifest current = manifest.Current;
+	long currentTimestamp = Stopwatch.GetTimestamp();
 
 	DashManifest? sentManifest;
 	int sentVideoTrackIndex;
@@ -41,6 +42,18 @@ sealed partial class BroadcastFollower(LiveDashManifest manifest) : IDisposable
 
 	/// <summary>Where a viewer sees the broadcast live.</summary>
 	public TimeSpan LivePosition => GetWindow(current).LivePosition;
+
+	/// <summary>What the viewer can watch now. Its end moves on evenly, while <see cref="LivePosition"/> only moves when the manifest was read again.</summary>
+	public BroadcastRange Range
+	{
+		get
+		{
+			var window = GetWindow(current);
+			return window.IsEnded
+				? new(window.Start, window.End, false)
+				: new(window.Start, window.LivePosition + Stopwatch.GetElapsedTime(Volatile.Read(ref currentTimestamp)), true);
+		}
+	}
 
 	/// <summary>How far behind the newest segments a viewer sees the broadcast live: no more than this can be buffered then.</summary>
 	public TimeSpan LiveDelay => GetWindow(current).End - LivePosition;
@@ -130,6 +143,7 @@ sealed partial class BroadcastFollower(LiveDashManifest manifest) : IDisposable
 				await Task.Delay(manifest.UpdateInterval, token).ConfigureAwait(false);
 				await manifest.UpdateAsync(token).ConfigureAwait(false);
 				current = manifest.Current;
+				Volatile.Write(ref currentTimestamp, Stopwatch.GetTimestamp());
 			}
 		}
 		catch (Exception ex) when (token.IsCancellationRequested && ex is (OperationCanceledException or ObjectDisposedException))

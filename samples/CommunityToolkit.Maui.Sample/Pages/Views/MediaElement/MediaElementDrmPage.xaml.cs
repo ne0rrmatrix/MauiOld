@@ -27,6 +27,16 @@ public partial class MediaElementDrmPage : BasePage<MediaElementDrmViewModel>
 		"",
 		tokenDashH264SingleKey);
 
+	// Windows: PlayReady + DASH, live. The public live simulator of the DASH Industry Forum (https://github.com/Dash-Industry-Forum/livesim2), with the
+	// test license server of EZDRM, which needs no token
+	static readonly DrmTestVector windowsLiveTestVector = new(
+		"DASH-IF Live Simulator",
+		"DASH",
+		"H.264 | cbcs | 1 key | live | PlayReady",
+		"https://livesim2.dashif.org/livesim2/drm_EZDRM-1-key-cbcs/testpic_2s/Manifest.mpd",
+		"",
+		"");
+
 	// Android: Widevine + DASH
 	static readonly DrmTestVector androidTestVector = new(
 		"DASH H.264 Single Key",
@@ -48,6 +58,7 @@ public partial class MediaElementDrmPage : BasePage<MediaElementDrmViewModel>
 	readonly ILogger logger;
 
 	bool hasLoadedSource;
+	bool isLiveStreamSelected;
 
 	public MediaElementDrmPage(MediaElementDrmViewModel viewModel, ILogger<MediaElementDrmPage> logger) : base(viewModel)
 	{
@@ -129,6 +140,7 @@ public partial class MediaElementDrmPage : BasePage<MediaElementDrmViewModel>
 			var licenseUrl = scheme switch
 			{
 				DrmScheme.Widevine => "https://drm-widevine-licensing.axprod.net/AcquireLicense",
+				DrmScheme.PlayReady when isLiveStreamSelected => "https://playready.ezdrm.com/cency/preauth.aspx?pX=274FF4",
 				DrmScheme.PlayReady => "https://drm-playready-licensing.axprod.net/AcquireLicense",
 				DrmScheme.FairPlay => "https://drm-fairplay-licensing.axprod.net/AcquireLicense",
 				_ => "",
@@ -160,11 +172,11 @@ public partial class MediaElementDrmPage : BasePage<MediaElementDrmViewModel>
 		MediaElement.Source = uriMediaSource;
 	}
 
-	static (DrmTestVector? TestVector, DrmScheme Scheme) GetDeviceSpecificContent()
+	(DrmTestVector? TestVector, DrmScheme Scheme) GetDeviceSpecificContent()
 	{
 		if (DeviceInfo.Platform == DevicePlatform.WinUI)
 		{
-			return (windowsTestVector, DrmScheme.PlayReady);
+			return (isLiveStreamSelected ? windowsLiveTestVector : windowsTestVector, DrmScheme.PlayReady);
 		}
 
 		if (DeviceInfo.Platform == DevicePlatform.Android)
@@ -187,7 +199,13 @@ public partial class MediaElementDrmPage : BasePage<MediaElementDrmViewModel>
 		if (e.PropertyName == MediaElement.DurationProperty.PropertyName)
 		{
 			logger.LogInformation("DRM Media — Duration: {NewDuration}", MediaElement.Duration);
-			PositionSlider.Maximum = MediaElement.Duration.TotalSeconds;
+
+			// A live stream has no duration that the slider could cover or the label could show
+			PositionSlider.IsVisible = DurationText.IsVisible = MediaElement.Duration > TimeSpan.Zero;
+			if (PositionSlider.IsVisible)
+			{
+				PositionSlider.Maximum = MediaElement.Duration.TotalSeconds;
+			}
 		}
 	}
 
@@ -223,6 +241,13 @@ public partial class MediaElementDrmPage : BasePage<MediaElementDrmViewModel>
 	void OnPauseClicked(object? sender, EventArgs? e) => MediaElement.Pause();
 
 	void OnStopClicked(object? sender, EventArgs? e) => MediaElement.Stop();
+
+	void OnLiveStreamClicked(object? sender, EventArgs? e)
+	{
+		isLiveStreamSelected = !isLiveStreamSelected;
+		LiveStreamButton.Text = isLiveStreamSelected ? "Play Movie" : "Play Live Stream";
+		LoadDeviceSpecificDrmContent();
+	}
 
 	void OnMuteClicked(object? sender, EventArgs? e) => MediaElement.ShouldMute = !MediaElement.ShouldMute;
 

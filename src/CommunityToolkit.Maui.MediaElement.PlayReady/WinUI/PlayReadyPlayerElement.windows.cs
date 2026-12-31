@@ -309,8 +309,9 @@ sealed partial class PlayReadyPlayerElement : Grid, IDisposable
 		ForgetSwapChain();
 		videoBox.Visibility = Visibility.Collapsed;
 		ShowCaption(string.Empty);
-		Overlay.UpdatePosition(TimeSpan.Zero);
+		Overlay.UpdateBroadcastRange(null);
 		Overlay.UpdateDuration(TimeSpan.Zero);
+		Overlay.UpdatePosition(TimeSpan.Zero);
 		Overlay.UpdateIsPlaying(false);
 		Overlay.SetTracks([], []);
 		(Position, Duration, VideoWidth, VideoHeight) = (TimeSpan.Zero, TimeSpan.Zero, 0, 0);
@@ -400,6 +401,7 @@ sealed partial class PlayReadyPlayerElement : Grid, IDisposable
 		Overlay.PauseRequested += (_, _) => Pause();
 		Overlay.StopRequested += (_, _) => Stop();
 		Overlay.SeekRequested += (_, seconds) => Seek(TimeSpan.FromSeconds(seconds));
+		Overlay.LiveRequested += (_, _) => playback?.GoToLive();
 		Overlay.SkipBackwardRequested += (_, seconds) => playback?.SeekRelative(-seconds);
 		Overlay.SkipForwardRequested += (_, seconds) => playback?.SeekRelative(seconds);
 		Overlay.VolumeChanged += (_, volume) =>

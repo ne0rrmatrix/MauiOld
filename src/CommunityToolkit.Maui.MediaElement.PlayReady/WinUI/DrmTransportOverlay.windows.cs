@@ -24,6 +24,12 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 	const int fullWindowDropoutOrder = 17;
 	const int pictureInPictureDropoutOrder = 24;
 
+	// The play button has 23, the one that is dropped last
+	const int liveDropoutOrder = 22;
+
+	// Opening takes some seconds, and so does a network that is slow for a moment: the viewer still sees the broadcast live then
+	static readonly TimeSpan longestLiveDelay = TimeSpan.FromSeconds(15);
+
 	readonly DispatcherTimer autoHideTimer;
 	AppWindowPresenterKind presentation = AppWindowPresenterKind.Default;
 	bool isPictureInPictureButtonShown;
@@ -41,6 +47,7 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 	AppBarButton? fullWindowButton;
 	AppBarButton? pictureInPictureButton;
 	AppBarButton? stopButton;
+	AppBarButton? liveButton;
 	AppBarButton? zoomButton;
 	AppBarButton? skipBackwardButton;
 	AppBarButton? skipForwardButton;
@@ -58,6 +65,11 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 	bool isUpdatingVolume;
 	double currentVolume = 1.0;
 	TimeSpan duration;
+	TimeSpan position;
+
+	// Null for media that is no broadcast
+	BroadcastRange? broadcastRange;
+	bool isShownLive;
 
 	IReadOnlyList<string> captionTrackLabels = [];
 	IReadOnlyList<string> audioTrackLabels = [];
@@ -72,6 +84,9 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 
 	/// <summary>Raised when the user seeks to a new position. The value is the target time in seconds.</summary>
 	public event EventHandler<double>? SeekRequested;
+
+	/// <summary>Raised when the user wants to see a broadcast live.</summary>
+	public event EventHandler? LiveRequested;
 
 	/// <summary>Raised when the user changes the volume. The value is 0.0–1.0.</summary>
 	public event EventHandler<double>? VolumeChanged;
@@ -175,6 +190,19 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 	/// <summary>The name and tooltip of the picture-in-picture button while the view is in picture-in-picture.</summary>
 	public string ExitPictureInPictureText { get; set; } = "Exit picture-in-picture";
 
+	// WinUI has no texts for a broadcast in the languages of Windows
+
+	/// <summary>The name and tooltip of the live button while the viewer sees the broadcast live.</summary>
+	public string LiveText { get; set; } = "Live";
+
+	/// <summary>The name and tooltip of the live button while the viewer is behind the broadcast.</summary>
+	public string GoToLiveText { get; set; } = "Go to live";
+
+	bool IsOnAir => broadcastRange is { IsOnAir: true };
+
+	// What the slider covers
+	(TimeSpan Start, TimeSpan End) Range => broadcastRange is BroadcastRange range ? (range.Start, range.End) : (TimeSpan.Zero, duration);
+
 	void ShowControlPanel()
 	{
 		SetControlPanelVisible(true);
@@ -213,6 +241,7 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 		commandBar = GetTemplateChild("MediaControlsCommandBar") as CommandBar;
 		pictureInPictureButton = GetOrAddButton("PictureInPictureButton", pictureInPictureDropoutOrder);
 		fullWindowButton = GetOrAddButton("FullWindowButton", fullWindowDropoutOrder);
+		liveButton = AddLiveButton();
 		leftSeparator = GetTemplateChild("LeftSeparator") as AppBarSeparator;
 		rightSeparator = GetTemplateChild("RightSeparator") as AppBarSeparator;
 
@@ -252,10 +281,12 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 		fullWindowButton?.IsEnabled = true;
 		pictureInPictureButton?.IsEnabled = true;
 		playPauseButton?.IsEnabled = true;
+		liveButton?.IsEnabled = true;
 		volumeMuteButton?.IsEnabled = true;
 		progressSlider?.IsEnabled = true;
 
 		UpdatePlayPauseVisual();
+		UpdateLiveVisual();
 
 		// The player sets the volume as soon as it is created, usually before the template is applied
 		UpdateVolume(currentVolume);
@@ -280,18 +311,41 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 		return button;
 	}
 
+	// No template has it. It is the last one of the buttons on the left.
+	AppBarButton? AddLiveButton()
+	{
+		if (commandBar is null)
+		{
+			return null;
+		}
+
+		var button = new AppBarButton { Name = "LiveButton", Style = playPauseButton?.Style, Width = 72 };
+		MediaTransportControlsHelper.SetDropoutOrder(button, liveDropoutOrder);
+		var leftSeparator = commandBar.PrimaryCommands.OfType<AppBarSeparator>().FirstOrDefault(s => s.Name is "LeftSeparator");
+		commandBar.PrimaryCommands.Insert(leftSeparator is null ? 0 : commandBar.PrimaryCommands.IndexOf(leftSeparator), button);
+		button.Click += OnLiveClick;
+		return button;
+	}
+
 	/// <summary>Updates the current playback position displayed in the overlay.</summary>
 	public void UpdatePosition(TimeSpan pos)
 	{
-		timeElapsedElement?.Text = FormatTime(pos);
+		position = pos;
+		UpdateIsShownLive();
+		var (start, end) = Range;
+		if (!isSeeking)
+		{
+			ShowPositionText(pos);
+		}
 
-		if (!isSeeking && progressSlider is not null && duration.TotalSeconds > 0)
+		if (!isSeeking && progressSlider is not null && end > start)
 		{
 			// The slider raises ValueChanged for this too: only what the user changes is a seek
 			isUpdatingProgress = true;
 			try
 			{
-				progressSlider.Value = pos.TotalSeconds / duration.TotalSeconds * 100;
+				// What is buffered plays also after the server of a broadcast has deleted it
+				progressSlider.Value = Math.Clamp((pos - start) / (end - start), 0, 1) * 100;
 			}
 			finally
 			{
@@ -304,7 +358,42 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 	public void UpdateDuration(TimeSpan dur)
 	{
 		duration = dur;
-		timeRemainingElement?.Text = FormatTime(dur);
+		ShowEndText();
+	}
+
+	/// <summary>Updates what the slider covers in a broadcast, or in media that is no broadcast when it is <see langword="null"/>.</summary>
+	public void UpdateBroadcastRange(BroadcastRange? range)
+	{
+		var wasOnAir = IsOnAir;
+		broadcastRange = range;
+		ShowEndText();
+		UpdateIsShownLive();
+		if (IsOnAir != wasOnAir)
+		{
+			LayOutButtons();
+		}
+	}
+
+	void UpdateIsShownLive()
+	{
+		var isLive = IsOnAir && Range.End - position <= longestLiveDelay;
+		if (isLive != isShownLive)
+		{
+			isShownLive = isLive;
+			UpdateLiveVisual();
+		}
+	}
+
+	// The length of a broadcast that goes on says nothing to a viewer
+	void ShowEndText() => timeRemainingElement?.Text = IsOnAir ? string.Empty : FormatTime(Range.End - Range.Start);
+
+	// In a broadcast that goes on: how far behind live
+	void ShowPositionText(TimeSpan shownPosition)
+	{
+		var (start, end) = Range;
+		timeElapsedElement?.Text = IsOnAir
+			? end - shownPosition <= longestLiveDelay ? string.Empty : $"-{FormatTime(end - shownPosition)}"
+			: FormatTime(shownPosition - start);
 	}
 
 	/// <summary>Updates the play/pause button state and control panel visibility.</summary>
@@ -398,6 +487,7 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 	// The Cast button is left out: it casts the media of a MediaPlayerElement, and does nothing here
 	bool IsOffered(AppBarButton button) =>
 		button == volumeMuteButton
+		|| (button == liveButton && IsOnAir)
 		|| (button == ccSelectionButton && captionTrackLabels.Count > 0)
 		|| (button == audioTracksSelectionButton && audioTrackLabels.Count > 1)
 		|| button == skipBackwardButton
@@ -447,13 +537,12 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 
 	void OnProgressSliderValueChanged(object sender, RangeBaseValueChangedEventArgs e)
 	{
-		if (isUpdatingProgress || duration.TotalSeconds <= 0)
+		if (isUpdatingProgress || !TryGetPosition(e.NewValue, out var target))
 		{
 			return;
 		}
 
-		var targetSeconds = e.NewValue / 100 * duration.TotalSeconds;
-		timeElapsedElement?.Text = FormatTime(TimeSpan.FromSeconds(targetSeconds));
+		ShowPositionText(target);
 		if (isSeeking)
 		{
 			return;
@@ -465,9 +554,16 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 		{
 			if (!isSeeking)
 			{
-				SeekRequested?.Invoke(this, targetSeconds);
+				SeekRequested?.Invoke(this, target.TotalSeconds);
 			}
 		});
+	}
+
+	bool TryGetPosition(double sliderValue, out TimeSpan target)
+	{
+		var (start, end) = Range;
+		target = start + (sliderValue / 100 * (end - start));
+		return end > start;
 	}
 
 	void OnProgressSliderPointerReleased(object sender, PointerRoutedEventArgs e)
@@ -475,10 +571,9 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 		if (isSeeking)
 		{
 			isSeeking = false;
-			if (progressSlider is not null && duration.TotalSeconds > 0)
+			if (progressSlider is not null && TryGetPosition(progressSlider.Value, out var target))
 			{
-				var targetSeconds = progressSlider.Value / 100 * duration.TotalSeconds;
-				SeekRequested?.Invoke(this, targetSeconds);
+				SeekRequested?.Invoke(this, target.TotalSeconds);
 			}
 		}
 
@@ -530,6 +625,12 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 	void OnStopClick(object sender, RoutedEventArgs e)
 	{
 		StopRequested?.Invoke(this, EventArgs.Empty);
+		ResetAutoHide();
+	}
+
+	void OnLiveClick(object sender, RoutedEventArgs e)
+	{
+		LiveRequested?.Invoke(this, EventArgs.Empty);
 		ResetAutoHide();
 	}
 
@@ -590,6 +691,13 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 		WinVisualStateManager.GoToState(this, isPlaying ? "PauseState" : "PlayState", true);
 	}
 
+	void UpdateLiveVisual()
+	{
+		// Not by color alone, which not everybody sees
+		liveButton?.Icon = new FontIcon { Glyph = isShownLive ? "\u25CF LIVE" : "\u25CB LIVE", FontFamily = new("Segoe UI") };
+		SetNameAndToolTip(liveButton, isShownLive ? LiveText : GoToLiveText);
+	}
+
 	void UpdateVolumeVisual()
 	{
 		var isSilent = isMuted || currentVolume == 0;
@@ -619,6 +727,8 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 		pictureInPictureButton?.Click -= OnPictureInPictureClick;
 
 		stopButton?.Click -= OnStopClick;
+
+		liveButton?.Click -= OnLiveClick;
 
 		zoomButton?.Click -= OnZoomClick;
 

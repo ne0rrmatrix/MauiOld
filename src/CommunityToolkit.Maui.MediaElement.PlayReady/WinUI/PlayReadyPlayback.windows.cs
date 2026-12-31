@@ -141,6 +141,16 @@ sealed partial class PlayReadyPlayback : IDisposable
 		ReportPosition();
 	}
 
+	/// <summary>Plays a broadcast where it is live, also when it is paused.</summary>
+	public void GoToLive()
+	{
+		if (broadcast is not null)
+		{
+			Seek(broadcast.LivePosition);
+			Play();
+		}
+	}
+
 	void RequestSeek(TimeSpan position)
 	{
 		hasReachedEnd = false;
@@ -422,6 +432,7 @@ sealed partial class PlayReadyPlayback : IDisposable
 		lastDuration = duration;
 		appliedSeekSequence = snapshot.SeekAppliedSeq;
 		transportControls.UpdateDuration(duration);
+		transportControls.UpdateBroadcastRange(broadcast?.Range);
 		ReportPosition();
 		if (isDisposed)
 		{

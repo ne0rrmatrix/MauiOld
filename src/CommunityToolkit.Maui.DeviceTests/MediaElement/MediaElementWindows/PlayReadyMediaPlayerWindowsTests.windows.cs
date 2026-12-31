@@ -398,6 +398,100 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 		Assert.Equal(100, Assert.Single(seekRequests), 3);
 	});
 
+	static TextBlock FindText(DependencyObject parent, string name) => GetDescendants(parent).OfType<TextBlock>().Single(t => t.Name == name);
+
+	[Fact]
+	public Task InABroadcastTheSliderCoversWhatCanBeWatchedAndTheTimeSaysHowFarBehindLiveItIs() => RunWithControlsAsync(700, [], [], async controls =>
+	{
+		// Arrange
+		var seekRequests = new List<double>();
+		controls.SeekRequested += (_, seconds) => seekRequests.Add(seconds);
+		var slider = GetDescendants(controls).OfType<WinSlider>().Single(s => s.Name is "ProgressSlider");
+
+		// Act
+		controls.UpdateDuration(TimeSpan.Zero);
+		controls.UpdateBroadcastRange(new(TimeSpan.FromSeconds(100), TimeSpan.FromSeconds(300), IsOnAir: true));
+		controls.UpdatePosition(TimeSpan.FromSeconds(150));
+		await Task.Delay(100);
+
+		// Assert
+		Assert.Equal(25, slider.Value, 3);
+		Assert.Equal("-02:30", FindText(controls, "TimeElapsedElement").Text);
+		Assert.Equal(string.Empty, FindText(controls, "TimeRemainingElement").Text);
+		Assert.Empty(seekRequests);
+
+		// Act: what the arrow keys and Narrator do
+		slider.Value = 50;
+
+		// Assert
+		await AssertionExtensions.AssertEventually(() => seekRequests.Count > 0, 5000, 50, "The slider did not seek.");
+		Assert.Equal(200, Assert.Single(seekRequests), 3);
+
+		// Act: the server has deleted the part that still plays from the buffer
+		controls.UpdateBroadcastRange(new(TimeSpan.FromSeconds(220), TimeSpan.FromSeconds(420), IsOnAir: true));
+		controls.UpdatePosition(TimeSpan.FromSeconds(210));
+
+		// Assert
+		Assert.Equal(0, slider.Value, 3);
+
+		// Act: the broadcast is over
+		controls.UpdateBroadcastRange(new(TimeSpan.FromSeconds(220), TimeSpan.FromSeconds(420), IsOnAir: false));
+		controls.UpdatePosition(TimeSpan.FromSeconds(320));
+
+		// Assert
+		Assert.Equal(50, slider.Value, 3);
+		Assert.Equal("01:40", FindText(controls, "TimeElapsedElement").Text);
+		Assert.Equal("03:20", FindText(controls, "TimeRemainingElement").Text);
+	});
+
+	[Theory]
+	[InlineData(700)]
+	[InlineData(200)]
+	public Task TheLiveButtonIsShownInABroadcastOnlyAndSaysWhetherTheViewerSeesItLive(double width) => RunWithControlsAsync(width, ["English"], ["English", "Commentary"], async controls =>
+	{
+		// Arrange
+		var liveRequestCount = 0;
+		controls.LiveRequested += (_, _) => liveRequestCount++;
+		var liveButton = Assert.IsType<AppBarButton>(FindButton(controls, "LiveButton"));
+		var end = TimeSpan.FromSeconds(300);
+
+		// Act
+		controls.UpdateDuration(end);
+		controls.UpdatePosition(end);
+
+		// Assert
+		Assert.False(IsButtonShown(controls, "LiveButton"));
+
+		// Act
+		controls.UpdateBroadcastRange(new(TimeSpan.Zero, end, IsOnAir: true));
+		controls.UpdatePosition(end - TimeSpan.FromSeconds(5));
+
+		// Assert
+		Assert.True(IsButtonShown(controls, "LiveButton"));
+		Assert.True(IsButtonShown(controls, "PlayPauseButton"));
+		Assert.Equal(controls.LiveText, WinMediaAutomation.GetName(liveButton));
+		Assert.Equal(string.Empty, FindText(controls, "TimeElapsedElement").Text);
+
+		// Act: the media is paused, and the broadcast goes on
+		controls.UpdateBroadcastRange(new(TimeSpan.Zero, end + TimeSpan.FromSeconds(60), IsOnAir: true));
+
+		// Assert
+		Assert.Equal(controls.GoToLiveText, WinMediaAutomation.GetName(liveButton));
+		Assert.Equal(controls.GoToLiveText, WinMediaAutomation.GetToolTipText(liveButton));
+
+		// Act
+		WinMediaAutomation.Invoke(liveButton);
+
+		// Assert
+		await AssertionExtensions.AssertEventually(() => liveRequestCount is 1, 5000, 50, "The live button did nothing.");
+
+		// Act: the broadcast is over
+		controls.UpdateBroadcastRange(new(TimeSpan.Zero, end, IsOnAir: false));
+
+		// Assert
+		Assert.False(IsButtonShown(controls, "LiveButton"));
+	});
+
 	[Fact]
 	public Task TheControlsAreShownWhileTheKeyboardIsInThem() => RunWithControlsAsync(700, [], [], async controls =>
 	{

@@ -24,9 +24,10 @@
 				<RowDefinition Height="Auto" />
 				<RowDefinition Height="Auto" />
 				<RowDefinition Height="Auto" />
+				<RowDefinition Height="Auto" />
 			</Grid.RowDefinitions>
 
-			<Label Text="MediaElement plays DRM-protected video: Widevine on Android, FairPlay on iOS and Mac Catalyst, and PlayReady on Windows. The page starts a public test stream for this platform on its own; use Play, Pause, Stop, Mute and the slider to control it, and read the DRM details below." TextColor="{StaticResource NormalLabelTextColor}" />
+			<Label Text="MediaElement plays DRM-protected video: Widevine on Android, FairPlay on iOS and Mac Catalyst, and PlayReady on Windows. The page starts a public test stream for this platform on its own; use Play, Pause, Stop, Mute and the slider to control it, and read the DRM details below. On Windows, Play Live Stream changes to a protected broadcast, whose own controls have a LIVE button." TextColor="{StaticResource NormalLabelTextColor}" />
 
 			<!-- Media Player -->
 			<!-- SurfaceView, not the Sample's default TextureView: only a SurfaceView can show hardware-secured (Widevine L1) video -->
@@ -68,6 +69,7 @@
 			<Slider
 				x:Name="PositionSlider"
 				Grid.Row="4"
+				IsVisible="False"
 				MinimumTrackColor="Gray"
 				DragStarted="OnSliderDragStarted"
 				DragCompleted="OnSliderDragCompleted"/>
@@ -75,12 +77,16 @@
 			<Grid Grid.Row="5">
 				<Label HorizontalOptions="Start" x:DataType="toolkit:MediaElement"
 					   Text="{Binding Position, Source={x:Reference MediaElement}, Converter={StaticResource SecondsToStringConverter}}" />
-				<Label HorizontalOptions="End" HorizontalTextAlignment="End" x:DataType="toolkit:MediaElement"
+				<Label x:Name="DurationText" HorizontalOptions="End" HorizontalTextAlignment="End" x:DataType="toolkit:MediaElement"
 					   Text="{Binding Duration, Source={x:Reference MediaElement}, Converter={StaticResource SecondsToStringConverter}}" />
 			</Grid>
 
+			<!-- Only the PlayReady player for Windows is tested with this public broadcast -->
+			<Button x:Name="LiveStreamButton" Grid.Row="6" Text="Play Live Stream" Clicked="OnLiveStreamClicked"
+					IsVisible="{OnPlatform WinUI=True, Default=False}" />
+
 			<!-- DRM Playback Info -->
-			<VerticalStackLayout Grid.Row="6" Spacing="4" Padding="0,12,0,0">
+			<VerticalStackLayout Grid.Row="7" Spacing="4" Padding="0,12,0,0">
 				<Label Text="DRM Playback Info" FontSize="18" FontAttributes="Bold" />
 				<Label x:Name="DrmInfoLabel" FontSize="14" TextColor="Gray"
 					   Text="Loading device-specific DRM content…" />

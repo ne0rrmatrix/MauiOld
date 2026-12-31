@@ -493,6 +493,29 @@ public class PlayReadyPlaybackWindowsTests : WinMediaTestBase
 		TimeSpan.FromSeconds(broadcast.SecondsOnAir - broadcast.SecondsOnAirAtStart + broadcast.WindowSeconds);
 
 	[Fact]
+	public async Task TheLiveButtonPlaysABroadcastThatIsPausedBehindLiveWhereItIsLive()
+	{
+		// Arrange
+		var broadcast = new BroadcastTestVector();
+		await RunWithABroadcastAsync(broadcast, async (view, _, _) =>
+		{
+			var controls = PlayReadyMediaPlayerWindowsTests.GetDescendants(Assert.IsType<WinMediaHandler>(view.Handler).MauiView).OfType<DrmTransportOverlay>().Single();
+			var liveButton = Assert.IsType<Microsoft.UI.Xaml.Controls.AppBarButton>(PlayReadyMediaPlayerWindowsTests.FindButton(controls, "LiveButton"));
+			await WaitUntilOnUiAsync(() => WinMediaAutomation.GetName(liveButton) == controls.LiveText, "The live button never said that the broadcast is live.");
+			view.Pause();
+			await view.SeekTo(TimeSpan.Zero);
+			await WaitUntilOnUiAsync(() => view.CurrentState is MediaElementState.Paused && WinMediaAutomation.GetName(liveButton) == controls.GoToLiveText, "The live button never offered to go to live.");
+
+			// Act
+			WinMediaAutomation.Invoke(liveButton);
+			await WaitUntilOnUiAsync(() => view.CurrentState is MediaElementState.Playing && view.Position > GetPositionOnAir(broadcast) - TimeSpan.FromSeconds(24), "The broadcast did not play live.", openTimeoutMilliseconds);
+
+			// Assert
+			Assert.Equal(controls.LiveText, WinMediaAutomation.GetName(liveButton));
+		});
+	}
+
+	[Fact]
 	public async Task ABroadcastThatWasPausedForLongerThanItsServerKeepsItPlaysOnLive()
 	{
 		// Arrange
