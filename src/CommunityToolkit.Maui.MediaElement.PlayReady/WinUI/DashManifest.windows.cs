@@ -316,8 +316,36 @@ sealed class DashManifest
 	static bool IsEncrypted(XElement adaptationSet, XElement representation, XNamespace ns) =>
 		adaptationSet.Element(ns + "ContentProtection") is not null || representation.Element(ns + "ContentProtection") is not null;
 
-	static XElement? GetSegmentTemplate(XElement adaptationSet, XElement representation, XNamespace ns) =>
-		representation.Element(ns + "SegmentTemplate") ?? adaptationSet.Element(ns + "SegmentTemplate");
+	// The Period, the AdaptationSet and the Representation can each state a part of the template, and the innermost one wins
+	static XElement? GetSegmentTemplate(XElement adaptationSet, XElement representation, XNamespace ns)
+	{
+		var templates = new[] { representation, adaptationSet, adaptationSet.Parent }
+			.Select(element => element?.Element(ns + "SegmentTemplate"))
+			.OfType<XElement>()
+			.ToList();
+		if (templates.Count < 2)
+		{
+			return templates.FirstOrDefault();
+		}
+
+		var merged = new XElement(templates[0]);
+		foreach (var outer in templates.Skip(1))
+		{
+			// The segments are timed by a duration or by a timeline: the one that an inner template states replaces both
+			var isTimed = merged.Attribute("duration") is not null || merged.Element(ns + "SegmentTimeline") is not null;
+			if (!isTimed && outer.Element(ns + "SegmentTimeline") is XElement timeline)
+			{
+				merged.Add(timeline);
+			}
+
+			foreach (var attribute in outer.Attributes().Where(a => !a.IsNamespaceDeclaration && merged.Attribute(a.Name) is null).ToList())
+			{
+				merged.Add(attribute);
+			}
+		}
+
+		return merged;
+	}
 
 	// Whether BuildTrack can address the segments: a track that is only offered in a menu is left out instead of failing the media
 	static bool HasAddressableSegments(XElement adaptationSet, XElement representation, XNamespace ns) =>

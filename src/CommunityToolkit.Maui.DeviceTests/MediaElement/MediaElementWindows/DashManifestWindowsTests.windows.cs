@@ -556,6 +556,37 @@ public class DashManifestWindowsTests
 		Assert.Equal(TimeSpan.FromSeconds(10), parsed.VideoTracks[0].SegmentsEnd);
 	}
 
+	[Theory]
+	[InlineData("""<SegmentTemplate timescale="1000" duration="4000" initialization="i.mp4" media="$Number$.m4s" startNumber="7" />""", "", "", 3)]
+	[InlineData("""<SegmentTemplate timescale="1000" startNumber="7" />""", """<SegmentTemplate initialization="i.mp4" duration="4000" />""", """<SegmentTemplate media="$Number$.m4s" />""", 3)]
+	[InlineData("""<SegmentTemplate timescale="1000" duration="4000" initialization="other.mp4" media="other$Number$.m4s" />""", """<SegmentTemplate initialization="i.mp4" startNumber="7" />""", """<SegmentTemplate media="$Number$.m4s" duration="2000" />""", 6)]
+	[InlineData("", """<SegmentTemplate timescale="1000" initialization="i.mp4" startNumber="7"><SegmentTimeline><S t="0" d="6000" r="1" /></SegmentTimeline></SegmentTemplate>""", """<SegmentTemplate media="$Number$.m4s" />""", 2)]
+	[InlineData("""<SegmentTemplate timescale="1000"><SegmentTimeline><S t="0" d="6000" r="1" /></SegmentTimeline></SegmentTemplate>""", "", """<SegmentTemplate initialization="i.mp4" media="$Number$.m4s" startNumber="7" duration="4000" />""", 3)]
+	public async Task ASegmentTemplateTakesWhatItDoesNotStateFromTheOnesAroundIt(string templateOfPeriod, string templateOfSet, string templateOfRepresentation, int expectedCount)
+	{
+		// Arrange
+		var manifest = $"""
+			<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT12S">
+			  <Period>
+			    {templateOfPeriod}
+			    <AdaptationSet contentType="video">
+			      {templateOfSet}
+			      <Representation id="v">{templateOfRepresentation}</Representation>
+			    </AdaptationSet>
+			  </Period>
+			</MPD>
+			""";
+
+		// Act
+		var track = Assert.Single((await LoadAsync(manifest)).VideoTracks);
+
+		// Assert
+		Assert.Equal(new Uri("https://cdn.example/movies/42/i.mp4"), GetInitUrl(track));
+		Assert.Equal(new Uri("https://cdn.example/movies/42/7.m4s"), GetSegmentUrl(track, 0));
+		Assert.Equal(expectedCount, track.SegmentCount);
+		Assert.Equal(TimeSpan.FromSeconds(12), track.SegmentsEnd);
+	}
+
 	[Fact]
 	public async Task AudioTracksWithTheSameNameGoOnInTheOtherPeriodsInTheirOrder()
 	{
