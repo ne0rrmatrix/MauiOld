@@ -85,6 +85,13 @@ sealed partial class PlayReadyPlayback : IDisposable
 			Seek(TimeSpan.Zero);
 		}
 
+		// The MediaElement reported Stopped itself. When no snapshot has shown the pause yet, the state would never change, and Playing
+		// would not be reported again
+		if (isStopped && lastState is PlayReadyNativeState.Playing or PlayReadyNativeState.Buffering)
+		{
+			lastState = PlayReadyNativeState.Loading;
+		}
+
 		isStopped = false;
 		nativePlayer.Play();
 	}

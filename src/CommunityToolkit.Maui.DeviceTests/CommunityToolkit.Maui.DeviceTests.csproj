@@ -98,6 +98,7 @@
     <!-- The public test media that the PlayReady playback tests play too -->
     <Compile Include="..\CommunityToolkit.Maui.MediaElement.PlayReady.PlaybackTests\TestVector.cs" Link="MediaElement\MediaElementWindows\TestVector.cs" />
     <Compile Include="..\CommunityToolkit.Maui.MediaElement.PlayReady.PlaybackTests\SegmentProxy.cs" Link="MediaElement\MediaElementWindows\SegmentProxy.cs" />
+    <Compile Include="..\CommunityToolkit.Maui.MediaElement.PlayReady.PlaybackTests\MultiPeriodTestVector.cs" Link="MediaElement\MediaElementWindows\MultiPeriodTestVector.cs" />
   </ItemGroup>
 
   <Import Project="..\CommunityToolkit.Maui.DeviceTests.Runners\CommunityToolkit.Maui.DeviceTests.Runners.targets" />

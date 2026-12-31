@@ -561,6 +561,40 @@ public class PlayReadyPlaybackWindowsTests : WinMediaTestBase
 	}
 
 	[Fact]
+	public async Task APlayRightAfterAStopIsReportedAsPlayingAgain()
+	{
+		// Arrange: media without encryption, which needs no license
+		await using var proxy = new SegmentProxy(new MultiPeriodTestVector(new PeriodCut(PeriodSource.Clear, 0, 60)));
+		var view = NewMediaElement(view =>
+		{
+			view.ShouldAutoPlay = true;
+			view.ShouldMute = true;
+		});
+		var failures = RecordFailures(view);
+
+		await RunInThePageAsync(view, async () =>
+		{
+			view.Source = new UriMediaSource
+			{
+				Uri = new Uri(proxy.BaseUrl + "manifest.mpd"),
+				DrmConfiguration = new DrmConfiguration { Scheme = DrmScheme.PlayReady, LicenseServerUrl = proxy.LicenseServerUrl },
+			};
+			await WaitUntilOnUiAsync(() => view.Position > TimeSpan.FromSeconds(3) || failures.Any(), "The media never played 3 s.", openTimeoutMilliseconds);
+			Assert.Empty(failures.Select(f => f.ErrorMessage));
+
+			// Act
+			view.Stop();
+			view.Play();
+
+			// Assert
+			await WaitUntilOnUiAsync(() => view.Position < TimeSpan.FromSeconds(1) || failures.Any(), "Stop did not move to the start.");
+			await WaitUntilOnUiAsync(() => view.Position > TimeSpan.FromSeconds(1.5) || failures.Any(), "The media did not play again.");
+			Assert.Empty(failures.Select(f => f.ErrorMessage));
+			Assert.Equal(MediaElementState.Playing, view.CurrentState);
+		});
+	}
+
+	[Fact]
 	public async Task ThePlayerAndItsViewAreCollectedOnceTheSourceOfTheMediaElementIsReplaced()
 	{
 		// Arrange
