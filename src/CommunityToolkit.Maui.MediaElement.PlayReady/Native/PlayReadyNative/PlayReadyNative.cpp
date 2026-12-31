@@ -173,6 +173,24 @@ static uint64_t AwakeMs()
     return time / 10'000;
 }
 
+// The position of media that starts later than at 0, such as a broadcast. The media engine reports 0 until it has started, which can be after its
+// picture is shown.
+class StartedPosition
+{
+public:
+    explicit StartedPosition(int64_t startMs) : m_startMs(startMs) {}
+
+    int64_t GetPositionMs(int64_t engineMs, bool hasAppliedSeek)
+    {
+        m_hasStarted = m_hasStarted || hasAppliedSeek || engineMs > 0;
+        return m_hasStarted ? engineMs : m_startMs;
+    }
+
+private:
+    int64_t m_startMs;
+    bool m_hasStarted = false;
+};
+
 // Tells when the picture has stood still for too long although it should move
 class PictureStall
 {
@@ -297,6 +315,7 @@ struct PlaybackSession : std::enable_shared_from_this<PlaybackSession>
     bool               m_openPersistentLicense = false;
     bool               m_isLive = false;
     int64_t            m_openDurationMs = 0, m_openStartMs = 0;
+    StartedPosition    m_startedPosition{0};   // session thread only
     int                m_openSurfaceWidth = 0, m_openSurfaceHeight = 0;
     CtmLicenseCallback m_licenseCallback = nullptr;
     void*              m_licenseCtx = nullptr;
@@ -540,7 +559,7 @@ void PlaybackSession::ReconcileTransport(IMFMediaEngine* engine, IMFMediaEngineE
     // here would overwrite the ENDED event's state every tick and hide the end from the managed side. The atEnd check
     // also covers a missed ENDED event. A seek to the end while PAUSED keeps reading as paused (no play intent).
     StoreSessionState(wantsPlay && atEnd ? 6 : wantsPlay && isWaiting ? 7 : paused ? 3 : 2);
-    m_positionMs.store((int64_t)(nowSec * 1000.0), std::memory_order_release);
+    m_positionMs.store(m_startedPosition.GetPositionMs((int64_t)(nowSec * 1000.0), hasAppliedSeek), std::memory_order_release);
     // Published after the state and position it produced, and the snapshot reads it first: a snapshot that shows the
     // seek applied never shows the state from before it (the managed player reads that "ended" as a new end of the media)
     if (hasAppliedSeek)
@@ -2603,6 +2622,7 @@ HRESULT PlaybackSession::Run(const wchar_t* baseDir, const CtmPlayReadyOpenDesc&
     m_openPersistentLicense = desc.persistentLicense != 0;
     m_isLive = desc.isLive != 0;
     m_openStartMs = (std::max)(desc.startMs, (int64_t)0);
+    m_startedPosition = StartedPosition(m_openStartMs);
     m_positionMs.store(m_openStartMs, std::memory_order_release);
     if (desc.httpHeaders)      m_openHeaders     = desc.httpHeaders;
     if (desc.licenseServerUrl) m_openLicenseUrl  = desc.licenseServerUrl;

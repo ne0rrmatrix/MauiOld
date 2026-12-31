@@ -1404,6 +1404,19 @@ namespace
         ExpectEqual(4, stream->m_samples.size(), "samples in the buffer");
     }
 
+    void MediaThatHasNotStartedIsWhereItWillStart()
+    {
+        // Arrange
+        StartedPosition broadcast(26'000);
+        StartedPosition soughtBroadcast(26'000);
+
+        // Act & Assert
+        ExpectTrue(broadcast.GetPositionMs(0, false) == 26'000, "Windows has not started it");
+        ExpectTrue(broadcast.GetPositionMs(26'012, false) == 26'012, "it plays");
+        ExpectTrue(broadcast.GetPositionMs(0, false) == 0, "a seek to its oldest point was applied earlier");
+        ExpectTrue(soughtBroadcast.GetPositionMs(0, true) == 0, "a seek is where the viewer wants to be, also before the start");
+    }
+
     void APictureStallsOnlyWhenItShouldMoveForLongerThanTheTimeout()
     {
         const auto runFor = [](PictureStall& stall, uint64_t& nowMs, uint64_t durationMs, bool shouldMove, uint32_t frames)
@@ -1551,6 +1564,7 @@ namespace
         { "AStreamIsStarvedOnlyWhileMoreIsToCome", AStreamIsStarvedOnlyWhileMoreIsToCome },
         { "ABetterVideoReplacesTheBufferOnlyWhilePlaybackIsBeforeItsSegment", ABetterVideoReplacesTheBufferOnlyWhilePlaybackIsBeforeItsSegment },
         { "AnEmptyBufferTakesAnotherVideoAtItsEnd", AnEmptyBufferTakesAnotherVideoAtItsEnd },
+        { "MediaThatHasNotStartedIsWhereItWillStart", MediaThatHasNotStartedIsWhereItWillStart },
         { "APictureStallsOnlyWhenItShouldMoveForLongerThanTheTimeout", APictureStallsOnlyWhenItShouldMoveForLongerThanTheTimeout },
     };
 }
