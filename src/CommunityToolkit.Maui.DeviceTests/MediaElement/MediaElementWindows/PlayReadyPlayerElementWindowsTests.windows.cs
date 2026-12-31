@@ -9,6 +9,19 @@ namespace CommunityToolkit.Maui.DeviceTests;
 [Collection(TestCollections.DisableParallelization)]
 public class PlayReadyPlayerElementWindowsTests : WinMediaTestBase
 {
+	const string clearManifestWithCaptions = """
+		<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S">
+		  <Period>
+		    <AdaptationSet contentType="video" codecs="avc1.640028">
+		      <Representation id="video"><SegmentTemplate duration="4" initialization="video/init.mp4" media="video/$Number$.m4s" /></Representation>
+		    </AdaptationSet>
+		    <AdaptationSet contentType="text" codecs="wvtt" lang="en">
+		      <Representation id="captions"><SegmentTemplate duration="4" initialization="captions/init.mp4" media="captions/$Number$.m4s" /></Representation>
+		    </AdaptationSet>
+		  </Period>
+		</MPD>
+		""";
+
 	static PlayReadyMediaSource NewSource(Uri manifestUrl) => new()
 	{
 		ManifestUrl = manifestUrl,
@@ -72,6 +85,46 @@ public class PlayReadyPlayerElementWindowsTests : WinMediaTestBase
 		// Assert
 		await AssertionExtensions.AssertEventually(() => changedByUserCount is 1, 5000, 50, "The change of the user was not reported.");
 		Assert.False(element.IsMuted);
+	});
+
+	[Fact]
+	public Task TheHeadersOfTheAppAreSentForTheManifestTheMediaAndTheCaptions() => RunWithElementAsync(async element =>
+	{
+		// Arrange: the video never arrives, so nothing plays
+		var releaseSource = new TaskCompletionSource();
+		await using var server = new WinMediaHttpServer
+		{
+			Handler = request => request.Path switch
+			{
+				"/movie.mpd" => WinMediaResponse.Text(clearManifestWithCaptions, "application/dash+xml"),
+				"/video/init.mp4" => new WinMediaResponse { ReleaseTask = releaseSource.Task },
+				_ => WinMediaResponse.NotFound()
+			},
+		}.Start();
+		var headers = new Dictionary<string, string> { ["Authorization"] = "Bearer media-token", ["X-Playback-Session"] = "42" };
+		var source = NewSource(server.UriFor("movie.mpd")) with { MediaRequestHeaders = headers };
+		bool HasRequested(string path) => server.Requests.Any(r => r.Path == path);
+		await AssertionExtensions.AssertEventually(() => PlayReadyMediaPlayerWindowsTests.FindButton(element, "CCSelectionButton") is not null, 5000, 50, "The template of the controls never loaded.");
+
+		try
+		{
+			// Act
+			await element.OpenAsync(source, CancellationToken.None);
+			await AssertionExtensions.AssertEventually(() => HasRequested("/video/init.mp4"), 30000, 50, "The video was never requested.");
+			PlayReadyMediaPlayerWindowsTests.SelectTrack(Assert.Single(await PlayReadyMediaPlayerWindowsTests.OpenTrackMenuAsync(element.Overlay, "CCSelectionButton")));
+			await AssertionExtensions.AssertEventually(() => HasRequested("/captions/init.mp4"), 5000, 50, "The captions were never requested.");
+
+			// Assert
+			foreach (var path in new[] { "/movie.mpd", "/video/init.mp4", "/captions/init.mp4" })
+			{
+				var request = server.Requests.First(r => r.Path == path);
+				Assert.All(headers, header => Assert.Equal(header.Value, request.Header(header.Key)));
+			}
+		}
+		finally
+		{
+			releaseSource.SetResult();
+		}
 	});
 
 	[Fact]

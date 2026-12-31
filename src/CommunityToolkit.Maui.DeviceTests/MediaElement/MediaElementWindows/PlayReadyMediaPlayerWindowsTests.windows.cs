@@ -21,7 +21,7 @@ namespace CommunityToolkit.Maui.DeviceTests;
 [Collection(TestCollections.DisableParallelization)]
 public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 {
-	static IEnumerable<DependencyObject> GetDescendants(DependencyObject parent)
+	internal static IEnumerable<DependencyObject> GetDescendants(DependencyObject parent)
 	{
 		for (var i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
 		{
@@ -79,7 +79,7 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 		return Assert.IsType<FrameworkElement>(flyout.Content, exactMatch: false);
 	}
 
-	static async Task<List<ToggleMenuFlyoutItem>> OpenTrackMenuAsync(DrmTransportOverlay controls, string buttonName)
+	internal static async Task<List<ToggleMenuFlyoutItem>> OpenTrackMenuAsync(DrmTransportOverlay controls, string buttonName)
 	{
 		List<ToggleMenuFlyoutItem> GetOpenMenuItems() =>
 			[.. VisualTreeHelper.GetOpenPopupsForXamlRoot(controls.XamlRoot).SelectMany(p => GetDescendants(p.Child)).OfType<ToggleMenuFlyoutItem>()];
@@ -90,9 +90,11 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 		return GetOpenMenuItems();
 	}
 
-	static async Task SelectTrackAsync(DrmTransportOverlay controls, string buttonName, string label)
+	static async Task SelectTrackAsync(DrmTransportOverlay controls, string buttonName, string label) =>
+		SelectTrack((await OpenTrackMenuAsync(controls, buttonName)).Single(i => i.Text == label));
+
+	internal static void SelectTrack(ToggleMenuFlyoutItem item)
 	{
-		var item = (await OpenTrackMenuAsync(controls, buttonName)).Single(i => i.Text == label);
 		var peer = Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(item);
 		((Microsoft.UI.Xaml.Automation.Provider.IToggleProvider)peer.GetPattern(Microsoft.UI.Xaml.Automation.Peers.PatternInterface.Toggle)).Toggle();
 	}

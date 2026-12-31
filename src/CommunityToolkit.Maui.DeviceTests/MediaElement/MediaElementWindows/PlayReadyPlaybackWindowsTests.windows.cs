@@ -382,6 +382,69 @@ public class PlayReadyPlaybackWindowsTests : WinMediaTestBase
 		});
 	}
 
+	async Task RunWithAnotherAudioTrackAsync(Func<MediaElement, List<MediaElementState>, TimeSpan, Task> body)
+	{
+		await using var proxy = new SegmentProxy(testVector);
+		var source = NewTestSource();
+		source.Uri = new Uri(proxy.BaseUrl + "manifest.mpd");
+		var view = NewMediaElement(view =>
+		{
+			view.ShouldAutoPlay = true;
+			view.ShouldMute = true;
+			view.ShouldShowPlaybackControls = true;
+		});
+		var failures = RecordFailures(view);
+		var states = new List<MediaElementState>();
+		view.StateChanged += (_, e) => states.Add(e.NewState);
+
+		await RunInThePageAsync(view, async () =>
+		{
+			view.Source = source;
+			await WaitUntilOnUiAsync(() => view.Position > TimeSpan.FromSeconds(3) || failures.Any(), "The protected media never played 3 s.", openTimeoutMilliseconds);
+			var controls = PlayReadyMediaPlayerWindowsTests.GetDescendants(Assert.IsType<WinMediaHandler>(view.Handler).MauiView).OfType<DrmTransportOverlay>().Single();
+			var firstTrack = proxy.LastRequestedAudioTrack;
+			var otherTrack = (await PlayReadyMediaPlayerWindowsTests.OpenTrackMenuAsync(controls, "AudioTracksSelectionButton")).First(i => !i.IsChecked);
+			states.Clear();
+			var position = view.Position;
+			PlayReadyMediaPlayerWindowsTests.SelectTrack(otherTrack);
+
+			await body(view, states, position);
+
+			Assert.Empty(failures.Select(f => f.ErrorMessage));
+			Assert.NotNull(proxy.LastRequestedAudioTrack);
+			Assert.NotEqual(firstTrack, proxy.LastRequestedAudioTrack);
+		});
+	}
+
+	[Fact]
+	public Task AnotherAudioTrackPlaysOnFromTheSamePosition() => RunWithAnotherAudioTrackAsync(async (view, states, position) =>
+	{
+		// Act
+		await WaitUntilOnUiAsync(() => states.Contains(MediaElementState.Playing) && view.Position > position + TimeSpan.FromSeconds(2),
+			"The protected media did not play on with the other audio track.", openTimeoutMilliseconds);
+
+		// Assert
+		Assert.Equal([MediaElementState.Buffering, MediaElementState.Playing], states);
+		Assert.InRange(view.Position, position + TimeSpan.FromSeconds(2), position + TimeSpan.FromSeconds(4));
+	});
+
+	[Fact]
+	public Task MediaThatIsPausedAndMovedWhileAnotherAudioTrackOpensIsPausedThere() => RunWithAnotherAudioTrackAsync(async (view, states, _) =>
+	{
+		// Arrange
+		var target = TimeSpan.FromSeconds(60);
+
+		// Act
+		view.Pause();
+		await view.SeekTo(target);
+		await WaitUntilOnUiAsync(() => view.CurrentState is MediaElementState.Paused && view.Position >= target - TimeSpan.FromSeconds(1),
+			"The protected media was never paused at the new position.", openTimeoutMilliseconds);
+
+		// Assert
+		Assert.DoesNotContain(MediaElementState.Playing, states);
+		Assert.InRange(view.Position, target - TimeSpan.FromSeconds(1), target + TimeSpan.FromSeconds(1));
+	});
+
 	[Fact]
 	public async Task ProtectedMediaPlaysAfterOtherProtectedMediaWasReplacedWhileItOpened()
 	{
