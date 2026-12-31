@@ -201,7 +201,7 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 			progressSlider.ValueChanged += OnProgressSliderValueChanged;
 		}
 
-		volumeMuteButton?.Click += OnMuteToggleClick;
+		volumeMuteButton?.Click += OnVolumeClick;
 		audioMuteButton?.Click += OnMuteToggleClick;
 		volumeSlider?.ValueChanged += OnVolumeSliderChanged;
 		fullWindowButton?.Click += OnFullWindowClick;
@@ -432,6 +432,9 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 		ResetAutoHide();
 	}
 
+	// WinUI opens the flyout of the button, which has the mute button and the volume slider
+	void OnVolumeClick(object sender, RoutedEventArgs e) => ResetAutoHide();
+
 	void OnMuteToggleClick(object sender, RoutedEventArgs e)
 	{
 		isMuted = !isMuted;
@@ -451,6 +454,13 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 		}
 
 		VolumeChanged?.Invoke(this, currentVolume);
+		if (isMuted && currentVolume > 0)
+		{
+			isMuted = false;
+			UpdateVolumeVisual();
+			MuteChanged?.Invoke(this, isMuted);
+		}
+
 		ResetAutoHide();
 	}
 
@@ -543,7 +553,7 @@ sealed partial class DrmTransportOverlay : MediaTransportControls
 
 		progressSlider?.ValueChanged -= OnProgressSliderValueChanged;
 
-		volumeMuteButton?.Click -= OnMuteToggleClick;
+		volumeMuteButton?.Click -= OnVolumeClick;
 
 		audioMuteButton?.Click -= OnMuteToggleClick;
 

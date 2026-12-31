@@ -6,10 +6,13 @@ using Microsoft.UI.Windowing;
 using AppBarButton = Microsoft.UI.Xaml.Controls.AppBarButton;
 using Border = Microsoft.UI.Xaml.Controls.Border;
 using DependencyObject = Microsoft.UI.Xaml.DependencyObject;
+using Flyout = Microsoft.UI.Xaml.Controls.Flyout;
+using FrameworkElement = Microsoft.UI.Xaml.FrameworkElement;
 using TextBlock = Microsoft.UI.Xaml.Controls.TextBlock;
 using ToggleMenuFlyoutItem = Microsoft.UI.Xaml.Controls.ToggleMenuFlyoutItem;
 using Visibility = Microsoft.UI.Xaml.Visibility;
 using VisualTreeHelper = Microsoft.UI.Xaml.Media.VisualTreeHelper;
+using WinSlider = Microsoft.UI.Xaml.Controls.Slider;
 
 namespace CommunityToolkit.Maui.DeviceTests;
 
@@ -65,6 +68,15 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 			await AssertionExtensions.AssertEventually(() => FindButton(controls, "PlayPauseButton") is { ActualWidth: > 0 }, 5000, 50, "The template of the controls never loaded.");
 			await body(controls);
 		});
+	}
+
+	internal static async Task<FrameworkElement> OpenVolumeFlyoutAsync(DependencyObject parent)
+	{
+		var button = Assert.IsType<AppBarButton>(FindButton(parent, "VolumeMuteButton"));
+		var flyout = Assert.IsType<Flyout>(button.Flyout);
+		WinMediaAutomation.Invoke(button);
+		await AssertionExtensions.AssertEventually(() => flyout.IsOpen, 5000, 50, "The volume button did not open its flyout.");
+		return Assert.IsType<FrameworkElement>(flyout.Content, exactMatch: false);
 	}
 
 	static async Task<List<ToggleMenuFlyoutItem>> OpenTrackMenuAsync(DrmTransportOverlay controls, string buttonName)
@@ -357,6 +369,49 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 		// Assert
 		Assert.Equal(["Commentary"], await GetCheckedTracksAsync(controls, "AudioTracksSelectionButton"));
 		Assert.Equal([1], selectedTracks);
+	});
+
+	[Fact]
+	public Task TheVolumeButtonOnlyOpensItsFlyoutInWhichTheMuteButtonMutes() => RunWithControlsAsync(700, [], [], async controls =>
+	{
+		// Arrange
+		var muteRequests = new List<bool>();
+		controls.MuteChanged += (_, isMuted) => muteRequests.Add(isMuted);
+
+		// Act
+		var flyoutContent = await OpenVolumeFlyoutAsync(controls);
+
+		// Assert
+		Assert.Empty(muteRequests);
+
+		// Act
+		WinMediaAutomation.Invoke(Assert.IsType<AppBarButton>(flyoutContent.FindName("AudioMuteButton")));
+
+		// Assert
+		await AssertionExtensions.AssertEventually(() => muteRequests.Count is 1, 5000, 50, "The mute button did not mute.");
+		Assert.Equal([true], muteRequests);
+	});
+
+	[Theory]
+	[InlineData(true, 40, new[] { false })]
+	[InlineData(true, 0, new bool[0])]
+	[InlineData(false, 40, new bool[0])]
+	public Task MovingTheVolumeSliderAboveZeroUnmutes(bool isMuted, double sliderValue, bool[] expectedMuteRequests) => RunWithControlsAsync(700, [], [], async controls =>
+	{
+		// Arrange
+		var muteRequests = new List<bool>();
+		var volumeRequests = new List<double>();
+		controls.MuteChanged += (_, isMuted) => muteRequests.Add(isMuted);
+		controls.VolumeChanged += (_, volume) => volumeRequests.Add(volume);
+		controls.UpdateIsMuted(isMuted);
+		var slider = Assert.IsType<WinSlider>((await OpenVolumeFlyoutAsync(controls)).FindName("VolumeSlider"));
+
+		// Act
+		slider.Value = sliderValue;
+
+		// Assert
+		Assert.Equal(sliderValue / 100, Assert.Single(volumeRequests), 3);
+		Assert.Equal(expectedMuteRequests, muteRequests);
 	});
 
 	[Fact]

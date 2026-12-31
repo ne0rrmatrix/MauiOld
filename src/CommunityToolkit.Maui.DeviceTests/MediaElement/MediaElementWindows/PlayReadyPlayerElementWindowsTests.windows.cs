@@ -66,7 +66,8 @@ public class PlayReadyPlayerElementWindowsTests : WinMediaTestBase
 		Assert.Equal(0, changedByUserCount);
 
 		// Act
-		WinMediaAutomation.Invoke(Assert.IsType<AppBarButton>(FindButton("VolumeMuteButton")));
+		var volumeFlyoutContent = await PlayReadyMediaPlayerWindowsTests.OpenVolumeFlyoutAsync(element);
+		WinMediaAutomation.Invoke(Assert.IsType<AppBarButton>(volumeFlyoutContent.FindName("AudioMuteButton")));
 
 		// Assert
 		await AssertionExtensions.AssertEventually(() => changedByUserCount is 1, 5000, 50, "The change of the user was not reported.");
