@@ -773,6 +773,8 @@ void PlaybackSession::HandleCdmKeyMessage(LicenseRequest& request, const BYTE* m
         }
     }
     catch (winrt::hresult_error const& e) { LogLine("[cdm] KeyMessage failed hr=" + HrText(e.code().value)); }
+    // Windows calls this: an exception that leaves it ends the app
+    catch (std::exception const&) { FailLicenseRequest(request, E_OUTOFMEMORY); }
 }
 
 struct CdmSessionCallbacks : public IMFContentDecryptionModuleSessionCallbacks
@@ -790,7 +792,11 @@ struct CdmSessionCallbacks : public IMFContentDecryptionModuleSessionCallbacks
     ULONG __stdcall Release() override { long v = --rc; if (!v) delete this; return (ULONG)v; }
     HRESULT __stdcall KeyMessage(MF_MEDIAKEYSESSION_MESSAGETYPE, const BYTE* msg, DWORD cb, LPCWSTR) override
     { request->playbackSession->HandleCdmKeyMessage(*request, msg, cb); return S_OK; }
-    HRESULT __stdcall KeyStatusChanged() override { LogLine("[cdm] key status " + request->playbackSession->ReadKeyStatuses(*request)); return S_OK; }
+    HRESULT __stdcall KeyStatusChanged() override
+    {
+        try { LogLine("[cdm] key status " + request->playbackSession->ReadKeyStatuses(*request)); return S_OK; }
+        catch (std::exception const&) { return E_OUTOFMEMORY; }
+    }
 };
 
 // ── CDM creation and the Protected Media Path host ─────────────────────────────────────────────────────────────────
@@ -1369,8 +1375,14 @@ HRESULT PlaybackSession::EnsureKey(const cenc::InitInfo& format, bool isRequired
 
     // A better quality is only tried with 8 s of video in the buffer, which must not run out meanwhile
     const auto timeout = std::chrono::seconds(isRequired ? 30 : 5);
-    DataStoreTurn dataStoreTurn(this);
+    DataStoreTurn dataStoreTurn(this, std::chrono::seconds(isRequired ? 20 : 2));
     if (StopRequested()) return S_OK;
+    if (!isRequired && !dataStoreTurn.isOwned)
+    {
+        // Other media waits for its license server. As when this one's does not answer, the better quality is tried again later.
+        LogLine("[cdm] other media is requesting a license; not waiting for it");
+        return kNoAnswerFromLicenseServer;
+    }
     const auto initData = ChooseInitData(format, m_openLicenseUrl);
 
     // The session type must match the license's persistence, which only the license server knows: Update() rejects a
@@ -1679,8 +1691,8 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
         if (SUCCEEDED(d3d->QueryInterface(iidMt, &mt)) && mt)
         { auto setProt = (int (STDMETHODCALLTYPE*)(void*, int))(*(void***)mt)[5]; setProt(mt, 1); ((::IUnknown*)mt)->Release(); } }
     UINT resetToken = 0; IMFDXGIDeviceManager* dxgiMgr = nullptr;
-    if (FAILED(hr = MFCreateDXGIDeviceManager(&resetToken, &dxgiMgr))) { LogLine("[cenc] MFCreateDXGIDeviceManager failed hr=" + HrText(hr)); d3d->Release(); return false; }
-    if (FAILED(hr = dxgiMgr->ResetDevice((::IUnknown*)d3d, resetToken))) { LogLine("[cenc] IMFDXGIDeviceManager::ResetDevice failed hr=" + HrText(hr)); dxgiMgr->Release(); d3d->Release(); return false; }
+    if (FAILED(hr = MFCreateDXGIDeviceManager(&resetToken, &dxgiMgr))) { LogLine("[cenc] MFCreateDXGIDeviceManager failed hr=" + HrText(hr)); SurfaceSessionError(hr); d3d->Release(); return false; }
+    if (FAILED(hr = dxgiMgr->ResetDevice((::IUnknown*)d3d, resetToken))) { LogLine("[cenc] IMFDXGIDeviceManager::ResetDevice failed hr=" + HrText(hr)); SurfaceSessionError(hr); dxgiMgr->Release(); d3d->Release(); return false; }
 
     // ── 3. CDM + license (to USABLE) + protection manager. ─────────────────────────────────────────────────────────
     // Media without any encryption, such as a trailer that the app opens like its movies, plays without them: the decryptor of
@@ -1768,7 +1780,7 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
         }
 
         try { pm = winrt::make_self<MediaEngineProtectionManager>(m_cdm); }
-        catch (winrt::hresult_error const& e) { LogLine("[pmp] protection manager failed hr=" + HrText(e.code().value)); ReleaseCdm(); dxgiMgr->Release(); d3d->Release(); return false; }
+        catch (winrt::hresult_error const& e) { LogLine("[pmp] protection manager failed hr=" + HrText(e.code().value)); SurfaceSessionError(e.code().value); ReleaseCdm(); dxgiMgr->Release(); d3d->Release(); return false; }
     }
 
     // ── 4. Build the custom source and wire it to the media engine through MF_MEDIA_ENGINE_EXTENSION. ─────────────
@@ -2126,6 +2138,13 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
         });
     }
 
+    // Leaves the CDM alone: the feeder can still request a license from it, and is joined when this function returns. Run releases it then.
+    const auto failBeforePlayback = [&](HRESULT error)
+    {
+        SurfaceSessionError(FAILED(error) ? error : E_FAIL);
+        dxgiMgr->Release(); d3d->Release();
+    };
+
     // The protected source exposes the CDM's trusted input so Media Foundation can obtain the per-stream Input Trust
     // Authority (decrypter + output policy) inside Windows' protected process.
     if (m_cdm)
@@ -2138,14 +2157,14 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
         if (FAILED(hr) || !trustedInput)
         {
             LogLine("[cenc] CreateTrustedInput failed hr=" + HrText(hr));
-            ReleaseCdm(); dxgiMgr->Release(); d3d->Release(); return false;
+            failBeforePlayback(hr); return false;
         }
         source->m_trustedInput.attach(trustedInput);
     }
 
     IMFMediaEngineClassFactory* factory = nullptr;
     if (FAILED(hr = CoCreateInstance(CLSID_MFMediaEngineClassFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))))
-    { LogLine("[cenc] CoCreateInstance(MFMediaEngineClassFactory) failed hr=" + HrText(hr)); ReleaseCdm(); dxgiMgr->Release(); d3d->Release(); return false; }
+    { LogLine("[cenc] CoCreateInstance(MFMediaEngineClassFactory) failed hr=" + HrText(hr)); failBeforePlayback(hr); return false; }
 
     CustomSourceEngineExtension* ext = new CustomSourceEngineExtension();
     source->QueryInterface(__uuidof(::IUnknown), (void**)&ext->m_source);   // the engine resolves SetSource to it
@@ -2172,7 +2191,7 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
     if (FAILED(hr) || !engine)
     {
         LogLine("[cenc] IMFMediaEngine CreateInstance failed hr=" + HrText(hr));
-        needKey->Release(); notify->Release(); ext->Release(); factory->Release(); ReleaseCdm(); dxgiMgr->Release(); d3d->Release(); return false;
+        needKey->Release(); notify->Release(); ext->Release(); factory->Release(); failBeforePlayback(hr); return false;
     }
 
     IMFMediaEngineProtectedContent* prot = nullptr;
@@ -2243,6 +2262,13 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
         LogLine(std::string("[cenc] playback did not start: ") +
                 (notify->error ? "media engine error code=" + std::to_string(notify->errCode) + " hr=" + HrText(notify->errHr)
                                : std::string("no metadata within 45s")));
+    }
+    // The engine can also fail while its swap chain is awaited. The managed side needs its error: it goes back to the lowest quality for
+    // some, and opens the media again for others.
+    if (!ok && !StopRequested() && !m_isFailed.load(std::memory_order_acquire))
+    {
+        const HRESULT engineError = getEngineError();
+        SurfaceSessionError(FAILED(engineError) ? engineError : FAILED(hr) ? hr : E_FAIL);
     }
 
     if (ok)
@@ -2496,7 +2522,13 @@ extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyRunEx(CtmPlayReadySes
         (*session)->SurfaceSessionError(E_INVALIDARG);
         return E_INVALIDARG;
     }
-    return (*session)->StopRequested() ? S_FALSE : (*session)->Run(baseDir, *desc, licenseCallback, licenseCtx);
+    // An exception must not leave this DLL. Run catches those of the playback itself, and this one those of what comes before it.
+    try { return (*session)->StopRequested() ? S_FALSE : (*session)->Run(baseDir, *desc, licenseCallback, licenseCtx); }
+    catch (std::exception const&)
+    {
+        (*session)->SurfaceSessionError(E_OUTOFMEMORY);
+        return E_OUTOFMEMORY;
+    }
 }
 
 extern "C" __declspec(dllexport) int __stdcall CtmPlayReadyGetSnapshot(CtmPlayReadySession* handle, CtmPlayReadySnapshot* value)
@@ -2559,7 +2591,9 @@ extern "C" __declspec(dllexport) uint64_t __stdcall CtmPlayReadySelectVideoRepre
     CtmPlayReadySession* handle, int32_t index, const CtmPlayReadyTrack* track, int32_t keepsBuffer)
 {
     SegmentTimeline segments;
-    if (!handle || index < 0 || !track || !SegmentTimeline::TryCreate(*track, segments)) return 0;
+    // An exception must not leave this DLL. The video then plays on as it is.
+    try { if (!handle || index < 0 || !track || !SegmentTimeline::TryCreate(*track, segments)) return 0; }
+    catch (std::exception const&) { return 0; }
     PlaybackSession& session = **handle;
     {
         std::lock_guard<std::mutex> lock(session.m_videoSwitchMx);
