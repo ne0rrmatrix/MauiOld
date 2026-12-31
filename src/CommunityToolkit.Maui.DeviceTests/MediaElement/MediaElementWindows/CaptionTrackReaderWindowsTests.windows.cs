@@ -157,6 +157,49 @@ public class CaptionTrackReaderWindowsTests : WinMediaTestBase
 	}
 
 	[Fact]
+	public async Task TheCaptionsOfABroadcastGoOnWithTheSegmentsThatItsServerOffersLater()
+	{
+		// Arrange: segment n starts at 4 (n - 1) s
+		var atOpening = NewPeriod("sub_$Number$.m4s", 0, 4);
+		var later = NewPeriod("sub_$Number$.m4s", 4, 8) with { StartNumber = 2 };
+		using var handler = new SegmentHandler(name => name switch
+		{
+			"init.mp4" => NewInitializationSegment(),
+			"sub_1.m4s" => NewMediaSegment(0, (4000, NewCue("First"))),
+			"sub_2.m4s" => NewMediaSegment(4000, (4000, NewCue("Second"))),
+			"sub_3.m4s" => NewMediaSegment(8000, (4000, NewCue("Third"))),
+			_ => null,
+		});
+		using var httpClient = new HttpClient(handler);
+		using var reader = new CaptionTrackReader(new DashTrack(atOpening, [atOpening]), httpClient);
+		await WaitUntilOnUiAsync(() => reader.GetText(TimeSpan.FromSeconds(4)) is "Second", "The captions never loaded.");
+
+		// Act
+		await InvokeOnMainThreadAsync(() => reader.UpdateTrack(new DashTrack(atOpening, [later])));
+
+		// Assert
+		await WaitUntilOnUiAsync(() => reader.GetText(TimeSpan.FromSeconds(8)) is "Third", "The new segment never loaded.");
+		await InvokeOnMainThreadAsync(() => Assert.Equal("Second", reader.GetText(TimeSpan.FromSeconds(7))));
+		Assert.Single(handler.RequestedNames, "sub_2.m4s");
+	}
+
+	[Fact]
+	public async Task ABroadcastThatHasNoCaptionsAtTheMomentShowsNone()
+	{
+		// Arrange
+		using var handler = new SegmentHandler(_ => null);
+		using var httpClient = new HttpClient(handler);
+		using var reader = new CaptionTrackReader(new DashTrack(NewPeriod("sub_$Number$.m4s", 0), []), httpClient);
+
+		// Act
+		var text = await InvokeOnMainThreadAsync(() => reader.GetText(TimeSpan.FromSeconds(1)));
+
+		// Assert
+		Assert.Equal(string.Empty, text);
+		Assert.Empty(handler.RequestedNames);
+	}
+
+	[Fact]
 	public async Task TheCaptionsOfEveryPeriodShowWhereItPlaysAndNotInOneWithoutCaptions()
 	{
 		// Arrange: a movie that is cut at 3 s, in the middle of its first segment, for an advertisement of 10 s

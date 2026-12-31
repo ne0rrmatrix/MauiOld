@@ -11,9 +11,12 @@ sealed partial class CaptionTrackReader(DashTrack track, HttpClient httpClient) 
 	static readonly TimeSpan retryDelay = TimeSpan.FromSeconds(2);
 
 	readonly CancellationTokenSource disposalSource = new();
-	readonly Dictionary<int, List<CaptionCue>> cuesBySegment = [];
+
+	// By the time at which the segment starts: its index changes when the server of a broadcast deletes older ones
+	readonly Dictionary<TimeSpan, List<CaptionCue>> cuesBySegmentStart = [];
 	readonly Dictionary<Uri, CaptionTrackTiming> timingsByInitUrl = [];
 
+	DashTrack track = track;
 	bool isLoading;
 	long earliestLoadTime;
 
@@ -23,12 +26,36 @@ sealed partial class CaptionTrackReader(DashTrack track, HttpClient httpClient) 
 	/// </summary>
 	public string GetText(TimeSpan position)
 	{
+		// The captions of a broadcast can have no segments at the moment
+		if (track.SegmentCount is 0)
+		{
+			return string.Empty;
+		}
+
 		var index = track.GetSegmentIndex(position);
 		LoadMissingSegment(index);
 
-		return cuesBySegment.TryGetValue(index, out var cues)
+		return cuesBySegmentStart.TryGetValue(track.SegmentStarts[index], out var cues)
 			? string.Join('\n', cues.Where(c => c.Start <= position && position < c.End).Select(c => c.Text))
 			: string.Empty;
+	}
+
+	/// <summary>Goes on with the segments that the server of a broadcast offers now.</summary>
+	public void UpdateTrack(DashTrack newestTrack)
+	{
+		if (newestTrack == track)
+		{
+			return;
+		}
+
+		track = newestTrack;
+
+		// A broadcast can go on for days
+		var oldestStart = track.SegmentStarts.FirstOrDefault();
+		foreach (var start in cuesBySegmentStart.Keys.Where(s => s < oldestStart).ToList())
+		{
+			cuesBySegmentStart.Remove(start);
+		}
 	}
 
 	public void Dispose()
@@ -44,18 +71,20 @@ sealed partial class CaptionTrackReader(DashTrack track, HttpClient httpClient) 
 			return;
 		}
 
-		if (cuesBySegment.ContainsKey(index))
+		if (IsLoaded(index))
 		{
 			index++;
 		}
 
-		if (index < track.SegmentCount && !cuesBySegment.ContainsKey(index))
+		if (index < track.SegmentCount && !IsLoaded(index))
 		{
-			LoadSegmentAsync(index, disposalSource.Token).SafeFireAndForget(static ex => Trace.WriteLine(ex));
+			LoadSegmentAsync(track, index, disposalSource.Token).SafeFireAndForget(static ex => Trace.WriteLine(ex));
 		}
 	}
 
-	async Task LoadSegmentAsync(int index, CancellationToken token)
+	bool IsLoaded(int index) => cuesBySegmentStart.ContainsKey(track.SegmentStarts[index]);
+
+	async Task LoadSegmentAsync(DashTrack track, int index, CancellationToken token)
 	{
 		isLoading = true;
 		try
@@ -68,7 +97,7 @@ sealed partial class CaptionTrackReader(DashTrack track, HttpClient httpClient) 
 			}
 
 			var cues = WebVttSegmentReader.ReadCues(await httpClient.GetByteArrayAsync(period.GetSegmentUrl(indexInPeriod), token), timing);
-			cuesBySegment[index] = cues.ConvertAll(c => c with { Start = c.Start + period.TimeOffset, End = GetEndInPeriod(c, period) });
+			cuesBySegmentStart[track.SegmentStarts[index]] = cues.ConvertAll(c => c with { Start = c.Start + period.TimeOffset, End = GetEndInPeriod(c, period) });
 		}
 		catch (OperationCanceledException) when (token.IsCancellationRequested)
 		{

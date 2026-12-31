@@ -42,6 +42,9 @@ sealed partial class BroadcastFollower(LiveDashManifest manifest) : IDisposable
 	/// <summary>Where a viewer sees the broadcast live.</summary>
 	public TimeSpan LivePosition => GetWindow(current).LivePosition;
 
+	/// <summary>How far behind the newest segments a viewer sees the broadcast live: no more than this can be buffered then.</summary>
+	public TimeSpan LiveDelay => GetWindow(current).End - LivePosition;
+
 	/// <summary>Starts to read the manifest regularly, until the broadcast is over.</summary>
 	public void Start() => UpdateManifestAsync(disposalSource.Token).SafeFireAndForget(static ex => Trace.WriteLine(ex));
 

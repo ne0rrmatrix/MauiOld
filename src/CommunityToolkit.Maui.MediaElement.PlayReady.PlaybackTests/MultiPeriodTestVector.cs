@@ -13,7 +13,24 @@ sealed record StreamQuality(string Name, int Height, int Bandwidth);
 /// <param name="AudioSegmentDuration">In samples.</param>
 sealed record PeriodSource(string Provider, Uri ManifestUrl, bool IsEncrypted, string SegmentPath, string InitName, IReadOnlyList<StreamQuality> Qualities, string AudioName, int AudioSampleRate, int AudioSegmentDuration)
 {
+	const string axinomKeyId = "4060a865-8878-4267-9cbf-91ae5bae1e72";
+
 	public string VideoCodec { get; private init; } = "avc1.640028";
+
+	/// <summary>How the manifest writes the number of a segment.</summary>
+	public string NumberFormat { get; private init; } = "$Number$";
+
+	public string VideoKeyId { get; private init; } = axinomKeyId;
+
+	public string AudioKeyId { get; private init; } = axinomKeyId;
+
+	public bool HasAudio { get; init; } = true;
+
+	/// <summary>The names of the other audio tracks, whose segments are as long as those of the first one.</summary>
+	public IReadOnlyList<string> OtherAudioNames { get; private init; } = [];
+
+	/// <summary>The name of the captions, whose segments are as long as those of the video, or <see langword="null"/> when there are none.</summary>
+	public string? CaptionName { get; private init; }
 
 	static readonly StreamQuality[] axinomQualities =
 	[
@@ -31,7 +48,19 @@ sealed record PeriodSource(string Provider, Uri ManifestUrl, bool IsEncrypted, s
 		ManifestUrl = new("https://media.axprod.net/TestVectors/H265/protected_dash_1080p_h265_singlekey/manifest.mpd"),
 		Qualities = [new("video-H265-288-400k", 288, 506_786)],
 		VideoCodec = "hvc1.1.6.L63.90",
+		VideoKeyId = "9fd385d5-f389-48b5-b7c3-b1863ee10888",
+		AudioKeyId = "9fd385d5-f389-48b5-b7c3-b1863ee10888",
 	};
+
+	/// <summary>The same as <see cref="Protected"/>, with other audio tracks and captions.</summary>
+	public static PeriodSource ProtectedWithCaptions { get; } = Protected with { OtherAudioNames = ["audio-de"], CaptionName = "subtitle-en" };
+
+	/// <summary>The two Periods of <see cref="AxinomKeyPerPeriodTestVector"/>, which have other keys. An audio segment is 0.03 s shorter than one of the video.</summary>
+	public static IReadOnlyList<PeriodSource> WithAKeyPerPeriod { get; } =
+	[
+		CreateWithKeys("4-c14f0709", "c14f0709-f2b9-4427-916b-61b52586506a", "15-2d6e9387", "2d6e9387-60ca-4145-aec2-c40837b4b026"),
+		CreateWithKeys("4-914e69f4", "914e69f4-0ab3-4534-9e9f-9853615e26f6", "15-29f05e8f", "29f05e8f-a1ae-46e4-80e9-22dcd44cd7a1"),
+	];
 
 	/// <summary>The HEVC video without encryption.</summary>
 	public static PeriodSource ClearHevc { get; } = ProtectedHevc with { ManifestUrl = new("https://media.axprod.net/TestVectors/H265/clear_dash_1080p_h265/manifest.mpd"), IsEncrypted = false };
@@ -41,6 +70,15 @@ sealed record PeriodSource(string Provider, Uri ManifestUrl, bool IsEncrypted, s
 
 	/// <summary>Another video without encryption, whose audio has another sample rate and another profile (HE-AAC).</summary>
 	public static PeriodSource ClearWithOtherAudio { get; } = new("Akamai", new("https://dash.akamaized.net/akamai/bbb_30fps/bbb_30fps.mpd"), false, "{0}/{0}_{1}", "0", [new("bbb_30fps_640x360_1000k", 360, 1_254_758)], "bbb_a64k", 48_000, 192_512);
+
+	static PeriodSource CreateWithKeys(string videoName, string videoKeyId, string audioName, string audioKeyId) =>
+		new("Axinom", new("https://media.axprod.net/TestVectors/v7-MultiDRM-MultiKey-MultiPeriod/Manifest_1080p.mpd"), true, "{0}/{1}", "init", [new(videoName, 720, 1_941_893)], audioName, 24_000, 95_232)
+		{
+			VideoCodec = "avc1.640032",
+			NumberFormat = "$Number%04d$",
+			VideoKeyId = videoKeyId,
+			AudioKeyId = audioKeyId,
+		};
 }
 
 /// <param name="From">Where it starts in <paramref name="Source"/>, in seconds.</param>
@@ -124,12 +162,24 @@ sealed partial class MultiPeriodTestVector : TestVector
 	{
 		return $"""
 			<AdaptationSet contentType="video" mimeType="video/mp4" codecs="{period.Source.VideoCodec}">
-			  {CreateProtection(period)}
+			  {CreateProtection(period, period.Source.VideoKeyId)}
 			  {string.Concat(period.Source.Qualities.Select(q => CreateRepresentation(q.Name, $"""width="{q.Height * 16 / 9}" height="{q.Height}" """, q.Bandwidth, isAudio: false)))}
 			</AdaptationSet>
-			<AdaptationSet contentType="audio" mimeType="audio/mp4" codecs="mp4a.40.2" lang="en">
-			  {CreateProtection(period)}
-			  {CreateRepresentation(period.Source.AudioName, string.Empty, 128_000, isAudio: true)}
+			{(period.Source.HasAudio ? CreateAudio(period.Source.AudioName, "en") : string.Empty)}
+			{string.Concat(period.Source.OtherAudioNames.Select(name => CreateAudio(name, name[^2..])))}
+			{(period.Source.CaptionName is string captionName ? CreateCaptions(captionName) : string.Empty)}
+			""";
+
+		string CreateAudio(string name, string language) => $"""
+			<AdaptationSet contentType="audio" mimeType="audio/mp4" codecs="mp4a.40.2" lang="{language}">
+			  {CreateProtection(period, period.Source.AudioKeyId)}
+			  {CreateRepresentation(name, string.Empty, 128_000, isAudio: true)}
+			</AdaptationSet>
+			""";
+
+		string CreateCaptions(string name) => $"""
+			<AdaptationSet contentType="text" mimeType="application/mp4" codecs="wvtt" lang="{name[^2..]}">
+			  {CreateRepresentation(name, string.Empty, 1_000, isAudio: false)}
 			</AdaptationSet>
 			""";
 
@@ -140,7 +190,7 @@ sealed partial class MultiPeriodTestVector : TestVector
 			var extension = period.Source == PeriodSource.ClearWithOtherAudio ? isAudio ? "m4a" : "m4v" : "m4s";
 			var initExtension = extension is "m4s" ? "mp4" : extension;
 			var initUrl = string.Format(CultureInfo.InvariantCulture, period.Source.SegmentPath, name, period.Source.InitName);
-			var segmentUrl = string.Format(CultureInfo.InvariantCulture, period.Source.SegmentPath, name, "$Number$");
+			var segmentUrl = string.Format(CultureInfo.InvariantCulture, period.Source.SegmentPath, name, period.Source.NumberFormat);
 			var timeline = (hasTimeline, count) switch
 			{
 				(false, _) => string.Empty,
@@ -155,8 +205,8 @@ sealed partial class MultiPeriodTestVector : TestVector
 		}
 	}
 
-	static string CreateProtection(PeriodCut period) => period.Source.IsEncrypted
-		? $"""<ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc" cenc:default_KID="{(period.Source == PeriodSource.ProtectedHevc ? "9fd385d5-f389-48b5-b7c3-b1863ee10888" : "4060a865-8878-4267-9cbf-91ae5bae1e72")}" />"""
+	static string CreateProtection(PeriodCut period, string keyId) => period.Source.IsEncrypted
+		? $"""<ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc" cenc:default_KID="{keyId}" />"""
 		: string.Empty;
 
 	[GeneratedRegex(@"^(?<period>[0-9]+)/(?<file>.+)_(?<number>[0-9]+)\.(?<extension>m4s|m4a|m4v)$")]

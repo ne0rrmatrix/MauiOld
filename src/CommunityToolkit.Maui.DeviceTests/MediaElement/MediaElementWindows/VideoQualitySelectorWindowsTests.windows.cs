@@ -76,6 +76,23 @@ public class VideoQualitySelectorWindowsTests
 		Assert.Equal(3, indexWithALargeBuffer);
 	}
 
+	[Theory]
+	[InlineData(6, 4, 1)]
+	[InlineData(6, 2, 0)]
+	[InlineData(30, 4, 0)]
+	public void ABroadcastThatPlaysCloseToLiveGetsABetterQualityWithLessBuffered(int liveDelaySeconds, int bufferedSeconds, int expectedIndex)
+	{
+		// Arrange
+		var broadcastSelector = new VideoQualitySelector([500_000, 1_000_000], TimeSpan.FromSeconds(liveDelaySeconds));
+
+		// Act
+		var hasNextIndex = broadcastSelector.TryGetNextIndex(0, 2_500_000, 1000, TimeSpan.FromSeconds(bufferedSeconds), out var nextIndex);
+
+		// Assert
+		Assert.Equal(expectedIndex is not 0, hasNextIndex);
+		Assert.Equal(expectedIndex, nextIndex);
+	}
+
 	[Fact]
 	public void AConnectionThatBecomesSlowKeepsTheQualityOnlyWhileMuchIsBuffered()
 	{

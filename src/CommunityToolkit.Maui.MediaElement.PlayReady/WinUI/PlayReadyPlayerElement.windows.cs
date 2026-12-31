@@ -478,6 +478,9 @@ sealed partial class PlayReadyPlayerElement : Grid, IDisposable
 	void ToggleZoom() =>
 		videoBox.Stretch = videoBox.Stretch is Stretch.UniformToFill ? Stretch.Uniform : Stretch.UniformToFill;
 
+	/// <summary>The caption that is shown, or empty.</summary>
+	internal string CaptionText => captionText.Text;
+
 	/// <summary>
 	/// Shows <paramref name="text"/> over the video in the user's caption style (Windows Settings, Accessibility, Captions), or no caption when it is empty.
 	/// </summary>

@@ -100,6 +100,7 @@
     <Compile Include="..\CommunityToolkit.Maui.MediaElement.PlayReady.PlaybackTests\SegmentProxy.cs" Link="MediaElement\MediaElementWindows\SegmentProxy.cs" />
     <Compile Include="..\CommunityToolkit.Maui.MediaElement.PlayReady.PlaybackTests\BroadcastTestVector.cs" Link="MediaElement\MediaElementWindows\BroadcastTestVector.cs" />
     <Compile Include="..\CommunityToolkit.Maui.MediaElement.PlayReady.PlaybackTests\MultiPeriodTestVector.cs" Link="MediaElement\MediaElementWindows\MultiPeriodTestVector.cs" />
+    <Compile Include="..\CommunityToolkit.Maui.MediaElement.PlayReady.PlaybackTests\AxinomKeyPerPeriodTestVector.cs" Link="MediaElement\MediaElementWindows\AxinomKeyPerPeriodTestVector.cs" />
   </ItemGroup>
 
   <Import Project="..\CommunityToolkit.Maui.DeviceTests.Runners\CommunityToolkit.Maui.DeviceTests.Runners.targets" />

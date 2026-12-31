@@ -4,7 +4,8 @@ namespace CommunityToolkit.Maui.PlayReady;
 /// Chooses which of a video's qualities plays next, from how fast its segments download and how much of it is buffered.
 /// </summary>
 /// <param name="bandwidths">The bits per second of each quality, in ascending order.</param>
-sealed class VideoQualitySelector(IReadOnlyList<int> bandwidths)
+/// <param name="largestBuffer">The most that can be buffered, or <see langword="null"/> when nothing limits it.</param>
+sealed class VideoQualitySelector(IReadOnlyList<int> bandwidths, TimeSpan? largestBuffer = null)
 {
 	// A quality needs less than the whole measured bandwidth: the audio shares it, a segment can be larger than the average
 	// that the manifest states, and the buffer has to grow
@@ -17,10 +18,13 @@ sealed class VideoQualitySelector(IReadOnlyList<int> bandwidths)
 	const double newestMeasurementWeight = 0.3;
 
 	// A better quality first shows after a segment of it has downloaded, and what is buffered plays until then
-	static readonly TimeSpan minimumBufferForABetterQuality = TimeSpan.FromSeconds(8);
+	static readonly TimeSpan usualBufferForABetterQuality = TimeSpan.FromSeconds(8);
 
 	// With more than this buffered, a short dip of the connection passes without being seen
 	static readonly TimeSpan bufferThatOutlastsADip = TimeSpan.FromSeconds(15);
+
+	// A broadcast that plays a few seconds behind live would stay at a low quality otherwise. Half of its buffer comes and goes with each segment.
+	readonly TimeSpan minimumBufferForABetterQuality = largestBuffer is TimeSpan buffer && buffer / 2 < usualBufferForABetterQuality ? buffer / 2 : usualBufferForABetterQuality;
 
 	readonly HashSet<int> refusedIndices = [];
 	ulong measuredBytes;

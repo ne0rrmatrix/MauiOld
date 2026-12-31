@@ -22,7 +22,6 @@ sealed partial class BroadcastTestVector : TestVector
 
 	readonly Lock startLock = new();
 	readonly IReadOnlyList<PeriodCut> parts;
-	readonly AxinomTestVector licensedVector = new();
 	readonly int secondsOfAllParts;
 
 	DateTimeOffset? start;
@@ -40,6 +39,9 @@ sealed partial class BroadcastTestVector : TestVector
 		secondsOfAllParts = this.parts.Sum(p => p.Duration);
 	}
 
+	/// <summary>Creates the stream whose license server has the keys of the broadcast, for every license request: a license can end some time after it.</summary>
+	public Func<TestVector> CreateLicensedVector { get; init; } = static () => new AxinomTestVector();
+
 	public int SecondsOnAirAtStart { get; init; } = 120;
 
 	/// <summary>How long the server keeps a segment.</summary>
@@ -56,6 +58,9 @@ sealed partial class BroadcastTestVector : TestVector
 
 	/// <summary>The HTTP status of a segment that the server does not have yet.</summary>
 	public int StatusOfLateSegment { get; init; } = 404;
+
+	/// <summary>How many requests for a segment of a better quality than the lowest are answered as if the segment were late.</summary>
+	public int LateBetterSegmentCount { get; set; }
 
 	/// <summary>How much earlier than the manifest says the server deletes each segment.</summary>
 	public int DeletedEarlySeconds { get; set; }
@@ -79,13 +84,15 @@ sealed partial class BroadcastTestVector : TestVector
 
 	public override string Name => "Axinom broadcast";
 
-	public override Uri ManifestUrl => licensedVector.ManifestUrl;
+	public override Uri ManifestUrl => CreateLicensedVector().ManifestUrl;
 
 	public override IEnumerable<Uri> UpstreamManifestUrls => parts.Select(p => p.Source.ManifestUrl).Distinct();
 
-	public override Uri LicenseServerUrl => licensedVector.LicenseServerUrl;
+	public override bool NeedsHardwareDrm => CreateLicensedVector().NeedsHardwareDrm;
 
-	public override IReadOnlyDictionary<string, string> LicenseRequestHeaders => licensedVector.LicenseRequestHeaders;
+	public override Uri LicenseServerUrl => CreateLicensedVector().LicenseServerUrl;
+
+	public override IReadOnlyDictionary<string, string> LicenseRequestHeaders => CreateLicensedVector().LicenseRequestHeaders;
 
 	public override byte[] ManifestOverride
 	{
@@ -139,9 +146,15 @@ sealed partial class BroadcastTestVector : TestVector
 			return IsManifestDown ? serverError : null;
 		}
 
-		if (FindSegment(name) is not (_, int number))
+		if (FindSegment(name) is not (string track, int number))
 		{
 			return null;
+		}
+
+		if (LateBetterSegmentCount > 0 && track.StartsWith("video", StringComparison.Ordinal) && !track.EndsWith(parts[0].Source.Qualities[0].Name, StringComparison.Ordinal))
+		{
+			LateBetterSegmentCount--;
+			return StatusOfLateSegment;
 		}
 
 		var segmentEnd = (number + 1) * SegmentSeconds;
@@ -169,8 +182,11 @@ sealed partial class BroadcastTestVector : TestVector
 
 		var partIndex = int.Parse(match.Groups["part"].Value, CultureInfo.InvariantCulture);
 		var numberInSource = int.Parse(match.Groups["number"].Value, CultureInfo.InvariantCulture);
-		return (match.Groups["track"].Value, ((GetStart(partIndex) - GetPart(partIndex).From) / SegmentSeconds) + numberInSource - 1);
+		return (GetTrack(GetPart(partIndex).Source, match.Groups["name"].Value), ((GetStart(partIndex) - GetPart(partIndex).From) / SegmentSeconds) + numberInSource - 1);
 	}
+
+	static string GetTrack(PeriodSource source, string name) =>
+		name == source.AudioName || source.OtherAudioNames.Contains(name) ? $"audio {name}" : name == source.CaptionName ? $"captions {name}" : $"video {name}";
 
 	static (int PartIndex, string File) SplitName(string name)
 	{
@@ -224,6 +240,6 @@ sealed partial class BroadcastTestVector : TestVector
 			""";
 	}
 
-	[GeneratedRegex(@"^(?<part>[0-9]+)/(?<track>audio-[a-z]+|video-[^_]+)_(?<number>[0-9]+)\.m4s$")]
+	[GeneratedRegex(@"^(?<part>[0-9]+)/(?<name>.+)[_/](?<number>[0-9]+)\.m4s$")]
 	private static partial Regex SegmentNameRegex();
 }

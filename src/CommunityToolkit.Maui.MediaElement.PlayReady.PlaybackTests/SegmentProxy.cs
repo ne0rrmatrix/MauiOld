@@ -135,7 +135,8 @@ sealed class SegmentProxy : IAsyncDisposable
 			LastRequestedAudioTrack = segment?.Track;
 		}
 
-		var track = segment is null ? null : isAudio ? "audio" : "video";
+		var isCaption = segment?.Track.StartsWith("captions", StringComparison.Ordinal) is true;
+		var track = segment is null || isCaption ? null : isAudio ? "audio" : "video";
 		var number = segment?.Number ?? -1;
 		var requestId = Interlocked.Increment(ref lastRequestId);
 

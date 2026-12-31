@@ -14,6 +14,9 @@ static class PlayReadyError
 	// MF_E_UNSUPPORTED_FORMAT: the native component cannot play what the media's initialization segment describes
 	const int mediaFormatNotSupported = unchecked((int)0xC00D3E98);
 
+	// MF_E_LICENSE_REQUIRED: the media was not encrypted when it opened, but is now
+	const int mediaBecameEncrypted = unchecked((int)0xC00D714A);
+
 	// MF_E_INVALID_FORMAT: with hardware DRM, what HEVC with 10 bits per color fails with
 	const int mediaFormatInvalid = unchecked((int)0xC00D3E8C);
 
@@ -63,6 +66,12 @@ static class PlayReadyError
 
 	/// <summary>Whether a license allows less than the video or its display has: another quality of the video can still play.</summary>
 	public static bool IsRestrictionOfALicense(int errorCode) => errorCode is resolutionNotAllowed or licenseInvalid || IsOutputProtectionError(errorCode);
+
+	/// <summary>Whether a broadcast that opened without encryption, for example in an advertisement, goes on encrypted. Windows only adds the decryption when media opens.</summary>
+	public static bool HasBroadcastBecomeEncrypted(int errorCode) => errorCode is mediaBecameEncrypted;
+
+	/// <summary>Whether the license has expired. Software DRM plays on then, hardware DRM stops.</summary>
+	public static bool IsLicenseExpired(int errorCode) => errorCode is licenseExpired or licenseExpiredDuringPlayback;
 
 	/// <summary>Gets the text for the app: why the license server refused the license, when that failed the media, or else what the error code means.</summary>
 	public static string GetMessage(int errorCode, string? licenseError) => (errorCode, licenseError) switch

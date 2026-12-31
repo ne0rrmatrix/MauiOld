@@ -1,7 +1,9 @@
 namespace CommunityToolkit.Maui.PlayReady;
 
 /// <summary>Keeps the video of a <see cref="PlayReadyNativePlayer"/> at the quality that the connection can carry.</summary>
-sealed class AdaptiveVideoQuality(IReadOnlyList<DashTrack> videoTracks)
+/// <param name="videoTracks">The qualities of the video.</param>
+/// <param name="liveDelay">How far behind the newest segments a broadcast plays, or <see langword="null"/> for other media.</param>
+sealed class AdaptiveVideoQuality(IReadOnlyList<DashTrack> videoTracks, TimeSpan? liveDelay)
 {
 	// The sizes at which services change the key or the rights of their video, in descending order
 	static readonly int[] pixelCountsOfTheTiers = [1920 * 1080, 1280 * 720, 1024 * 576];
@@ -9,7 +11,7 @@ sealed class AdaptiveVideoQuality(IReadOnlyList<DashTrack> videoTracks)
 	// The buffer plays meanwhile, and each attempt interrupts the download of the segment that comes next
 	static readonly TimeSpan pauseAfterALostSwitch = TimeSpan.FromSeconds(5);
 
-	readonly VideoQualitySelector selector = new([.. videoTracks.Select(t => t.Bandwidth)]);
+	readonly VideoQualitySelector selector = new([.. videoTracks.Select(t => t.Bandwidth)], liveDelay);
 	ulong requestSequence;
 	int requestedIndex;
 	bool doesRequestKeepBuffer;

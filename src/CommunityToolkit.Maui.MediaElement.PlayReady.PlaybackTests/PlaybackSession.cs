@@ -21,7 +21,7 @@ sealed partial class PlaybackSession : IDisposable
 		Proxy = proxy;
 		this.openRequest = openRequest;
 		this.audioTracks = audioTracks;
-		videoQuality = new AdaptiveVideoQuality(openRequest.VideoTracks);
+		videoQuality = new AdaptiveVideoQuality(openRequest.VideoTracks, broadcast?.LiveDelay);
 		Player = new PlayReadyNativePlayer(DataFolder);
 		Player.Start(openRequest with { AudioTrack = audioTracks.FirstOrDefault() });
 		Duration = duration;
@@ -54,6 +54,11 @@ sealed partial class PlaybackSession : IDisposable
 
 	/// <summary>What the server of the broadcast offers now.</summary>
 	public DashLiveWindow Window => broadcast?.Current.Live ?? throw new InvalidOperationException("The media is not a broadcast.");
+
+	/// <summary>Whether the viewer of the broadcast has waited so long that the app gets an error.</summary>
+	public bool HasWaitedTooLong => broadcast?.HasWaitedTooLong is true;
+
+	public bool HasFailed => Player.TryGetSnapshot(out var snapshot) && snapshot.State is (int)PlayReadyNativeState.Error;
 
 	public TimeSpan Position => Player.TryGetSnapshot(out var snapshot) ? TimeSpan.FromMilliseconds(snapshot.PositionMs) : TimeSpan.Zero;
 

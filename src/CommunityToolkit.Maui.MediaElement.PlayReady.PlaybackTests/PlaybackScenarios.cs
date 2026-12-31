@@ -125,6 +125,7 @@ static class PlaybackScenarios
 		new("refusedseek", "a seek right after a better quality was refused is applied, and the media plays on", SeekRightAfterABetterQualityWasRefused_PlaysOnFromThere) { Vector = new AxinomKeyPerPeriodTestVector(unrestrictedLicense, has288pVideo: true, licenseConfigurationOf720p: null, unrestrictedLicense) },
 		new("expired", "a license that has expired fails with a message that says so", ExpiredLicense_FailsWithAMessageThatSaysSo) { Vector = new MicrosoftTestVector("begindate:20170101,expiration:20170201") },
 		new("expiring", "a license that expires during playback plays on or fails with a message that says so", LicenseThatExpiresDuringPlayback_PlaysOnOrFailsWithAMessageThatSaysSo) { Vector = new MicrosoftTestVector($"expiration:{DateTime.UtcNow + timeUntilExpiration:yyyyMMddHHmmss},realtime:true,{allowUnknownOutputs}") },
+		new("hardwareexpiring", "a license for hardware DRM only that expires during playback plays on or fails with a message that says so", LicenseThatExpiresDuringPlayback_PlaysOnOrFailsWithAMessageThatSaysSo) { Vector = new AxinomKeyPerPeriodTestVector($"{hardwareLicense},expiration:{DateTime.UtcNow + timeUntilExpiration:yyyyMMddHHmmss},realtime:true", has288pVideo: true, licenseConfigurationOf720p: null, licenseConfigurationOfAudio: null, needsHardwareDrm: true) },
 		new("revoked", "a license server that refuses a revoked device fails the media with the server's reason", session => RefusedLicense_FailsWithTheReasonOfTheServer(session, "Device Certificate Revoked. (0x8004c065)")) { Vector = new MicrosoftTestVector("revoked:true") },
 		new("hardware", "video whose license is for hardware DRM only (SL3000) plays 8 s", ProtectedMedia_GetsALicenseAndPlays) { Vector = CreateHardwareDrmVideo(has288pVideo: true) },
 		new("hardwarequality", "video for hardware DRM only becomes sharper, with another key, without standing still", FastConnection_PlaysABetterQuality) { Vector = CreateHardwareDrmVideo(has288pVideo: true) },
@@ -139,6 +140,17 @@ static class PlaybackScenarios
 		new("livetimeline", "a broadcast whose manifest lists the segments plays 40 s without standing still", Broadcast_PlaysOnAsLateAsItOpened) { Vector = new BroadcastTestVector { HasTimeline = true } },
 		new("liveend", "a broadcast that ends plays to its last segment, and the media ends", BroadcastThatEnds_PlaysToItsLastSegment) { Vector = new BroadcastTestVector() },
 		new("livedashif", "a public broadcast plays 40 s without standing still", Broadcast_PlaysOnAsLateAsItOpened) { Vector = new EzdrmTestVector(isLive: true) },
+		new("liveads", "a broadcast goes on into an advertisement that is not encrypted and back without standing still", Broadcast_PlaysOnAsLateAsItOpened) { Vector = new BroadcastTestVector(new PeriodCut(PeriodSource.Protected, 0, 40), new PeriodCut(PeriodSource.Clear, 100, 12)) { SecondsOnAirAtStart = 38 } },
+		new("livekeys", "a broadcast whose keys change plays on without standing still", Broadcast_PlaysOnAsLateAsItOpened) { Vector = new BroadcastTestVector([.. PeriodSource.WithAKeyPerPeriod.Select(source => new PeriodCut(source, 0, 40))]) { SecondsOnAirAtStart = 38, HasTimeline = true, CreateLicensedVector = static () => new AxinomKeyPerPeriodTestVector(unrestrictedLicense, has288pVideo: false, unrestrictedLicense, unrestrictedLicense) } },
+		new("livelate", "a broadcast whose server has each segment 3 s late, and says until then that it does not exist, plays on without standing still", Broadcast_PlaysOnAsLateAsItOpened) { Vector = new BroadcastTestVector { LateSeconds = 3 } },
+		new("liveearly", "a broadcast whose server has each segment 3 s late, and says until then that it is too early, plays on without standing still", Broadcast_PlaysOnAsLateAsItOpened) { Vector = new BroadcastTestVector { LateSeconds = 3, StatusOfLateSegment = 425 } },
+		new("livelatequality", "a broadcast whose better video is late when the player first switches to it becomes 1080p later", Broadcast_PlaysOnAsLateAsItOpened) { Vector = new BroadcastTestVector { LateBetterSegmentCount = 1 } },
+		new("liveslow", "when the connection becomes slow, a broadcast plays on in a lower quality without standing still, and in the best one when it is fast again", BroadcastOnASlowConnection_PlaysOnInALowerQuality) { Vector = new BroadcastTestVector(), OpensBestQuality = true },
+		new("livestall", "a broadcast waits for a network that is down longer than the buffer lasts, and plays on from there", BroadcastWithoutANetwork_PlaysOnFromThere) { Vector = new BroadcastTestVector() },
+		new("livegap", "a broadcast plays on after the deleted part when the network was down until the server had deleted the next segments", BroadcastWithoutANetworkForLong_PlaysOnAfterTheDeletedPart) { Vector = new BroadcastTestVector { WindowSeconds = 24 } },
+		new("livedeleted", "a seek to a segment that the server deleted earlier than its manifest says plays on live", SeekToASegmentThatWasDeletedEarly_PlaysOnLive) { Vector = new BroadcastTestVector { DeletedEarlySeconds = 40 } },
+		new("livemanifest", "a broadcast waits for a manifest that cannot be updated for a while, and plays on from there", BroadcastWithoutAManifest_PlaysOnFromThere) { Vector = new BroadcastTestVector { HasTimeline = true } },
+		new("livesilent", "a broadcast whose server has no new segments, although its manifest says so, is given up after a minute", BroadcastWithoutNewSegments_IsGivenUp) { Vector = new BroadcastTestVector() },
 	];
 
 	// A viewer who joins a broadcast sees it a few seconds late, and stays as late: neither the position nor the server gets away from the other
@@ -183,6 +195,100 @@ static class PlaybackScenarios
 		{
 			PlaybackSession.AssertTrue(session.GetHighestFetchedNumber(track) == lastNumber, $"the last {track} segment was {session.GetHighestFetchedNumber(track)} instead of {lastNumber}");
 		}
+	}
+
+	static async Task BroadcastOnASlowConnection_PlaysOnInALowerQuality(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+
+		// Act & Assert
+		session.Proxy.BitsPerSecond = 1_500_000;
+		await session.PlayUntilDecodedHeightAsync(height => height is > 0 and <= 288, TimeSpan.FromSeconds(40), "the video never became smaller");
+
+		// Act & Assert
+		session.Proxy.BitsPerSecond = null;
+		await session.PlayUntilDecodedHeightAsync(height => height is 1080, TimeSpan.FromSeconds(40), "the video never became 1080p again");
+	}
+
+	static Task BroadcastWithoutANetwork_PlaysOnFromThere(PlaybackSession session) =>
+		BroadcastThatStandsStill_PlaysOnFromThere(session, isDown => session.Proxy.Fault = isDown ? NetworkFault.ConnectionLost : null);
+
+	static Task BroadcastWithoutAManifest_PlaysOnFromThere(PlaybackSession session) =>
+		BroadcastThatStandsStill_PlaysOnFromThere(session, isDown => ((BroadcastTestVector)session.Proxy.Vector).IsManifestDown = isDown);
+
+	static async Task BroadcastThatStandsStill_PlaysOnFromThere(PlaybackSession session, Action<bool> setIsDown)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+		await Task.Delay(TimeSpan.FromSeconds(3));
+
+		// Act
+		setIsDown(true);
+		await session.WaitUntilAsync(s => s.State is (int)PlayReadyNativeState.Buffering, TimeSpan.FromSeconds(40), "it never stood still");
+		var position = session.Position;
+		await Task.Delay(TimeSpan.FromSeconds(5));
+		setIsDown(false);
+
+		// Assert
+		await session.WaitUntilAsync(s => s.PositionMs > position.TotalMilliseconds + 500, TimeSpan.FromSeconds(20), "it did not play on");
+		PlaybackSession.AssertTrue(session.Position < position + TimeSpan.FromSeconds(2), $"it played on at {session.Position} instead of {position}");
+		await session.PlaySmoothlyToAsync((long)position.TotalMilliseconds + 12_000, TimeSpan.FromSeconds(20), "it did not play on smoothly");
+		session.AssertNoSegmentIsMissing();
+	}
+
+	static async Task BroadcastWithoutANetworkForLong_PlaysOnAfterTheDeletedPart(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+
+		// Act
+		session.Proxy.Fault = NetworkFault.ConnectionLost;
+		await session.WaitUntilAsync(s => s.State is (int)PlayReadyNativeState.Buffering, TimeSpan.FromSeconds(40), "it never stood still");
+		var position = session.Position;
+		await Task.Delay(TimeSpan.FromSeconds(22));
+		session.Proxy.Fault = null;
+
+		// Assert: where it was live while the network was still down
+		await PlayOnAsync(session, position, longestDistanceToLive: TimeSpan.FromSeconds(24));
+	}
+
+	static async Task SeekToASegmentThatWasDeletedEarly_PlaysOnLive(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+		var position = session.Position;
+
+		// Act
+		session.Player.Seek(session.Window.Start + TimeSpan.FromSeconds(BroadcastTestVector.SegmentSeconds));
+
+		// Assert
+		await PlayOnAsync(session, position, longestDistanceToLive: TimeSpan.FromSeconds(8));
+	}
+
+	static async Task PlayOnAsync(PlaybackSession session, TimeSpan positionBefore, TimeSpan longestDistanceToLive)
+	{
+		await session.WaitUntilAsync(s => s.State is (int)PlayReadyNativeState.Playing && s.PositionMs > positionBefore.TotalMilliseconds + 3_000 && Math.Abs(s.PositionMs - session.Window.LivePosition.TotalMilliseconds) < longestDistanceToLive.TotalMilliseconds,
+			TimeSpan.FromSeconds(30), $"it did not play on within {longestDistanceToLive.TotalSeconds} s of live");
+		Console.WriteLine($"  it plays at {session.Position}; {session.Window}");
+		await session.PlaySmoothlyToAsync((long)session.Position.TotalMilliseconds + 8_000, TimeSpan.FromSeconds(15), "it did not play on smoothly");
+	}
+
+	static async Task BroadcastWithoutNewSegments_IsGivenUp(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+
+		// Act
+		((BroadcastTestVector)session.Proxy.Vector).LateSeconds = 3600;
+		await session.WaitUntilAsync(s => s.State is (int)PlayReadyNativeState.Buffering, TimeSpan.FromSeconds(40), "it never stood still");
+		var clock = Stopwatch.StartNew();
+		await session.WaitUntilOrTimeoutAsync(() => session.HasWaitedTooLong || session.HasFailed, TimeSpan.FromSeconds(90));
+
+		// Assert
+		session.PrintState();
+		PlaybackSession.AssertTrue(session.HasWaitedTooLong, "the viewer still waits");
+		PlaybackSession.AssertTrue(clock.Elapsed > TimeSpan.FromSeconds(50), $"it was given up after {clock.Elapsed.TotalSeconds:F0} s");
 	}
 
 	static AxinomKeyPerPeriodTestVector CreateHardwareDrmVideo(bool has288pVideo) =>

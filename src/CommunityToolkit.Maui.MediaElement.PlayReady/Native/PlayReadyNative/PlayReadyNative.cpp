@@ -1469,12 +1469,13 @@ struct FetchedTrack
 };
 
 // NoConnection: no answer, or one that says that the server is busy or out of order (also when it was cancelled). Failed: the server
-// answered that it does not have the file.
-enum class FetchResult { Fetched, NoConnection, Failed, Unsupported, NoLicense };
+// answered that it does not have the file. NeedsDecryption: the media was not encrypted when it opened, and only opening it again helps.
+enum class FetchResult { Fetched, NoConnection, Failed, Unsupported, NoLicense, NeedsDecryption };
 
 static HRESULT ErrorOf(const FetchedTrack& track, FetchResult result)
 {
     if (FAILED(track.licenseError)) return track.licenseError;
+    if (result == FetchResult::NeedsDecryption) return MF_E_LICENSE_REQUIRED;
     return result == FetchResult::Unsupported ? MF_E_UNSUPPORTED_FORMAT : MF_E_NET_READ;
 }
 
@@ -1620,7 +1621,7 @@ FetchResult PlaybackSession::EnsureKeysOf(FetchedTrack& track, const std::vector
         {
             // Every Period of other media is known when it opens, but not of a broadcast
             LogLine("[cdm] the media was not encrypted when it opened, and Windows cannot add the decryption later");
-            return FetchResult::Unsupported;
+            return FetchResult::NeedsDecryption;
         }
         track.licenseError = EnsureKey(*ensuredFormat, areRequired);
         if (track.licenseError == kNoAnswerFromLicenseServer) return FetchResult::NoConnection;
@@ -1952,6 +1953,7 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
             uint64_t failingSinceMs = 0;
             const FetchedTrack* failingTrack = nullptr;
             int failingSegment = 0;
+            uint64_t failingSeek = 0;
             bool isNextSegmentDeleted = false;
             // Fetches a segment and the licenses for it. While the network is down, what is buffered plays, and then the media waits.
             auto fetchForPlayback = [&](FetchedTrack& track, int segment, const std::function<bool()>& cancel, std::vector<cenc::Sample>& samples)
@@ -1968,13 +1970,17 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
             };
             // A segment of a broadcast that cannot be fetched now: the newest one can come late, and an old one can be deleted earlier than
             // the manifest says. Returns whether the loop goes on, instead of failing the session.
-            const auto canGoOnWithout = [&](FetchedTrack& track, int segment, FetchResult result) -> bool
+            const auto canGoOnWithout = [&](FetchedTrack& track, int segment, FetchResult result, bool isSeeking) -> bool
             {
                 constexpr uint64_t kLatestMs = 6'000;
                 if (!m_isLive || (result != FetchResult::Failed && result != FetchResult::NoConnection)) return false;
-                if (failingTrack != &track || failingSegment != segment) failingSinceMs = AwakeMs();
+                // A seek into a part that is deleted moves on with the oldest segment of the list, which can be missing as well
+                const uint64_t seek = isSeeking ? servingSeek : 0;
+                const bool isSameFailure = failingTrack == &track && failingSeek == seek && (isSeeking || failingSegment == segment);
+                if (!isSameFailure) failingSinceMs = AwakeMs();
                 failingTrack = &track;
                 failingSegment = segment;
+                failingSeek = seek;
                 const bool isTooLate = track.isSegmentMissing && AwakeMs() - failingSinceMs >= kLatestMs;
                 if (isTooLate && AcceptMissingEstimatedSegment(track, segment, result) == FetchResult::Fetched) return true;
                 isNextSegmentDeleted = isTooLate && segment + 1 < track.segments.End();
@@ -2117,6 +2123,12 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
                     m_wasVideoSwitchLost.store(wasLost, std::memory_order_release);
                     m_videoSwitchAppliedSeq.store(requestedSwitch, std::memory_order_release);
                 };
+                // Whether the representation can still be played later. The newest segment of a broadcast can come late: "not found" says nothing
+                // about the next ones then.
+                const auto canSwitchLater = [&](FetchResult result)
+                {
+                    return result == FetchResult::NoConnection || (m_isLive && result == FetchResult::Failed);
+                };
                 const bool hasMoreVideo = nextVideo < video.segments.End();
                 if (!seeking && hasMoreVideo && requestedSwitch > seenSwitch)
                 {
@@ -2163,7 +2175,8 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
                                 (isSwitchTooLate() ? "its init segment came too late" :
                                  !hasSameSegments ? "it has other segments" :
                                  hasSwitchSegment ? "its init segment cannot be used" : "its list of segments is too old"));
-                        acknowledgeSwitch(formatResult == FetchResult::NoConnection);
+                        // A broadcast that becomes encrypted opens again, and can play the representation then
+                        acknowledgeSwitch(canSwitchLater(formatResult) || (m_isLive && !isDecryptable()));
                     }
                 }
                 // A newer seek can cancel the audio after its video was appended: only the audio is then still to be fetched
@@ -2201,7 +2214,7 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
                                     (result == FetchResult::Fetched ? " does not start with a keyframe" :
                                      result == FetchResult::NoLicense ? " has a key whose license was refused" :
                                      isSwitchTooLate() ? " came too late" : " cannot be used"));
-                            acknowledgeSwitch(result == FetchResult::NoConnection);
+                            acknowledgeSwitch(canSwitchLater(result));
                             continue;
                         }
                         const bool replacesBuffer = switchSegment < nextVideo;
@@ -2227,7 +2240,7 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
                         if (hasNewerSeek()) continue;
                         if (result != FetchResult::Fetched)
                         {
-                            if (canGoOnWithout(video, nextVideo, result)) continue;
+                            if (canGoOnWithout(video, nextVideo, result, seeking)) continue;
                             // Not when it was cancelled for a smaller representation, which the loop top now fetches instead
                             hasFailed = failAfterTheBuffer(video, result, seeking, cancelVideoFetch);
                             continue;
@@ -2249,7 +2262,7 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
                         nextAudio++;
                     }
                     else if (cancelFetch()) break;
-                    else if (canGoOnWithout(audio, nextAudio, audioResult)) isAudioLate = true;
+                    else if (canGoOnWithout(audio, nextAudio, audioResult, seeking)) isAudioLate = true;
                     else if (audioResult == FetchResult::Failed)
                     {
                         // The server does not have the rest of the audio: end the audio stream cleanly so the

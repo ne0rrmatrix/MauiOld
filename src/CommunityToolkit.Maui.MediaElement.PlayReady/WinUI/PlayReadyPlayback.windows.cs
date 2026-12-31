@@ -10,7 +10,7 @@ sealed partial class PlayReadyPlayback : IDisposable
 {
 	readonly PlayReadyOpenRequest openRequest;
 	readonly IReadOnlyList<DashTrack> openAudioTracks;
-	readonly IReadOnlyList<DashTrack> captionTracks;
+	readonly IReadOnlyList<DashTrack> openCaptionTracks;
 
 	// Null for media that is complete
 	readonly BroadcastFollower? broadcast;
@@ -24,6 +24,7 @@ sealed partial class PlayReadyPlayback : IDisposable
 	PlayReadyNativePlayer nativePlayer = new();
 	CaptionTrackReader? captionTrackReader;
 
+	int captionTrackIndex;
 	int audioTrackIndex;
 
 	// Where playback continues after the media was opened again, until the new native session can seek there
@@ -52,6 +53,8 @@ sealed partial class PlayReadyPlayback : IDisposable
 
 	IReadOnlyList<DashTrack> AudioTracks => broadcast?.Current.AudioTracks ?? openAudioTracks;
 
+	IReadOnlyList<DashTrack> CaptionTracks => broadcast?.Current.CaptionTracks ?? openCaptionTracks;
+
 	bool IsSeekPending => appliedSeekSequence < requestedSeekSequence;
 
 	// Where the media is, or where the seek that is still pending takes it
@@ -64,11 +67,11 @@ sealed partial class PlayReadyPlayback : IDisposable
 	public PlayReadyPlayback(PlayReadyOpenRequest request, IReadOnlyList<DashTrack> audioTracks, IReadOnlyList<DashTrack> captionTracks, BroadcastFollower? broadcast, PlayReadyPlayerElement element, DrmTransportOverlay transportControls)
 	{
 		openRequest = request;
-		videoQuality = new AdaptiveVideoQuality(request.VideoTracks);
+		videoQuality = new AdaptiveVideoQuality(request.VideoTracks, broadcast?.LiveDelay);
 		lastPosition = request.StartPosition;
 		openAudioTracks = audioTracks;
 		this.broadcast = broadcast;
-		this.captionTracks = captionTracks;
+		openCaptionTracks = captionTracks;
 		this.element = element;
 		this.transportControls = transportControls;
 
@@ -196,8 +199,15 @@ sealed partial class PlayReadyPlayback : IDisposable
 		}
 
 		captionTrackReader?.Dispose();
-		captionTrackReader = index is int selectedIndex ? new CaptionTrackReader(captionTracks[selectedIndex], captionHttpClient) : null;
-		element.ShowCaption(captionTrackReader?.GetText(lastPosition) ?? string.Empty);
+		captionTrackIndex = index ?? 0;
+		captionTrackReader = index is null ? null : new CaptionTrackReader(CaptionTracks[captionTrackIndex], captionHttpClient);
+		ShowCaption(lastPosition);
+	}
+
+	void ShowCaption(TimeSpan position)
+	{
+		captionTrackReader?.UpdateTrack(CaptionTracks[captionTrackIndex]);
+		element.ShowCaption(captionTrackReader?.GetText(position) ?? string.Empty);
 	}
 
 	// A native session keeps the audio track it was opened with
@@ -307,6 +317,11 @@ sealed partial class PlayReadyPlayback : IDisposable
 		return duration > TimeSpan.Zero && position > duration ? duration : position;
 	}
 
+	// A broadcast can last longer than its license. One that has expired before the media plays would only be given again.
+	bool CanBroadcastGoOnAfter(int errorCode) =>
+		PlayReadyError.HasBroadcastBecomeEncrypted(errorCode)
+		|| (PlayReadyError.IsLicenseExpired(errorCode) && !isReopening && lastState is not (PlayReadyNativeState.Idle or PlayReadyNativeState.Loading));
+
 	/// <summary>Keeps the native player up to date with the broadcast; returns whether it still plays.</summary>
 	bool TryFollow(BroadcastFollower broadcast)
 	{
@@ -373,6 +388,12 @@ sealed partial class PlayReadyPlayback : IDisposable
 			return;
 		}
 
+		if (broadcast is not null && (PlayReadyNativeState)snapshot.State is PlayReadyNativeState.Error && CanBroadcastGoOnAfter(snapshot.ErrorHr))
+		{
+			Reopen();
+			return;
+		}
+
 		videoQuality.Update(nativePlayer);
 		if (broadcast is not null && (PlayReadyNativeState)snapshot.State is not PlayReadyNativeState.Error && !TryFollow(broadcast))
 		{
@@ -407,7 +428,7 @@ sealed partial class PlayReadyPlayback : IDisposable
 			return;
 		}
 
-		element.ShowCaption(captionTrackReader?.GetText(position) ?? string.Empty);
+		ShowCaption(position);
 
 		var state = (PlayReadyNativeState)snapshot.State;
 		if (isStopped && state is PlayReadyNativeState.Paused)

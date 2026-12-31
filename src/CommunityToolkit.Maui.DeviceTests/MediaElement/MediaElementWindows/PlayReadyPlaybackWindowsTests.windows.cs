@@ -404,9 +404,6 @@ public class PlayReadyPlaybackWindowsTests : WinMediaTestBase
 		view.MediaOpened += (_, _) => openedCount++;
 		view.MediaEnded += (_, _) => endedCount++;
 
-		// The positions count from the oldest point that the server offered at the opening
-		TimeSpan GetPositionOnAir() => TimeSpan.FromSeconds(broadcast.SecondsOnAir - broadcast.SecondsOnAirAtStart + broadcast.WindowSeconds);
-
 		Task PlayFromAsync(TimeSpan position, string failureMessage) =>
 			WaitUntilOnUiAsync(() => (view.CurrentState is MediaElementState.Playing && view.Position > position) || failures.Any(), failureMessage, openTimeoutMilliseconds);
 
@@ -420,7 +417,7 @@ public class PlayReadyPlaybackWindowsTests : WinMediaTestBase
 			Assert.Empty(failures.Select(f => f.ErrorMessage));
 			Assert.Equal(1, openedCount);
 			Assert.Equal(TimeSpan.Zero, view.Duration);
-			Assert.InRange(view.Position, TimeSpan.FromSeconds(25), GetPositionOnAir());
+			Assert.InRange(view.Position, TimeSpan.FromSeconds(25), GetPositionOnAir(broadcast));
 
 			// Act
 			await view.SeekTo(TimeSpan.Zero);
@@ -428,7 +425,7 @@ public class PlayReadyPlaybackWindowsTests : WinMediaTestBase
 			await PlayFromAsync(oldestPosition + TimeSpan.FromSeconds(1), "The broadcast did not play on from its oldest point.");
 
 			// Assert
-			Assert.InRange(oldestPosition, GetPositionOnAir() - TimeSpan.FromSeconds(broadcast.WindowSeconds + 12), GetPositionOnAir() - TimeSpan.FromSeconds(broadcast.WindowSeconds - 8));
+			Assert.InRange(oldestPosition, GetPositionOnAir(broadcast) - TimeSpan.FromSeconds(broadcast.WindowSeconds + 12), GetPositionOnAir(broadcast) - TimeSpan.FromSeconds(broadcast.WindowSeconds - 8));
 
 			// Act
 			await view.SeekTo(TimeSpan.FromHours(1));
@@ -436,7 +433,7 @@ public class PlayReadyPlaybackWindowsTests : WinMediaTestBase
 			await PlayFromAsync(livePosition + TimeSpan.FromSeconds(1), "The broadcast did not play on from live.");
 
 			// Assert
-			Assert.InRange(livePosition, GetPositionOnAir() - TimeSpan.FromSeconds(24), GetPositionOnAir());
+			Assert.InRange(livePosition, GetPositionOnAir(broadcast) - TimeSpan.FromSeconds(24), GetPositionOnAir(broadcast));
 
 			// Act
 			var end = TimeSpan.FromSeconds(broadcast.End() - broadcast.SecondsOnAirAtStart + broadcast.WindowSeconds);
@@ -454,6 +451,164 @@ public class PlayReadyPlaybackWindowsTests : WinMediaTestBase
 			// Assert
 			Assert.Empty(failures.Select(f => f.ErrorMessage));
 			Assert.Equal((1, 1), (openedCount, endedCount));
+		});
+	}
+
+	async Task RunWithABroadcastAsync(BroadcastTestVector broadcast, Func<MediaElement, SegmentProxy, List<MediaElementState>, Task> body, bool isLicenseServerBehindProxy = false)
+	{
+		await using var proxy = new SegmentProxy(broadcast);
+		var source = NewTestSource();
+		source.Uri = new Uri(proxy.BaseUrl + "manifest.mpd");
+		if (isLicenseServerBehindProxy)
+		{
+			source.DrmConfiguration = new DrmConfiguration { Scheme = DrmScheme.PlayReady, LicenseServerUrl = proxy.LicenseServerUrl };
+		}
+
+		var view = NewMediaElement(view =>
+		{
+			view.ShouldAutoPlay = true;
+			view.ShouldMute = true;
+			view.ShouldShowPlaybackControls = true;
+		});
+		var failures = RecordFailures(view);
+		var openedCount = 0;
+		var states = new List<MediaElementState>();
+		view.MediaOpened += (_, _) => openedCount++;
+		view.StateChanged += (_, e) => states.Add(e.NewState);
+
+		await RunInThePageAsync(view, async () =>
+		{
+			view.Source = source;
+			await WaitUntilOnUiAsync(() => view.CurrentState is MediaElementState.Playing || failures.Any(), "The broadcast never played.", openTimeoutMilliseconds);
+			Skip.If(broadcast.NeedsHardwareDrm && failures.Any(f => f.ErrorMessage.Contains("this PC does not support", StringComparison.Ordinal)), "This PC has no hardware DRM.");
+			await body(view, proxy, states);
+
+			Assert.Empty(failures.Select(f => f.ErrorMessage));
+			Assert.Equal(1, openedCount);
+		});
+	}
+
+	// The positions count from the oldest point that the server offered at the opening
+	static TimeSpan GetPositionOnAir(BroadcastTestVector broadcast) =>
+		TimeSpan.FromSeconds(broadcast.SecondsOnAir - broadcast.SecondsOnAirAtStart + broadcast.WindowSeconds);
+
+	[Fact]
+	public async Task ABroadcastThatWasPausedForLongerThanItsServerKeepsItPlaysOnLive()
+	{
+		// Arrange
+		var broadcast = new BroadcastTestVector { WindowSeconds = 16 };
+		await RunWithABroadcastAsync(broadcast, async (view, _, _) =>
+		{
+			// Act: about 40 s are buffered during the pause
+			view.Pause();
+			var pausedPosition = view.Position;
+			await Task.Delay(TimeSpan.FromSeconds(70));
+
+			// Assert
+			Assert.Equal(MediaElementState.Paused, view.CurrentState);
+			Assert.InRange(view.Position, pausedPosition, pausedPosition + TimeSpan.FromSeconds(1));
+
+			// Act
+			view.Play();
+			var livePosition = view.Position;
+			await WaitUntilOnUiAsync(() => view.CurrentState is MediaElementState.Playing && view.Position > livePosition + TimeSpan.FromSeconds(2) && view.Position > pausedPosition + TimeSpan.FromSeconds(40),
+				"The broadcast did not play on live.", openTimeoutMilliseconds);
+
+			// Assert
+			Assert.InRange(view.Position, GetPositionOnAir(broadcast) - TimeSpan.FromSeconds(24), GetPositionOnAir(broadcast));
+		});
+	}
+
+	[Fact]
+	public async Task ABroadcastThatOpensInAnAdvertisementWithoutEncryptionPlaysOnInTheProgram()
+	{
+		// Arrange
+		const int advertisementSeconds = 60;
+		var broadcast = new BroadcastTestVector(new PeriodCut(PeriodSource.Clear, 100, advertisementSeconds), new PeriodCut(PeriodSource.Protected, 0, 120)) { SecondsOnAirAtStart = 58, WindowSeconds = 40 };
+		var programPosition = TimeSpan.FromSeconds(advertisementSeconds - (broadcast.SecondsOnAirAtStart / BroadcastTestVector.SegmentSeconds * BroadcastTestVector.SegmentSeconds) + broadcast.WindowSeconds);
+		await RunWithABroadcastAsync(broadcast, async (view, _, states) =>
+		{
+			var openPosition = view.Position;
+			states.Clear();
+
+			// Act
+			await WaitUntilOnUiAsync(() => view.CurrentState is MediaElementState.Playing && view.Position > programPosition + TimeSpan.FromSeconds(5), "The program after the advertisement never played.", openTimeoutMilliseconds);
+
+			// Assert
+			Assert.True(openPosition < programPosition, $"It opened at {openPosition}, in the program, which starts at {programPosition}.");
+			Assert.Equal([MediaElementState.Buffering, MediaElementState.Playing], states);
+			Assert.InRange(view.Position, programPosition + TimeSpan.FromSeconds(5), programPosition + TimeSpan.FromSeconds(7));
+		});
+	}
+
+	[Theory]
+	[InlineData(150)]
+	[InlineData(3000)]
+	public async Task ABroadcastPlaysOnAfterItsLicenseHasExpired(int securityLevel)
+	{
+		// Arrange
+		var licenseDuration = TimeSpan.FromSeconds(25);
+		TestVector CreateLicensedVector()
+		{
+			var license = $"persist:false,sl:{securityLevel},playenablers:(786627D8-C2A6-44BE-8F88-08AE255B01A7),expiration:{DateTime.UtcNow + licenseDuration:yyyyMMddHHmmss},realtime:true";
+			return new AxinomKeyPerPeriodTestVector(license, has288pVideo: false, license, licenseConfigurationOfAudio: null, needsHardwareDrm: securityLevel is 3000);
+		}
+
+		// One key all the time: a new one would get a new license anyway
+		var broadcast = new BroadcastTestVector(new PeriodCut(PeriodSource.WithAKeyPerPeriod[0] with { HasAudio = false }, 0, 240)) { CreateLicensedVector = CreateLicensedVector };
+		await RunWithABroadcastAsync(broadcast, async (view, _, _) =>
+		{
+			var openPosition = view.Position;
+			var target = openPosition + licenseDuration + TimeSpan.FromSeconds(15);
+
+			// Act
+			await WaitUntilOnUiAsync(() => (view.CurrentState is MediaElementState.Playing && view.Position > target) || view.CurrentState is MediaElementState.Failed, "The broadcast did not play on.", openTimeoutMilliseconds * 2);
+
+			// Assert
+			Assert.InRange(view.Position, target, target + TimeSpan.FromSeconds(2));
+		}, isLicenseServerBehindProxy: true);
+	}
+
+	[Fact]
+	public async Task TheCaptionsOfABroadcastGoOnAlsoWithAnotherAudioTrack()
+	{
+		// Arrange: there are captions in nearly all of this part, and it is repeated
+		const int partSeconds = 40;
+		var broadcast = new BroadcastTestVector(new PeriodCut(PeriodSource.ProtectedWithCaptions, 192, partSeconds)) { WindowSeconds = partSeconds };
+		await RunWithABroadcastAsync(broadcast, async (view, proxy, states) =>
+		{
+			var player = Assert.IsType<WinMediaHandler>(view.Handler).MauiView;
+			var controls = PlayReadyMediaPlayerWindowsTests.GetDescendants(player).OfType<DrmTransportOverlay>().Single();
+			var element = PlayReadyMediaPlayerWindowsTests.GetDescendants(player).OfType<PlayReadyPlayerElement>().Single();
+			var positionsWithACaption = new List<TimeSpan>();
+			element.PositionChanged += (_, _) =>
+			{
+				if (element.CaptionText.Length > 0)
+				{
+					positionsWithACaption.Add(element.Position);
+				}
+			};
+
+			// Act
+			PlayReadyMediaPlayerWindowsTests.SelectTrack((await PlayReadyMediaPlayerWindowsTests.OpenTrackMenuAsync(controls, "CCSelectionButton")).Single());
+			var firstAudioTrack = proxy.LastRequestedAudioTrack;
+			var otherAudioTrack = (await PlayReadyMediaPlayerWindowsTests.OpenTrackMenuAsync(controls, "AudioTracksSelectionButton")).Single(i => !i.IsChecked);
+			states.Clear();
+			var position = view.Position;
+			PlayReadyMediaPlayerWindowsTests.SelectTrack(otherAudioTrack);
+			await WaitUntilOnUiAsync(() => states.Contains(MediaElementState.Playing) && view.Position > position + TimeSpan.FromSeconds(1), "The broadcast did not play on with the other audio track.", openTimeoutMilliseconds);
+
+			// Assert
+			Assert.Equal([MediaElementState.Buffering, MediaElementState.Playing], states);
+			Assert.InRange(view.Position, position + TimeSpan.FromSeconds(1), position + TimeSpan.FromSeconds(4));
+			Assert.NotEqual(firstAudioTrack, proxy.LastRequestedAudioTrack);
+
+			// Act: past everything that the manifest had at the opening
+			await WaitUntilOnUiAsync(() => view.Position > TimeSpan.FromSeconds(partSeconds + 16), "The broadcast did not play on.", openTimeoutMilliseconds);
+
+			// Assert
+			Assert.Contains(positionsWithACaption, p => p < TimeSpan.FromSeconds(partSeconds));
+			Assert.Contains(positionsWithACaption, p => p > TimeSpan.FromSeconds(partSeconds + 8));
 		});
 	}
 
