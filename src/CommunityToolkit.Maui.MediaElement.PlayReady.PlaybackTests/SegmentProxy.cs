@@ -33,6 +33,7 @@ sealed class SegmentProxy : IAsyncDisposable
 	long lastRequestId;
 
 	int forwardedLicenseRequestCount;
+	string? openedVideoTrack;
 
 	public SegmentProxy(TestVector vector)
 	{
@@ -64,6 +65,12 @@ sealed class SegmentProxy : IAsyncDisposable
 
 	/// <summary>The speed of the connection that the player sees, or <see langword="null"/> for as fast as it goes.</summary>
 	public int? BitsPerSecond { get; set; }
+
+	/// <summary>
+	/// What <see cref="BitsPerSecond"/> becomes when the player first requests another video than the one it opened, or <see langword="null"/>
+	/// when it does not change.
+	/// </summary>
+	public int? BitsPerSecondFromAnotherVideo { get; set; }
 
 	/// <summary>What happens to every request that arrives now, or <see langword="null"/> while the network works.</summary>
 	public NetworkFault? Fault { get; set; }
@@ -134,6 +141,15 @@ sealed class SegmentProxy : IAsyncDisposable
 		if (track is not null)
 		{
 			events.Enqueue(new(NowMs, track, number, SegmentEventKind.Started, requestId));
+		}
+
+		if (track is "video")
+		{
+			openedVideoTrack ??= segment?.Track;
+			if (segment?.Track != openedVideoTrack)
+			{
+				BitsPerSecond ??= BitsPerSecondFromAnotherVideo;
+			}
 		}
 
 		try

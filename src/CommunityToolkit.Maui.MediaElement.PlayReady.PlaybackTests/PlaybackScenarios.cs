@@ -79,6 +79,7 @@ static class PlaybackScenarios
 		new("qualityup", "on a fast connection the video becomes 1080p without standing still", FastConnection_PlaysTheBestQuality),
 		new("qualityseek", "after the video became 1080p, a seek to 10 min plays on from there without standing still", SeekAfterTheQualityChanged_PlaysOnFromThere),
 		new("qualitydown", "when the connection becomes slow, 1080p video becomes small enough to play on without standing still", ConnectionThatBecomesSlow_PlaysALowerQuality) { OpensBestQuality = true },
+		new("qualitylate", "when the connection becomes slow while the first better video downloads, the video plays on without standing still", ConnectionThatBecomesSlowDuringASwitch_PlaysOn),
 		new("qualityaudio", "another audio track keeps the 1080p video", AnotherAudioTrack_KeepsTheQuality),
 		new("together", "six processes that open protected media at the same time all play it", SeveralProcesses_AllPlay, shortMediaSegmentCount),
 		CreateSimultaneousScenario("two", "two protected videos with different keys play at the same time, and closing one does not disturb the other", new AxinomTestVector(), new MicrosoftTestVector(unrestrictedLicense)),
@@ -642,6 +643,24 @@ static class PlaybackScenarios
 
 		// Assert
 		await session.PlayUntilDecodedHeightAsync(height => height is > 0 and <= 480, TimeSpan.FromSeconds(60), "the video never became smaller");
+	}
+
+	static async Task ConnectionThatBecomesSlowDuringASwitch_PlaysOn(PlaybackSession session)
+	{
+		// Arrange: fast enough for the lowest quality, but a segment of the best one arrives after playback has reached it
+		session.Proxy.BitsPerSecondFromAnotherVideo = 1_000_000;
+		await session.PlayFromStartAsync();
+
+		// Act
+		await session.PlayUntilDecodedHeightAsync(_ => session.Proxy.BitsPerSecond is not null && session.Position > TimeSpan.FromSeconds(40), TimeSpan.FromSeconds(70), "no better video was requested, or it never played to 40 s");
+
+		// Assert: a late better segment would replace what has already played, and everything after it would download again
+		var repeatedNumbers = session.Proxy.GetSegmentEvents()
+			.Where(e => e.Track is "video" && e.Kind is SegmentEventKind.Done)
+			.GroupBy(e => e.Number)
+			.Where(e => e.Count() > 1)
+			.Select(e => e.Key);
+		PlaybackSession.AssertTrue(!repeatedNumbers.Any(), $"these video segments were downloaded again: {string.Join(", ", repeatedNumbers)}");
 	}
 
 	static async Task AnotherAudioTrack_KeepsTheQuality(PlaybackSession session)
