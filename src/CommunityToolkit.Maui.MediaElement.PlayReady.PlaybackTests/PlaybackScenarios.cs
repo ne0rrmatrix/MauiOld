@@ -135,7 +135,55 @@ static class PlaybackScenarios
 		new("output", "a license that requires HDCP plays, or fails with a message that names the display", LicenseThatRequiresHdcp_PlaysOrFailsWithAMessageThatNamesTheDisplay) { Vector = new MicrosoftTestVector("ucvopl:300") },
 		new("outputsize", "a license that allows fewer pixels than the smallest video fails with a message that says so", session => LicenseWithARestriction_FailsWithAMessageThatNamesIt(session, "a video of this size")) { Vector = new MicrosoftTestVector($"maxres:320x180,{allowUnknownOutputs}") },
 		new("outputtype", "a license that requires HDCP type 1, which Windows does not support, fails with a message that says so", session => LicenseWithARestriction_FailsWithAMessageThatNamesIt(session, "HDCP type 1")) { Vector = new MicrosoftTestVector($"dvop:(guid:ABB2C6F1-E663-4625-A945-972D17B231E7,data:AAAAAQ==),{allowUnknownOutputs}") },
+		new("live", "a broadcast opens a few seconds behind live and plays 40 s, longer than its server keeps the segments, without standing still", Broadcast_PlaysOnAsLateAsItOpened) { Vector = new BroadcastTestVector { WindowSeconds = 32 } },
+		new("livetimeline", "a broadcast whose manifest lists the segments plays 40 s without standing still", Broadcast_PlaysOnAsLateAsItOpened) { Vector = new BroadcastTestVector { HasTimeline = true } },
+		new("liveend", "a broadcast that ends plays to its last segment, and the media ends", BroadcastThatEnds_PlaysToItsLastSegment) { Vector = new BroadcastTestVector() },
+		new("livedashif", "a public broadcast plays 40 s without standing still", Broadcast_PlaysOnAsLateAsItOpened) { Vector = new EzdrmTestVector(isLive: true) },
 	];
+
+	// A viewer who joins a broadcast sees it a few seconds late, and stays as late: neither the position nor the server gets away from the other
+	static async Task Broadcast_PlaysOnAsLateAsItOpened(PlaybackSession session)
+	{
+		var clock = Stopwatch.StartNew();
+		await session.PlayFromStartAsync();
+		var firstPosition = session.Position;
+		var firstTime = clock.Elapsed;
+		PlaybackSession.AssertTrue(firstPosition >= session.Window.Start, $"it plays at {firstPosition}, before what the server offers: {session.Window}");
+
+		await session.PlaySmoothlyToAsync((long)firstPosition.TotalMilliseconds + 40_000, TimeSpan.FromSeconds(60), "it did not play 40 s");
+		var drift = clock.Elapsed - firstTime - (session.Position - firstPosition);
+		Console.WriteLine($"  at {session.Position}, {drift.TotalMilliseconds:F0} ms later than it opened; {session.Window}");
+		PlaybackSession.AssertTrue(drift.Duration() < TimeSpan.FromSeconds(1), $"it is {drift.TotalSeconds:F1} s later than it opened");
+		PlaybackSession.AssertTrue(session.Player.TryGetSnapshot(out var snapshot) && snapshot.DurationMs is 0, $"a broadcast has no duration, but this one has {snapshot.DurationMs} ms");
+		if (session.Proxy.Vector is BroadcastTestVector broadcast)
+		{
+			var behind = TimeSpan.FromSeconds(broadcast.SecondsOnAir) - session.Window.Origin - session.Position;
+			Console.WriteLine($"  {behind.TotalSeconds:F1} s behind the broadcast, and it took {firstTime.TotalSeconds:F1} s to open");
+			// Three segments, of which the newest one is not complete yet, and the time that the opening took
+			PlaybackSession.AssertTrue(behind - firstTime < TimeSpan.FromSeconds(4 * BroadcastTestVector.SegmentSeconds), $"it is {behind.TotalSeconds:F1} s behind the broadcast");
+			PlaybackSession.AssertTrue(session.Player.TryGetQualitySnapshot(out var quality) && quality.VideoTrackIndex == session.VideoTracks.Count - 1, $"it plays quality {quality.VideoTrackIndex} instead of the best one");
+			session.AssertNoSegmentIsMissing();
+		}
+	}
+
+	static async Task BroadcastThatEnds_PlaysToItsLastSegment(PlaybackSession session)
+	{
+		await session.PlayFromStartAsync();
+		await Task.Delay(TimeSpan.FromSeconds(10));
+		var endSeconds = ((BroadcastTestVector)session.Proxy.Vector).End();
+		var end = TimeSpan.FromSeconds(endSeconds) - session.Window.Origin;
+		Console.WriteLine($"  it ends at {end}, and plays at {session.Position}");
+
+		await session.PlaySmoothlyToAsync((long)end.TotalMilliseconds - 500, TimeSpan.FromSeconds(30), "it did not play to its end");
+		await session.WaitForEndAsync(TimeSpan.FromSeconds(5));
+		PlaybackSession.AssertTrue((session.Position - end).Duration() < TimeSpan.FromSeconds(1), $"it ended at {session.Position} instead of {end}");
+		session.AssertNoSegmentIsMissing();
+		var lastNumber = (endSeconds / BroadcastTestVector.SegmentSeconds) - 1;
+		foreach (var track in new[] { "video", "audio" })
+		{
+			PlaybackSession.AssertTrue(session.GetHighestFetchedNumber(track) == lastNumber, $"the last {track} segment was {session.GetHighestFetchedNumber(track)} instead of {lastNumber}");
+		}
+	}
 
 	static AxinomKeyPerPeriodTestVector CreateHardwareDrmVideo(bool has288pVideo) =>
 		new(hardwareLicense, has288pVideo, hardwareLicense, licenseConfigurationOfAudio: null, needsHardwareDrm: true);
@@ -420,7 +468,7 @@ static class PlaybackScenarios
 		await session.PlayFromStartAsync();
 
 		// Act
-		var sequence = session.Player.SelectVideoTrack(1, keepsBuffer: false);
+		var sequence = session.Player.SelectVideoTrack(1, session.VideoTracks[1], keepsBuffer: false);
 		await session.PlaySmoothlyToAsync(24_000, TimeSpan.FromSeconds(28), "playback never reached 24 s");
 
 		// Assert
@@ -565,7 +613,7 @@ static class PlaybackScenarios
 
 		// Act
 		var eventCount = session.Proxy.GetSegmentEvents().Count;
-		session.Player.SelectVideoTrack(1, keepsBuffer: false);
+		session.Player.SelectVideoTrack(1, session.VideoTracks[1], keepsBuffer: false);
 		await session.WaitUntilOrTimeoutAsync(() => session.Proxy.GetSegmentEvents().Skip(eventCount).Any(e => e.Track is "video" && e.Kind is SegmentEventKind.Done), TimeSpan.FromSeconds(10));
 		session.Proxy.VideoDelayMs = 3_000;
 		await session.WaitUntilOrTimeoutAsync(() => session.Proxy.GetSegmentEvents() is [.., { Track: "video", Kind: SegmentEventKind.Started }], TimeSpan.FromSeconds(10));

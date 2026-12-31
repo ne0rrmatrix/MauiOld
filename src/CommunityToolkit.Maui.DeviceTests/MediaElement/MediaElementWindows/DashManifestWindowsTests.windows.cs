@@ -35,7 +35,7 @@ public class DashManifestWindowsTests
 	{
 		using var handler = new ManifestHandler(manifest);
 		using var httpClient = new HttpClient(handler);
-		var loaded = await DashManifest.LoadAsync(manifestUri, httpClient, null, CancellationToken.None);
+		var loaded = DashManifest.Create(await DashManifestDocument.DownloadAsync(manifestUri, httpClient, null, CancellationToken.None));
 
 		Assert.Equal(manifestUri, Assert.Single(handler.RequestedUris));
 		return loaded;
@@ -195,7 +195,6 @@ public class DashManifestWindowsTests
 	}
 
 	[Theory]
-	[InlineData($"""<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic"><Period>{h264Set}</Period></MPD>""", "Live")]
 	[InlineData("#EXTM3U\n#EXT-X-VERSION:6", "HLS")]
 	[InlineData("""<SmoothStreamingMedia MajorVersion="2" MinorVersion="0" Duration="80000000" />""", "Smooth Streaming")]
 	public async Task AStreamOfAnotherKindIsNotSupportedWithAMessageThatSaysWhy(string manifest, string expectedMessagePart)
@@ -689,7 +688,7 @@ public class DashManifestWindowsTests
 		using var httpClient = new HttpClient();
 
 		// Act
-		var loaded = await DashManifest.LoadAsync(server.UriFor("movie.mpd"), httpClient, null, CancellationToken.None);
+		var loaded = DashManifest.Create(await DashManifestDocument.DownloadAsync(server.UriFor("movie.mpd"), httpClient, null, CancellationToken.None));
 
 		// Assert
 		Assert.Equal(2, loaded.VideoTracks[0].SegmentCount);

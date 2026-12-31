@@ -1461,6 +1461,7 @@ struct CencMediaSource : winrt::implements<CencMediaSource, IMFMediaSource, IMFT
     std::set<DWORD> m_announcedStreams;   // MENewStream is sent once per stream; later Starts send MEUpdatedStream
     std::set<DWORD> m_endedStreams;       // MEEndOfPresentation waits for ALL streams (see NotifyStreamEnded)
     bool m_started = false, m_paused = false, m_shutdown = false;
+    int64_t m_start100ns = 0;             // where the media starts to play, which the media engine does not know
     float m_rate = 1;
     std::mutex m_mx;
 
@@ -1502,6 +1503,15 @@ struct CencMediaSource : winrt::implements<CencMediaSource, IMFMediaSource, IMFT
             if (FAILED(PropVariantCopy(&startVar, startPos))) return E_OUTOFMEMORY;
 
             wasActive = m_started;
+            // The media engine asks for 0 first. The event below tells it where the media starts instead. A seek to there would come while the
+            // engine still starts, and then the picture can stand still.
+            const int64_t start100ns = std::exchange(m_start100ns, 0);
+            const bool startsLater = start100ns > 0 && (startVar.vt == VT_EMPTY || startVar.hVal.QuadPart == 0);
+            if (startsLater)
+            {
+                startVar.vt = VT_I8;
+                startVar.hVal.QuadPart = start100ns;
+            }
             explicitPosition = startVar.vt == VT_I8;
             seeking = wasActive && explicitPosition;
 
@@ -1538,7 +1548,10 @@ struct CencMediaSource : winrt::implements<CencMediaSource, IMFMediaSource, IMFT
             m_paused = false;
             if (explicitPosition || !wasActive) m_endedStreams.clear();   // a reposition un-ends the presentation
             // The source event precedes the corresponding stream events (the documented custom-source sequence).
-            m_queue->QueueEventParamVar(seeking ? MESourceSeeked : MESourceStarted, GUID_NULL, S_OK, &startVar);
+            winrt::com_ptr<IMFMediaEvent> started;
+            if (FAILED(MFCreateMediaEvent(seeking ? MESourceSeeked : MESourceStarted, GUID_NULL, S_OK, &startVar, started.put()))) return E_OUTOFMEMORY;
+            if (startsLater) started->SetUINT64(MF_EVENT_SOURCE_ACTUAL_START, (UINT64)start100ns);
+            m_queue->QueueEvent(started.get());
         }
 
         // A non-empty position also repositions a previously stopped source, but that operation is still a Start
@@ -1749,9 +1762,12 @@ static winrt::com_ptr<IMFStreamDescriptor> BuildStreamDescriptor(DWORD streamId,
 /// the initial burst (~16s), and the media engine then treats every later position as past the end — the seek bar pins,
 /// the clock overshoots ("0:36 / 0:08"), and Play() after a Pause does nothing because the presentation already ended.</param>
 /// <param name="isLive">Whether it is a broadcast, which has no duration.</param>
-static winrt::com_ptr<CencMediaSource> BuildCencSource(std::vector<CencTrackFeed>&& tracks, bool streaming, uint64_t totalDuration100ns, bool isLive = false)
+/// <param name="start100ns">Where the media starts to play.</param>
+static winrt::com_ptr<CencMediaSource> BuildCencSource(std::vector<CencTrackFeed>&& tracks, bool streaming, uint64_t totalDuration100ns, bool isLive = false,
+                                                        int64_t start100ns = 0)
 {
     auto source = winrt::make_self<CencMediaSource>();
+    source->m_start100ns = start100ns;
     std::vector<winrt::com_ptr<IMFStreamDescriptor>> descriptors;
     // Presentation duration = the longer of the two tracks. Reporting only the video's would cut the last audio samples
     // off (they routinely extend past the final frame), and reporting a partial prefix would make the seek bar lie while

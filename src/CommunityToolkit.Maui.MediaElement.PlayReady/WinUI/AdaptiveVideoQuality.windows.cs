@@ -12,10 +12,14 @@ sealed class AdaptiveVideoQuality(IReadOnlyList<DashTrack> videoTracks)
 	readonly VideoQualitySelector selector = new([.. videoTracks.Select(t => t.Bandwidth)]);
 	ulong requestSequence;
 	int requestedIndex;
+	bool doesRequestKeepBuffer;
 	long earliestRequestTickCount;
 
 	// Since the lowest quality played: a frame of any of them can still be in the buffer
 	int highestRequestedIndex;
+
+	/// <summary>The qualities of the video.</summary>
+	public IReadOnlyList<DashTrack> VideoTracks { get; private set; } = videoTracks;
 
 	/// <summary>The quality that plays, as an index of the video tracks.</summary>
 	public int CurrentIndex { get; private set; }
@@ -23,7 +27,7 @@ sealed class AdaptiveVideoQuality(IReadOnlyList<DashTrack> videoTracks)
 	/// <summary>Switches <paramref name="player"/> to another quality when its connection asks for it. Call it regularly while the media plays.</summary>
 	public void Update(PlayReadyNativePlayer player)
 	{
-		if (videoTracks.Count < 2 || !player.TryGetQualitySnapshot(out var snapshot) || snapshot.Snapshot.Handle is 0)
+		if (VideoTracks.Count < 2 || !player.TryGetQualitySnapshot(out var snapshot) || snapshot.Snapshot.Handle is 0)
 		{
 			return;
 		}
@@ -55,8 +59,22 @@ sealed class AdaptiveVideoQuality(IReadOnlyList<DashTrack> videoTracks)
 		if (selector.TryGetNextIndex(CurrentIndex, snapshot.DownloadedBytes, snapshot.DownloadMs, TimeSpan.FromMilliseconds(snapshot.BufferedMs), out var nextIndex))
 		{
 			requestedIndex = nextIndex;
+			doesRequestKeepBuffer = nextIndex < CurrentIndex;
 			highestRequestedIndex = Math.Max(highestRequestedIndex, nextIndex);
-			requestSequence = player.SelectVideoTrack(nextIndex, keepsBuffer: nextIndex < CurrentIndex);
+			requestSequence = player.SelectVideoTrack(nextIndex, VideoTracks[nextIndex], doesRequestKeepBuffer);
+		}
+	}
+
+	/// <summary>
+	/// Goes on with <paramref name="videoTracks"/>, the newest segments of the same qualities of a broadcast. <paramref name="player"/> gets those of a quality
+	/// that it still has to switch to: it refuses a switch to a quality that lacks the next segment.
+	/// </summary>
+	public void UpdateTracks(PlayReadyNativePlayer player, IReadOnlyList<DashTrack> videoTracks)
+	{
+		VideoTracks = videoTracks;
+		if (requestSequence is not 0)
+		{
+			requestSequence = player.SelectVideoTrack(requestedIndex, videoTracks[requestedIndex], doesRequestKeepBuffer);
 		}
 	}
 
@@ -71,7 +89,7 @@ sealed class AdaptiveVideoQuality(IReadOnlyList<DashTrack> videoTracks)
 			return false;
 		}
 
-		foreach (var index in GetIndicesToAvoid([.. videoTracks.Select(t => (t.Width, t.Height))], highestRequestedIndex))
+		foreach (var index in GetIndicesToAvoid([.. VideoTracks.Select(t => (t.Width, t.Height))], highestRequestedIndex))
 		{
 			selector.Refuse(index);
 		}

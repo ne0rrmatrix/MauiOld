@@ -7,7 +7,7 @@ namespace CommunityToolkit.Maui.PlayReady;
 /// The manifest of a broadcast, which changes while the broadcast goes on. The times in <see cref="Current"/> count from the oldest point that
 /// the server offered when the manifest was opened. Use it from one thread at a time.
 /// </summary>
-sealed class LiveDashManifest
+sealed partial class LiveDashManifest : IDisposable
 {
 	// A manifest can ask for an update at once, or name none for the next hours although new segments follow from the clock every few seconds
 	static readonly TimeSpan shortestUpdateInterval = TimeSpan.FromSeconds(1);
@@ -49,7 +49,7 @@ sealed class LiveDashManifest
 	TimeSpan? MinimumUpdatePeriod => DashManifest.ParseIsoDuration((string?)document.Root.Attribute("minimumUpdatePeriod"));
 
 	/// <param name="document">The manifest that <see cref="DashManifestDocument.DownloadAsync"/> has just downloaded.</param>
-	/// <param name="http">Downloads the updates. It must not send the headers of the app by itself.</param>
+	/// <param name="http">Downloads the updates. It must not send the headers of the app by itself. The manifest disposes it, unless the opening fails.</param>
 	/// <param name="headers">The headers of the app.</param>
 	/// <param name="timeProvider">The clock of the PC.</param>
 	/// <param name="token">Cancels the opening.</param>
@@ -79,6 +79,8 @@ sealed class LiveDashManifest
 			TryUseDocument(document);
 		}
 	}
+
+	public void Dispose() => http.Dispose();
 
 	async Task<bool> TryDownloadAsync(CancellationToken token)
 	{

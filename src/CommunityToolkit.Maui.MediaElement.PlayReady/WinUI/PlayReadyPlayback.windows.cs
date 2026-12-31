@@ -9,8 +9,11 @@ namespace CommunityToolkit.Maui.PlayReady;
 sealed partial class PlayReadyPlayback : IDisposable
 {
 	readonly PlayReadyOpenRequest openRequest;
-	readonly IReadOnlyList<DashTrack> audioTracks;
+	readonly IReadOnlyList<DashTrack> openAudioTracks;
 	readonly IReadOnlyList<DashTrack> captionTracks;
+
+	// Null for media that is complete
+	readonly BroadcastFollower? broadcast;
 	readonly AdaptiveVideoQuality videoQuality;
 	readonly PlayReadyPlayerElement element;
 	readonly HttpClient captionHttpClient = DownloadClient.Create(TimeSpan.FromSeconds(30));
@@ -41,8 +44,13 @@ sealed partial class PlayReadyPlayback : IDisposable
 	bool hasReportedMediaOpened;
 	bool isDisposed;
 
+	// A broadcast has no duration that tells
+	bool hasReachedEnd;
+
 	// The native player has no stopped state: Stop pauses it at the start, and its pause is reported as Stopped until Play
 	bool isStopped;
+
+	IReadOnlyList<DashTrack> AudioTracks => broadcast?.Current.AudioTracks ?? openAudioTracks;
 
 	bool IsSeekPending => appliedSeekSequence < requestedSeekSequence;
 
@@ -51,12 +59,15 @@ sealed partial class PlayReadyPlayback : IDisposable
 
 	/// <summary>
 	/// Prepares <paramref name="request"/>, which <see cref="Start"/> opens with the first of <paramref name="audioTracks"/>. Create it on the UI thread.
+	/// It disposes <paramref name="broadcast"/>, which only a request that is live has.
 	/// </summary>
-	public PlayReadyPlayback(PlayReadyOpenRequest request, IReadOnlyList<DashTrack> audioTracks, IReadOnlyList<DashTrack> captionTracks, PlayReadyPlayerElement element, DrmTransportOverlay transportControls)
+	public PlayReadyPlayback(PlayReadyOpenRequest request, IReadOnlyList<DashTrack> audioTracks, IReadOnlyList<DashTrack> captionTracks, BroadcastFollower? broadcast, PlayReadyPlayerElement element, DrmTransportOverlay transportControls)
 	{
 		openRequest = request;
 		videoQuality = new AdaptiveVideoQuality(request.VideoTracks);
-		this.audioTracks = audioTracks;
+		lastPosition = request.StartPosition;
+		openAudioTracks = audioTracks;
+		this.broadcast = broadcast;
 		this.captionTracks = captionTracks;
 		this.element = element;
 		this.transportControls = transportControls;
@@ -77,8 +88,9 @@ sealed partial class PlayReadyPlayback : IDisposable
 	/// <summary>Opens the media, which then plays unless <see cref="Pause"/> was called.</summary>
 	public void Start()
 	{
-		nativePlayer.Start(openRequest with { AudioTrack = audioTracks.FirstOrDefault() });
+		nativePlayer.Start(openRequest with { AudioTrack = openAudioTracks.FirstOrDefault() });
 		snapshotTimer.Start();
+		broadcast?.Start();
 	}
 
 	public void Play()
@@ -88,6 +100,11 @@ sealed partial class PlayReadyPlayback : IDisposable
 		if (IsAtEnd())
 		{
 			RequestSeek(TimeSpan.Zero);
+		}
+		else if (broadcast is { IsNextSegmentDeleted: true })
+		{
+			// After a long pause. The oldest part that is left would soon be deleted too.
+			RequestSeek(broadcast.LivePosition);
 		}
 
 		// The MediaElement reported Stopped itself. When no snapshot has shown the pause yet, the state would never change, and Playing
@@ -123,7 +140,8 @@ sealed partial class PlayReadyPlayback : IDisposable
 
 	void RequestSeek(TimeSpan position)
 	{
-		requestedSeekPosition = ClampToTheMedia(position, lastDuration);
+		hasReachedEnd = false;
+		requestedSeekPosition = broadcast?.ClampToTheWindow(position, lastPosition) ?? ClampToTheMedia(position, lastDuration);
 		if (positionAfterReopening is not null)
 		{
 			positionAfterReopening = requestedSeekPosition;
@@ -163,6 +181,7 @@ sealed partial class PlayReadyPlayback : IDisposable
 		snapshotTimer.Stop();
 		captionTrackReader?.Dispose();
 		captionHttpClient.Dispose();
+		broadcast?.Dispose();
 		nativePlayer.Dispose();
 	}
 
@@ -200,7 +219,13 @@ sealed partial class PlayReadyPlayback : IDisposable
 	void Reopen()
 	{
 		var isSeekPending = IsSeekPending;
-		positionAfterReopening = TargetPosition;
+		var position = broadcast switch
+		{
+			null => TargetPosition,
+			{ IsNextSegmentDeleted: true } => broadcast.LivePosition,
+			_ => broadcast.ClampToTheWindow(TargetPosition, lastPosition),
+		};
+		positionAfterReopening = position;
 		isReopening = true;
 		ApplyVolume();
 
@@ -225,7 +250,14 @@ sealed partial class PlayReadyPlayback : IDisposable
 		requestedSeekSequence = isSeekPending ? 1UL : 0;
 		element.ForgetSwapChain();
 		videoQuality.ForgetRequest();
-		nativePlayer.Start(openRequest with { AudioTrack = audioTracks.ElementAtOrDefault(audioTrackIndex), VideoTrackIndex = videoQuality.CurrentIndex });
+		broadcast?.ForgetSentSegments();
+		nativePlayer.Start(openRequest with
+		{
+			AudioTrack = AudioTracks.ElementAtOrDefault(audioTrackIndex),
+			VideoTracks = videoQuality.VideoTracks,
+			VideoTrackIndex = videoQuality.CurrentIndex,
+			StartPosition = broadcast is null ? TimeSpan.Zero : position,
+		});
 	}
 
 	/// <summary>
@@ -258,7 +290,7 @@ sealed partial class PlayReadyPlayback : IDisposable
 	// The native player reads as ended when it reaches the end while playing, and as paused when a seek puts it there while paused.
 	// While a seek is pending, the snapshot still shows the position it leaves: a seek away from the end is not at the end.
 	bool IsAtEnd() => !IsSeekPending
-		&& (lastState is PlayReadyNativeState.Ended
+		&& (hasReachedEnd
 			|| (lastDuration > TimeSpan.Zero && lastPosition >= lastDuration - TimeSpan.FromMilliseconds(50)));
 
 	/// <summary>
@@ -273,6 +305,35 @@ sealed partial class PlayReadyPlayback : IDisposable
 		}
 
 		return duration > TimeSpan.Zero && position > duration ? duration : position;
+	}
+
+	/// <summary>Keeps the native player up to date with the broadcast; returns whether it still plays.</summary>
+	bool TryFollow(BroadcastFollower broadcast)
+	{
+		broadcast.Update(nativePlayer, videoQuality, audioTrackIndex);
+		if (broadcast.HasWaitedTooLong)
+		{
+			// A server that is out of order can still offer segments that it does not have: going to live again and again would never end
+			nativePlayer.Dispose();
+			element.ForgetSwapChain();
+			ReportFailure("The server sends nothing new of the broadcast.");
+			return false;
+		}
+
+		if (broadcast.MustGoToLive)
+		{
+			RequestSeek(broadcast.LivePosition);
+		}
+
+		return true;
+	}
+
+	void ReportFailure(string message)
+	{
+		lastState = PlayReadyNativeState.Error;
+		snapshotTimer.Stop();
+		broadcast?.Dispose();
+		element.ReportMediaFailed(message);
 	}
 
 	void ReportPosition()
@@ -313,6 +374,11 @@ sealed partial class PlayReadyPlayback : IDisposable
 		}
 
 		videoQuality.Update(nativePlayer);
+		if (broadcast is not null && (PlayReadyNativeState)snapshot.State is not PlayReadyNativeState.Error && !TryFollow(broadcast))
+		{
+			return;
+		}
+
 		element.ShowSwapChain(snapshot.Handle);
 		element.SetVideoSize(snapshot.Width, snapshot.Height);
 
@@ -401,14 +467,14 @@ sealed partial class PlayReadyPlayback : IDisposable
 				// As on the other platforms, the media rests at its end: a seek from there does not start it again, Play does.
 				// The native player keeps the play request otherwise, and would play from wherever a seek takes it.
 				isStopped = true;
+				hasReachedEnd = true;
 				nativePlayer.Pause();
 				transportControls.UpdateIsPlaying(false);
 				element.ReportMediaEnded();
 				break;
 
 			case PlayReadyNativeState.Error:
-				snapshotTimer.Stop();
-				element.ReportMediaFailed(PlayReadyError.GetMessage(snapshot.ErrorHr, nativePlayer.LastLicenseError));
+				ReportFailure(PlayReadyError.GetMessage(snapshot.ErrorHr, nativePlayer.LastLicenseError));
 				break;
 		}
 	}

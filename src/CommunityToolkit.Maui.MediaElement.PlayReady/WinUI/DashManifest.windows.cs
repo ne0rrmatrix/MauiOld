@@ -80,15 +80,11 @@ sealed class DashManifest
 	// The video of a broadcast goes on in the codec that it started in: Windows does not change the decoder during playback
 	string? VideoCodecName { get; init; }
 
+	/// <summary>Reads the manifest of media that is complete.</summary>
+	/// <param name="document">A manifest that is not <see cref="DashManifestDocument.IsLive"/>.</param>
 	/// <exception cref="NotSupportedException">The player cannot play the media; the message says why.</exception>
 	/// <exception cref="InvalidOperationException">The manifest is not valid.</exception>
-	public static async Task<DashManifest> LoadAsync(Uri mpdUri, HttpClient http, MediaRequestHeaders? headers, CancellationToken token)
-	{
-		var document = await DashManifestDocument.DownloadAsync(mpdUri, http, headers, token).ConfigureAwait(false);
-		return document.IsLive
-			? throw new NotSupportedException("Live DASH streams are not supported.")
-			: Create(document, null, null);
-	}
+	public static DashManifest Create(DashManifestDocument document) => Create(document, null, null);
 
 	/// <summary>Reads what a broadcast offers at <paramref name="now"/>.</summary>
 	/// <param name="document">The newest manifest of the broadcast. When the broadcast ends, it becomes one that is not live.</param>

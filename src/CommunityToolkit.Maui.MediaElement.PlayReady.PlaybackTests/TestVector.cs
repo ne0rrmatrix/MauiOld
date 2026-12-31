@@ -24,6 +24,9 @@ abstract class TestVector
 	/// <summary>Whether the media plays only with hardware DRM, which not every PC has.</summary>
 	public virtual bool NeedsHardwareDrm => false;
 
+	/// <summary>Whether the player gets the files from the proxy. A broadcast of another server does not need it, and changes all the time.</summary>
+	public virtual bool IsBehindProxy => true;
+
 	/// <summary>The manifest that the player reads, when it is not the one at <see cref="ManifestUrl"/>.</summary>
 	public virtual byte[]? ManifestOverride => null;
 

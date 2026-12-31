@@ -155,6 +155,7 @@ struct CtmPlayReadyOpenDesc
     int32_t        surfaceWidth;
     int32_t        surfaceHeight;
     int32_t        isLive;          // 1 for a broadcast: more segments follow, with CtmPlayReadyUpdateSegments
+    int64_t        startMs;         // where the media starts to play
 };
 
 // Diagnostics go to OutputDebugString and stderr only; the library writes no files.
@@ -295,7 +296,7 @@ struct PlaybackSession : std::enable_shared_from_this<PlaybackSession>
     SegmentTimeline    m_openVideoSegments, m_openAudioSegments;   // no audio segments => video only
     bool               m_openPersistentLicense = false;
     bool               m_isLive = false;
-    int64_t            m_openDurationMs = 0;
+    int64_t            m_openDurationMs = 0, m_openStartMs = 0;
     int                m_openSurfaceWidth = 0, m_openSurfaceHeight = 0;
     CtmLicenseCallback m_licenseCallback = nullptr;
     void*              m_licenseCtx = nullptr;
@@ -493,7 +494,9 @@ void PlaybackSession::ReconcileTransport(IMFMediaEngine* engine, IMFMediaEngineE
     uint64_t playSeq = m_playRequestSeq.load(std::memory_order_acquire);
     bool wantsPlay = m_desiredPlay.load(std::memory_order_acquire) != 0;
     double durSec = engine->GetDuration();
-    bool atEnd = durSec > 0.0 && nowSec >= durSec - 0.05;
+    // A broadcast has no duration, also when it has ended
+    const bool hasDuration = std::isfinite(durSec) && durSec > 0.0;
+    bool atEnd = hasDuration ? nowSec >= durSec - 0.05 : engine->IsEnded() != FALSE;
     if (wantsPlay)
     {
         if (!atEnd && !isWaiting && engine->IsPaused())
@@ -1677,19 +1680,36 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
 
     // Fetch a SHORT initial burst, then let the rest stream in behind playback: downloading the whole track first
     // would keep the first frame waiting for every segment.
-    // Four segments: enough buffered headroom for an adaptive-bitrate upshift to be possible from the start.
-    constexpr int kInitialBurstSegments = 4;
+    // Four segments: enough buffered headroom for an adaptive-bitrate upshift to be possible from the start. In a broadcast, the viewer is
+    // later than live by as long as the opening takes.
+    const int kInitialBurstSegments = m_isLive ? 2 : 4;
     constexpr size_t kMaxSamplesAhead   = 900;  // fetch-ahead ceiling per track (~30s of video) so memory stays bounded
 
     std::vector<cenc::Sample> videoSamples, audioSamples;
     // The first segment of each track that the background feeder must fetch
-    int nextVideoSegment = 0, nextAudioSegment = 0;
+    const int firstVideoSegment = video.segments.IndexAt(m_openStartMs * 10'000);
+    int nextVideoSegment = firstVideoSegment;
+    int nextAudioSegment = haveAudio ? audio.segments.IndexAt(m_openStartMs * 10'000) : 0;
+    // The newest segments of a broadcast can come late. Without the first one of a track nothing plays, and the feeder gets the others.
+    bool isSegmentLate = false;
+    const auto fetchForOpening = [&](FetchedTrack& track, int segment, bool isFirst, std::vector<cenc::Sample>& samples)
+    {
+        if (!m_isLive)
+            return AcceptMissingEstimatedSegment(track, segment, retryWhileOpening([&]() { return FetchSegment(track, segment, stopFetch, samples); }));
+        const auto fetch = [&]()
+        {
+            const FetchResult result = FetchSegment(track, segment, stopFetch, samples);
+            return track.isSegmentMissing ? FetchResult::NoConnection : result;
+        };
+        const FetchResult result = isFirst ? retryWhileOpening(fetch) : fetch();
+        isSegmentLate = !isFirst && result == FetchResult::NoConnection;
+        return result;
+    };
     FetchResult burstResult = FetchResult::Fetched;
-    while (nextVideoSegment < (std::min)(video.segments.End(), kInitialBurstSegments))
+    while (!isSegmentLate && nextVideoSegment < (std::min)(video.segments.End(), firstVideoSegment + kInitialBurstSegments))
     {
         std::vector<cenc::Sample> more;
-        burstResult = AcceptMissingEstimatedSegment(video, nextVideoSegment,
-            retryWhileOpening([&]() { return FetchSegment(video, nextVideoSegment, stopFetch, more); }));
+        burstResult = fetchForOpening(video, nextVideoSegment, videoSamples.empty(), more);
         if (StopRequested()) return false;
         if (burstResult != FetchResult::Fetched) break;
         std::move(more.begin(), more.end(), std::back_inserter(videoSamples));
@@ -1697,9 +1717,9 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
         while (haveAudio && IsAudioBehindVideo(video.segments, nextVideoSegment, audio.segments, nextAudioSegment))
         {
             std::vector<cenc::Sample> moreAudio;
-            const FetchResult audioResult = AcceptMissingEstimatedSegment(audio, nextAudioSegment,
-                retryWhileOpening([&]() { return FetchSegment(audio, nextAudioSegment, stopFetch, moreAudio); }));
+            const FetchResult audioResult = fetchForOpening(audio, nextAudioSegment, audioSamples.empty(), moreAudio);
             if (StopRequested()) return false;
+            if (isSegmentLate) break;
             if (audioResult == FetchResult::Unsupported || audioResult == FetchResult::NoConnection)
             {
                 SurfaceSessionError(ErrorOf(audio, audioResult));
@@ -1848,7 +1868,7 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
     std::vector<CencTrackFeed> feeds;
     feeds.push_back({ video.formats[0], video.encryptedFormat != nullptr, std::move(videoSamples) });
     if (haveAudio) feeds.push_back({ audio.formats[0], audio.encryptedFormat != nullptr, std::move(audioSamples) });
-    winrt::com_ptr<CencMediaSource> source = BuildCencSource(std::move(feeds), streaming, total100ns, m_isLive);
+    winrt::com_ptr<CencMediaSource> source = BuildCencSource(std::move(feeds), streaming, total100ns, m_isLive, m_openStartMs * 10'000);
     m_forwardBufferedMs.store(source->m_streams[0]->AheadDurationMs(), std::memory_order_release);
 
     // ── 4b. The background feeder: keeps fetching and demuxing behind the playhead, bounded so memory does not grow
@@ -1988,10 +2008,25 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
                     audioStream = audioTrack;
                 }
             };
+            // The player repeats a request with newer segments of a broadcast, also when the first one has just been served. It sends no segments
+            // of the new representation before every request is acknowledged.
+            const auto acknowledgeRepeatedSwitch = [&]()
+            {
+                const uint64_t requestedSwitch = m_videoSwitchRequestSeq.load(std::memory_order_acquire);
+                if (!m_isLive || requestedSwitch <= seenSwitch) return;
+                {
+                    std::lock_guard<std::mutex> lock(m_videoSwitchMx);
+                    if (m_videoSwitch.index != m_activeVideoRepresentation.load(std::memory_order_acquire)) return;
+                }
+                seenSwitch = requestedSwitch;
+                m_wasVideoSwitchLost.store(false, std::memory_order_release);
+                m_videoSwitchAppliedSeq.store(requestedSwitch, std::memory_order_release);
+            };
             bool hasFailed = false;
             while (!hasFailed)
             {
                 applySegmentUpdate();
+                acknowledgeRepeatedSwitch();
                 if (isNextSegmentDeleted || (isBehindWindow() && m_seekRequestSeq.load(std::memory_order_acquire) <= seenSeek))
                 {
                     // The player decides where the broadcast goes on
@@ -2002,6 +2037,7 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
                     while (!aborting() && m_seekRequestSeq.load(std::memory_order_acquire) <= seenSeek)
                     {
                         applySegmentUpdate();
+                        acknowledgeRepeatedSwitch();
                         std::this_thread::sleep_for(std::chrono::milliseconds(50));
                     }
                     if (aborting()) break;
@@ -2020,7 +2056,10 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
                         audioStream = nullptr;
                     }
                     while (!aborting() && m_seekRequestSeq.load(std::memory_order_acquire) <= seenSeek && !hasSegmentUpdate())
+                    {
+                        acknowledgeRepeatedSwitch();
                         std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    }
                     if (aborting()) break;
                     if (m_seekRequestSeq.load(std::memory_order_acquire) <= seenSeek) continue;
                 }
@@ -2550,6 +2589,8 @@ HRESULT PlaybackSession::Run(const wchar_t* baseDir, const CtmPlayReadyOpenDesc&
     m_openSurfaceHeight = desc.surfaceHeight;
     m_openPersistentLicense = desc.persistentLicense != 0;
     m_isLive = desc.isLive != 0;
+    m_openStartMs = (std::max)(desc.startMs, (int64_t)0);
+    m_positionMs.store(m_openStartMs, std::memory_order_release);
     if (desc.httpHeaders)      m_openHeaders     = desc.httpHeaders;
     if (desc.licenseServerUrl) m_openLicenseUrl  = desc.licenseServerUrl;
     m_licenseCallback = licenseCallback;
@@ -2778,7 +2819,10 @@ extern "C" __declspec(dllexport) uint64_t __stdcall CtmPlayReadySeekEx(CtmPlayRe
     if (!handle) return 0;
     (*handle)->m_seekMs.store(positionMs < 0 ? 0 : positionMs, std::memory_order_release);
     (*handle)->m_seekMode.store(mode != 0 ? 1 : 0, std::memory_order_release);
-    return NextTransportSeq((*handle)->m_seekRequestSeq);
+    const uint64_t seq = NextTransportSeq((*handle)->m_seekRequestSeq);
+    // It says something about the seek before this one: the player must not answer it with another seek
+    (*handle)->m_isBehindWindow.store(false, std::memory_order_release);
+    return seq;
 }
 extern "C" __declspec(dllexport) uint64_t __stdcall CtmPlayReadySetVolume(CtmPlayReadySession* handle, double volume)
 {

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Net;
 using System.Net.Http.Headers;
@@ -33,6 +34,12 @@ sealed record PlayReadyOpenRequest
 
 	/// <summary>The presentation duration from the manifest, <see cref="TimeSpan.Zero"/> when it has none.</summary>
 	public TimeSpan Duration { get; init; }
+
+	/// <summary>Whether it is a broadcast, whose segments change with <see cref="PlayReadyNativePlayer.UpdateSegments"/>.</summary>
+	public bool IsLive { get; init; }
+
+	/// <summary>Where the media starts to play.</summary>
+	public TimeSpan StartPosition { get; init; }
 
 	/// <summary>The sound, or <see langword="null"/> for video without sound.</summary>
 	public DashTrack? AudioTrack { get; init; }
@@ -77,6 +84,9 @@ struct PlayReadyNativeQualitySnapshot
 
 	/// <summary>1 when the last switch to another video track was not made because the connection failed.</summary>
 	public int WasSwitchLost;
+
+	/// <summary>1 when a broadcast has deleted what comes next: only a seek brings more media.</summary>
+	public int IsBehindWindow;
 }
 
 /// <summary>
@@ -240,6 +250,8 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 				VideoTrackIndex = openRequest.VideoTrackIndex,
 				SurfaceWidth = bestVideo.Width,
 				SurfaceHeight = bestVideo.Height,
+				IsLive = openRequest.IsLive ? 1 : 0,
+				StartMs = (long)openRequest.StartPosition.TotalMilliseconds,
 			};
 
 			var callback = (nint)(delegate* unmanaged[Stdcall]<nint, byte*, int, char*, delegate* unmanaged[Stdcall]<nint, byte*, int, void>, nint, int>)&LicenseThunk;
@@ -531,19 +543,19 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 	}
 
 	/// <summary>
-	/// Asks the native session to play another of the <see cref="PlayReadyOpenRequest.VideoTracks"/>. It plays what is buffered first when
+	/// Asks the native session to play <paramref name="videoTrack"/>, which is at <paramref name="index"/> of the
+	/// <see cref="PlayReadyOpenRequest.VideoTracks"/>. It plays what is buffered first when
 	/// <paramref name="keepsBuffer"/> is set, and otherwise replaces most of that. Returns the sequence number of the request, which
 	/// <see cref="PlayReadyNativeQualitySnapshot.VideoTrackAppliedSeq"/> reaches once the switch is made or refused.
 	/// </summary>
-	public ulong SelectVideoTrack(int index, bool keepsBuffer)
+	public ulong SelectVideoTrack(int index, DashTrack videoTrack, bool keepsBuffer)
 	{
-		var openRequest = request ?? throw new InvalidOperationException("The player has not started.");
 		if (!HasSession)
 		{
 			return 0;
 		}
 
-		var track = AllocateNativeTrack(openRequest.VideoTracks[index]);
+		var track = AllocateNativeTrack(videoTrack);
 		try
 		{
 			return Native.CtmPlayReadySelectVideoRepresentation(session, index, in track, keepsBuffer ? 1 : 0);
@@ -551,6 +563,37 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 		finally
 		{
 			FreeNativeTrack(track);
+		}
+	}
+
+	/// <summary>
+	/// Gives the native session of a broadcast the segments that the server offers now. It ignores them when it plays another quality than the
+	/// one at <paramref name="videoTrackIndex"/>.
+	/// </summary>
+	/// <param name="videoTrackIndex">The quality that plays, as an index of the <see cref="PlayReadyOpenRequest.VideoTracks"/>.</param>
+	/// <param name="videoTrack">The segments of that quality.</param>
+	/// <param name="audioTrack">The segments of the sound that plays, or <see langword="null"/> for video without sound.</param>
+	/// <param name="isEnded">Whether the broadcast is over: no more segments follow.</param>
+	public void UpdateSegments(int videoTrackIndex, DashTrack videoTrack, DashTrack? audioTrack, bool isEnded)
+	{
+		if (!HasSession)
+		{
+			return;
+		}
+
+		var video = AllocateNativeTrack(videoTrack);
+		var audio = AllocateNativeTrack(audioTrack);
+		try
+		{
+			if (Native.CtmPlayReadyUpdateSegments(session, videoTrackIndex, in video, in audio, isEnded ? 1 : 0) is 0)
+			{
+				Trace.WriteLine("[playready] the native player cannot use the new segments of the broadcast");
+			}
+		}
+		finally
+		{
+			FreeNativeTrack(video);
+			FreeNativeTrack(audio);
 		}
 	}
 
@@ -658,6 +701,7 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 		public int SurfaceWidth;
 		public int SurfaceHeight;
 		public int IsLive;
+		public long StartMs;
 	}
 
 	static partial class Native
@@ -679,6 +723,9 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 
 		[LibraryImport(nativeLibraryName)]
 		internal static partial ulong CtmPlayReadySelectVideoRepresentation(PlayReadyNativeSessionHandle session, int index, in NativeTrack track, int keepsBuffer);
+
+		[LibraryImport(nativeLibraryName)]
+		internal static partial int CtmPlayReadyUpdateSegments(PlayReadyNativeSessionHandle session, int videoTrackIndex, in NativeTrack videoTrack, in NativeTrack audioTrack, int isEnded);
 
 		[LibraryImport(nativeLibraryName)]
 		internal static partial ulong CtmPlayReadyPlay(PlayReadyNativeSessionHandle session);

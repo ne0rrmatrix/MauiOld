@@ -12,8 +12,11 @@ sealed partial class PlaybackSession : IDisposable
 	readonly PlayReadyOpenRequest openRequest;
 	readonly IReadOnlyList<DashTrack> audioTracks;
 	readonly AdaptiveVideoQuality videoQuality;
+	readonly BroadcastFollower? broadcast;
+	readonly CancellationTokenSource disposalSource = new();
+	readonly Task followingTask = Task.CompletedTask;
 
-	PlaybackSession(SegmentProxy proxy, PlayReadyOpenRequest openRequest, IReadOnlyList<DashTrack> audioTracks, TimeSpan duration)
+	PlaybackSession(SegmentProxy proxy, PlayReadyOpenRequest openRequest, IReadOnlyList<DashTrack> audioTracks, TimeSpan duration, BroadcastFollower? broadcast = null)
 	{
 		Proxy = proxy;
 		this.openRequest = openRequest;
@@ -22,6 +25,12 @@ sealed partial class PlaybackSession : IDisposable
 		Player = new PlayReadyNativePlayer(DataFolder);
 		Player.Start(openRequest with { AudioTrack = audioTracks.FirstOrDefault() });
 		Duration = duration;
+		if (broadcast is not null)
+		{
+			this.broadcast = broadcast;
+			broadcast.Start();
+			followingTask = FollowBroadcastAsync(broadcast, disposalSource.Token);
+		}
 	}
 
 	/// <summary>Where the players of this process keep their PlayReady data. Not the folder of the apps on this computer: their licenses must
@@ -35,18 +44,31 @@ sealed partial class PlaybackSession : IDisposable
 
 	public TimeSpan Duration { get; }
 
+	public IReadOnlyList<DashTrack> VideoTracks => openRequest.VideoTracks;
+
 	public DashTrack Video => openRequest.VideoTracks[0];
 
 	public DashTrack Audio => audioTracks[0];
 
-	public double SegmentDurationMs => Duration.TotalMilliseconds / Video.SegmentCount;
+	public double SegmentDurationMs => broadcast?.Current.Live?.SegmentDuration.TotalMilliseconds ?? Duration.TotalMilliseconds / Video.SegmentCount;
+
+	/// <summary>What the server of the broadcast offers now.</summary>
+	public DashLiveWindow Window => broadcast?.Current.Live ?? throw new InvalidOperationException("The media is not a broadcast.");
 
 	public TimeSpan Position => Player.TryGetSnapshot(out var snapshot) ? TimeSpan.FromMilliseconds(snapshot.PositionMs) : TimeSpan.Zero;
 
 	public static async Task<PlaybackSession> OpenAsync(SegmentProxy proxy, int? segmentLimit, bool opensBestQuality, bool isLicenseServerBehindProxy)
 	{
-		using var http = new HttpClient();
-		var manifest = await DashManifest.LoadAsync(new Uri(proxy.BaseUrl + "manifest.mpd"), http, null, CancellationToken.None);
+		var http = new HttpClient();
+		var document = await DashManifestDocument.DownloadAsync(proxy.Vector.IsBehindProxy ? new(proxy.BaseUrl + "manifest.mpd") : proxy.Vector.ManifestUrl, http, null, CancellationToken.None);
+		if (document.IsLive)
+		{
+			var liveManifest = await LiveDashManifest.OpenAsync(document, http, new MediaRequestHeaders(document.Url, new Dictionary<string, string>()), TimeProvider.System, CancellationToken.None);
+			return OpenBroadcast(proxy, new BroadcastFollower(liveManifest), opensBestQuality);
+		}
+
+		http.Dispose();
+		var manifest = DashManifest.Create(document);
 		var videoTracks = manifest.VideoTracks;
 		var audioTracks = manifest.AudioTracks;
 		if (segmentLimit is int count)
@@ -71,6 +93,40 @@ sealed partial class PlaybackSession : IDisposable
 
 		Console.WriteLine($"  manifest: {duration.TotalSeconds:F2} s, {videoTracks.Count} qualities of {videoTracks[0].SegmentCount} segments, audio {string.Join(", ", audioTracks.Select(t => $"{t.Label} of {t.SegmentCount}"))}");
 		return new PlaybackSession(proxy, openRequest, audioTracks, duration);
+	}
+
+	static PlaybackSession OpenBroadcast(SegmentProxy proxy, BroadcastFollower broadcast, bool opensBestQuality)
+	{
+		var manifest = broadcast.Current;
+		var openRequest = new PlayReadyOpenRequest
+		{
+			VideoTracks = manifest.VideoTracks,
+			VideoTrackIndex = opensBestQuality ? manifest.VideoTracks.Count - 1 : 0,
+			IsLive = true,
+			StartPosition = broadcast.LivePosition,
+			LicenseServerUrl = proxy.Vector.LicenseServerUrl,
+			LicenseRequestHeaders = proxy.Vector.LicenseRequestHeaders.ToDictionary(),
+		};
+
+		Console.WriteLine($"  broadcast: {manifest.VideoTracks.Count} qualities, {manifest.Live}");
+		return new PlaybackSession(proxy, openRequest, manifest.AudioTracks, TimeSpan.Zero, broadcast);
+	}
+
+	// What PlayReadyPlayback does ten times a second
+	async Task FollowBroadcastAsync(BroadcastFollower broadcast, CancellationToken token)
+	{
+		while (!token.IsCancellationRequested)
+		{
+			videoQuality.Update(Player);
+			broadcast.Update(Player, videoQuality, 0);
+			if (broadcast.MustGoToLive)
+			{
+				Console.WriteLine($"  to live, at {broadcast.LivePosition.TotalSeconds:F1} s");
+				Player.Seek(broadcast.LivePosition);
+			}
+
+			await Task.Delay(100, token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+		}
 	}
 
 	static DashTrack TakeSegmentsBefore(DashTrack track, TimeSpan end)
@@ -285,7 +341,12 @@ sealed partial class PlaybackSession : IDisposable
 		Proxy.GetSegmentEvents().Where(e => e.Track == track && e.Kind is SegmentEventKind.Done).Select(e => e.Number).DefaultIfEmpty(-1).Max();
 
 	/// <summary>The number of the first segment of a track. A <see cref="MultiPeriodTestVector"/> counts on from it in the later Periods.</summary>
-	public int FirstNumber => Proxy.Vector is MultiPeriodTestVector ? 1 : checked((int)Video.Periods[0].StartNumber);
+	public int FirstNumber => Proxy.Vector switch
+	{
+		MultiPeriodTestVector => 1,
+		BroadcastTestVector => Proxy.GetSegmentEvents().Min(e => e.Number),
+		_ => checked((int)Video.Periods[0].StartNumber),
+	};
 
 	public int GetLastNumber(DashTrack track) => FirstNumber + track.SegmentCount - 1;
 
@@ -337,5 +398,12 @@ sealed partial class PlaybackSession : IDisposable
 		Console.WriteLine(string.Join(Environment.NewLine, lines));
 	}
 
-	public void Dispose() => Player.Dispose();
+	public void Dispose()
+	{
+		disposalSource.Cancel();
+		followingTask.Wait();
+		disposalSource.Dispose();
+		broadcast?.Dispose();
+		Player.Dispose();
+	}
 }

@@ -385,6 +385,78 @@ public class PlayReadyPlaybackWindowsTests : WinMediaTestBase
 		});
 	}
 
+	[Fact]
+	public async Task ABroadcastOpensNearLiveSeeksWithinWhatItsServerOffersAndEnds()
+	{
+		// Arrange
+		var broadcast = new BroadcastTestVector { SecondsOnAirAtStart = 100, WindowSeconds = 40 };
+		await using var proxy = new SegmentProxy(broadcast);
+		var source = NewTestSource();
+		source.Uri = new Uri(proxy.BaseUrl + "manifest.mpd");
+		var view = NewMediaElement(view =>
+		{
+			view.ShouldAutoPlay = true;
+			view.ShouldMute = true;
+		});
+		var failures = RecordFailures(view);
+		var openedCount = 0;
+		var endedCount = 0;
+		view.MediaOpened += (_, _) => openedCount++;
+		view.MediaEnded += (_, _) => endedCount++;
+
+		// The positions count from the oldest point that the server offered at the opening
+		TimeSpan GetPositionOnAir() => TimeSpan.FromSeconds(broadcast.SecondsOnAir - broadcast.SecondsOnAirAtStart + broadcast.WindowSeconds);
+
+		Task PlayFromAsync(TimeSpan position, string failureMessage) =>
+			WaitUntilOnUiAsync(() => (view.CurrentState is MediaElementState.Playing && view.Position > position) || failures.Any(), failureMessage, openTimeoutMilliseconds);
+
+		await RunInThePageAsync(view, async () =>
+		{
+			// Act
+			view.Source = source;
+			await PlayFromAsync(TimeSpan.FromSeconds(25), "The broadcast never played near live.");
+
+			// Assert
+			Assert.Empty(failures.Select(f => f.ErrorMessage));
+			Assert.Equal(1, openedCount);
+			Assert.Equal(TimeSpan.Zero, view.Duration);
+			Assert.InRange(view.Position, TimeSpan.FromSeconds(25), GetPositionOnAir());
+
+			// Act
+			await view.SeekTo(TimeSpan.Zero);
+			var oldestPosition = view.Position;
+			await PlayFromAsync(oldestPosition + TimeSpan.FromSeconds(1), "The broadcast did not play on from its oldest point.");
+
+			// Assert
+			Assert.InRange(oldestPosition, GetPositionOnAir() - TimeSpan.FromSeconds(broadcast.WindowSeconds + 12), GetPositionOnAir() - TimeSpan.FromSeconds(broadcast.WindowSeconds - 8));
+
+			// Act
+			await view.SeekTo(TimeSpan.FromHours(1));
+			var livePosition = view.Position;
+			await PlayFromAsync(livePosition + TimeSpan.FromSeconds(1), "The broadcast did not play on from live.");
+
+			// Assert
+			Assert.InRange(livePosition, GetPositionOnAir() - TimeSpan.FromSeconds(24), GetPositionOnAir());
+
+			// Act
+			var end = TimeSpan.FromSeconds(broadcast.End() - broadcast.SecondsOnAirAtStart + broadcast.WindowSeconds);
+			await WaitUntilOnUiAsync(() => endedCount > 0 || failures.Any(), "The broadcast never ended.", openTimeoutMilliseconds);
+
+			// Assert
+			Assert.Empty(failures.Select(f => f.ErrorMessage));
+			Assert.Equal(1, endedCount);
+			Assert.InRange(view.Position, end - TimeSpan.FromSeconds(1), end + TimeSpan.FromSeconds(1));
+
+			// Act
+			view.Play();
+			await WaitUntilOnUiAsync(() => (view.CurrentState is MediaElementState.Playing && view.Position < end - TimeSpan.FromSeconds(8)) || failures.Any(), "The broadcast did not play again after its end.", openTimeoutMilliseconds);
+
+			// Assert
+			Assert.Empty(failures.Select(f => f.ErrorMessage));
+			Assert.Equal((1, 1), (openedCount, endedCount));
+		});
+	}
+
 	async Task RunWithAnotherAudioTrackAsync(Func<MediaElement, List<MediaElementState>, TimeSpan, Task> body)
 	{
 		await using var proxy = new SegmentProxy(testVector);

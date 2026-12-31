@@ -530,6 +530,25 @@ public class LiveDashManifestWindowsTests
 		Assert.Equal(expectedMessage, exception.Message);
 	}
 
+	[Theory]
+	[InlineData(0, 50, false, 20)]
+	[InlineData(30, 50, false, 30)]
+	[InlineData(3600, 30, false, 48)]
+	[InlineData(3600, 51, false, 51)]
+	[InlineData(3600, 70, false, 48)]
+	[InlineData(3600, 51, true, 60)]
+	public void ASeekInABroadcastStaysWithinWhatTheServerOffersAndDoesNotGoBackFromLive(int positionSeconds, int currentSeconds, bool isEnded, int expectedSeconds)
+	{
+		// Arrange
+		var window = new DashLiveWindow { Origin = TimeSpan.Zero, Start = Seconds(20), End = Seconds(60), LivePosition = Seconds(48), SegmentDuration = Seconds(4), IsEnded = isEnded };
+
+		// Act
+		var position = BroadcastFollower.ClampToTheWindow(Seconds(positionSeconds), Seconds(currentSeconds), window);
+
+		// Assert
+		Assert.Equal(Seconds(expectedSeconds), position);
+	}
+
 	[Fact]
 	public async Task ABroadcastThatDoesNotSayHowLongItKeepsItsSegmentsOffersTheLastHours()
 	{

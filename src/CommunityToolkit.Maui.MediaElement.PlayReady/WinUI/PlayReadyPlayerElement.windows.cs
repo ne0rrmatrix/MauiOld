@@ -111,10 +111,10 @@ sealed partial class PlayReadyPlayerElement : Grid, IDisposable
 	/// <summary>Gets what the media does.</summary>
 	public PlayReadyPlaybackState State { get; private set; }
 
-	/// <summary>Gets the playback position.</summary>
+	/// <summary>Gets the playback position. In a broadcast, it counts from the oldest point that the server offered when the media was opened.</summary>
 	public TimeSpan Position { get; private set; }
 
-	/// <summary>Gets the duration of the media, <see cref="TimeSpan.Zero"/> while it is not known.</summary>
+	/// <summary>Gets the duration of the media, <see cref="TimeSpan.Zero"/> while it is not known and for a broadcast.</summary>
 	public TimeSpan Duration { get; private set; }
 
 	/// <summary>Gets the width of the best quality of the video in pixels, 0 while it is not known.</summary>
@@ -240,11 +240,17 @@ sealed partial class PlayReadyPlayerElement : Grid, IDisposable
 		openCancellation = cancellation;
 		var mediaRequestHeaders = new MediaRequestHeaders(source.ManifestUrl, source.MediaRequestHeaders);
 		DashManifest manifest;
+		BroadcastFollower? broadcast = null;
 		try
 		{
 			// Resumes on the UI thread: the playback uses XAML objects
-			manifest = await LoadManifestAsync(source, mediaRequestHeaders, cancellation.Token);
+			(manifest, broadcast) = await LoadManifestAsync(source, mediaRequestHeaders, cancellation.Token);
 			cancellation.Token.ThrowIfCancellationRequested();
+		}
+		catch
+		{
+			broadcast?.Dispose();
+			throw;
 		}
 		finally
 		{
@@ -258,11 +264,13 @@ sealed partial class PlayReadyPlayerElement : Grid, IDisposable
 		{
 			VideoTracks = manifest.VideoTracks,
 			Duration = manifest.Duration,
+			IsLive = broadcast is not null,
+			StartPosition = broadcast?.LivePosition ?? TimeSpan.Zero,
 			LicenseServerUrl = source.LicenseServerUrl,
 			LicenseRequestHeaders = source.LicenseRequestHeaders.ToDictionary(),
 			SegmentRequestHeaders = mediaRequestHeaders.GetHeadersFor(manifest.Url),
 		};
-		playback = new PlayReadyPlayback(request, manifest.AudioTracks, manifest.CaptionTracks, this, Overlay) { IsLooping = IsLooping };
+		playback = new PlayReadyPlayback(request, manifest.AudioTracks, manifest.CaptionTracks, broadcast, this, Overlay) { IsLooping = IsLooping };
 		playback.SetVolume(Volume);
 		playback.SetIsMuted(IsMuted);
 		playback.SetSpeed(Speed);
@@ -280,7 +288,10 @@ sealed partial class PlayReadyPlayerElement : Grid, IDisposable
 	public void Stop() => playback?.Stop();
 
 	/// <summary>Moves to <paramref name="position"/>.</summary>
-	/// <param name="position">The position to move to. One outside the media moves to its start or end.</param>
+	/// <param name="position">
+	/// The position to move to. One outside the media moves to its start or end, and in a broadcast to the oldest point that the server still offers or
+	/// to live.
+	/// </param>
 	public void Seek(TimeSpan position) => playback?.Seek(position);
 
 	/// <summary>Closes the media, or cancels its opening. The element can open other media afterwards.</summary>
@@ -348,12 +359,20 @@ sealed partial class PlayReadyPlayerElement : Grid, IDisposable
 		MediaFailed?.Invoke(this, message);
 	}
 
-	static async Task<DashManifest> LoadManifestAsync(PlayReadyMediaSource source, MediaRequestHeaders headers, CancellationToken token)
+	static async Task<(DashManifest Manifest, BroadcastFollower? Broadcast)> LoadManifestAsync(PlayReadyMediaSource source, MediaRequestHeaders headers, CancellationToken token)
 	{
+		var httpClient = DownloadClient.Create(TimeSpan.FromSeconds(30));
+		LiveDashManifest? liveManifest = null;
 		try
 		{
-			using var httpClient = DownloadClient.Create(TimeSpan.FromSeconds(30));
-			return await DashManifest.LoadAsync(source.ManifestUrl, httpClient, headers, token);
+			var document = await DashManifestDocument.DownloadAsync(source.ManifestUrl, httpClient, headers, token);
+			if (!document.IsLive)
+			{
+				return (DashManifest.Create(document), null);
+			}
+
+			liveManifest = await LiveDashManifest.OpenAsync(document, httpClient, headers, TimeProvider.System, token);
+			return (liveManifest.Current, new BroadcastFollower(liveManifest));
 		}
 		catch (NotSupportedException ex)
 		{
@@ -364,6 +383,14 @@ sealed partial class PlayReadyPlayerElement : Grid, IDisposable
 		{
 			// The host only: the path and the query of the URL can carry the app's tokens
 			throw new InvalidOperationException($"The DASH manifest from {source.ManifestUrl.Host} could not be read: {ex.Message}", ex);
+		}
+		finally
+		{
+			// A broadcast goes on downloading its manifest
+			if (liveManifest is null)
+			{
+				httpClient.Dispose();
+			}
 		}
 	}
 
