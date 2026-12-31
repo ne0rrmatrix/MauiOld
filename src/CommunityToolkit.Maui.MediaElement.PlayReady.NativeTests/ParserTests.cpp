@@ -988,6 +988,125 @@ namespace
         ExpectTrue(!timeline.IsEstimated(4) && !timeline.IsEstimated(5), "the only segment of a Period");
     }
 
+    // The segments of a broadcast, of 2 s, from the one that starts at `firstStart` seconds. One Period starts every 10 s.
+    SegmentTimeline NewBroadcastTimeline(int firstStart, int count)
+    {
+        SegmentTimeline timeline;
+        for (int i = 0; i <= count; i++)
+        {
+            const int start = firstStart + 2 * i;
+            timeline.boundaries.push_back(start * second);
+            if (i == count) break;
+            timeline.urls.push_back(L"at" + std::to_wstring(start));
+            if (i == 0 || start % 10 == 0)
+            {
+                TrackPeriod period;
+                period.start = start / 10 * 10 * second;
+                period.initUrl = L"init" + std::to_wstring(start / 10);
+                period.firstSegment = i;
+                timeline.periods.push_back(period);
+            }
+        }
+        return timeline;
+    }
+
+    void ANewerListOfABroadcastKeepsTheNumbersOfItsSegments()
+    {
+        // Arrange: the segments from 0 to 12 s have the numbers 0 to 5, and the next one to fetch is not there yet
+        const auto opened = NewBroadcastTimeline(0, 6);
+        auto newer = NewBroadcastTimeline(4, 6);
+
+        // Act
+        newer.ContinueNumbersOf(opened, 6);
+
+        // Assert
+        ExpectTrue(newer.first == 2 && newer.End() == 8, "the numbers of the first and the last segment");
+        ExpectTrue(newer.UrlOf(2) == opened.UrlOf(2) && newer.UrlOf(5) == opened.UrlOf(5) && newer.UrlOf(6) == L"at12", "the same segments");
+        ExpectTrue(newer.StartOf(6) == 12 * second && newer.StartOf(8) == 16 * second, "the times");
+        ExpectTrue(newer.IndexAt(13 * second) == 6 && newer.FirstFrom(5 * second) == 3, "a segment for a time");
+        ExpectTrue(newer.IndexAt(0) == 2 && newer.FirstFrom(60 * second) == 8, "times outside the list");
+        ExpectTrue(newer.PeriodOf(4) == 0 && newer.PeriodOf(5) == 1, "the Periods");
+        ExpectTrue(!newer.Has(1) && newer.Has(2) && newer.Has(7) && !newer.Has(8), "the segments that it has");
+    }
+
+    void AListWithoutTheNextSegmentStartsAfterIt()
+    {
+        // Arrange
+        auto newer = NewBroadcastTimeline(8, 6);
+
+        // Act: the viewer paused, and the feeder still has to fetch the segment at 2 s
+        newer.ContinueNumbersOf(NewBroadcastTimeline(0, 6), 1);
+
+        // Assert
+        ExpectTrue(newer.first == 4 && newer.UrlOf(4) == L"at8", "the numbers of the segments that both lists have");
+    }
+
+    void AListAfterAGapLeavesANumberOut()
+    {
+        // Arrange
+        auto adjacent = NewBroadcastTimeline(12, 3), later = NewBroadcastTimeline(60, 3);
+
+        // Act
+        adjacent.ContinueNumbersOf(NewBroadcastTimeline(0, 6), 6);
+        later.ContinueNumbersOf(NewBroadcastTimeline(0, 6), 6);
+
+        // Assert
+        ExpectTrue(adjacent.first == 6, "a list that starts where the older one ends");
+        ExpectTrue(later.first == 7, "a list that starts later");
+    }
+
+    void AListThatEndsEarlierKeepsItsNumbers()
+    {
+        // Arrange: a server that is behind, and a broadcast whose last segment is shorter than announced
+        auto behind = NewBroadcastTimeline(2, 4), shorter = NewBroadcastTimeline(4, 4);
+        shorter.boundaries.back() = 10 * second + second / 2;
+
+        // Act
+        behind.ContinueNumbersOf(NewBroadcastTimeline(0, 6), 6);
+        shorter.ContinueNumbersOf(NewBroadcastTimeline(0, 6), 6);
+
+        // Assert
+        ExpectTrue(behind.first == 1 && behind.End() == 5, "the list of a server that is behind");
+        ExpectTrue(shorter.first == 2 && shorter.End() == 6, "the list with a short last segment");
+    }
+
+    void QualitiesOfABroadcastAreComparedByTheTimesOfTheirCommonSegments()
+    {
+        // Arrange
+        const auto playing = NewBroadcastTimeline(0, 6);
+        auto newer = NewBroadcastTimeline(4, 6), otherTimes = NewBroadcastTimeline(0, 6), otherPeriods = NewBroadcastTimeline(0, 6);
+        newer.ContinueNumbersOf(playing, 6);
+        otherTimes.boundaries[3] += second;
+        otherPeriods.periods[1].firstSegment = 4;
+        auto withoutCommonSegments = NewBroadcastTimeline(60, 6);
+        withoutCommonSegments.ContinueNumbersOf(playing, 6);
+
+        // Act & Assert
+        ExpectTrue(newer.HasSameSegments(playing) && playing.HasSameSegments(newer), "a list that is newer");
+        ExpectTrue(!otherTimes.HasSameSegments(playing), "a segment that starts at another time");
+        ExpectTrue(!otherPeriods.HasSameSegments(playing), "a segment that is in another Period");
+        ExpectTrue(!withoutCommonSegments.HasSameSegments(playing), "no segment in common");
+    }
+
+    void AnUpdateKeepsWhatIsKnownOfThePeriodsThatAreLeft()
+    {
+        // Arrange
+        FetchedTrack track(cenc::TrackKind::Video, NewBroadcastTimeline(0, 12));
+        const auto secondFormat = std::make_shared<const cenc::InitInfo>();
+        track.formats[0] = std::make_shared<const cenc::InitInfo>();
+        track.formats[1] = secondFormat;
+        track.missingSegments = { 4, 9 };
+
+        // Act
+        track.UpdateSegments(NewBroadcastTimeline(10, 12), 12);
+
+        // Assert
+        ExpectTrue(track.segments.first == 5 && track.formats.size() == 3, "the new list");
+        ExpectTrue(track.formats[0] == secondFormat, "the init segment of the Period that is left is not fetched again");
+        ExpectTrue(!track.formats[1] && !track.formats[2], "the others are fetched when they are needed");
+        ExpectTrue(track.missingSegments == std::set<int>{ 9 }, "the missing segments that are left");
+    }
+
     // ── The timeline of the presentation ─────────────────────────────────────────────────────────────────────────────
 
     std::shared_ptr<const cenc::InitInfo> NewFormat(cenc::TrackKind kind, uint64_t timescale)
@@ -1174,7 +1293,7 @@ namespace
     void OnlyAFailureThatCanPassIsAConnectionFailure()
     {
         // Act & Assert
-        for (int status : { (int)HRESULT_FROM_WIN32(ERROR_TIMEOUT), (int)0x80072EFD, 408, 429, 500, 503 })
+        for (int status : { (int)HRESULT_FROM_WIN32(ERROR_TIMEOUT), (int)0x80072EFD, 408, 425, 429, 500, 503 })
             ExpectTrue(FailureOf(status) == FetchResult::NoConnection, StatusText(status).c_str());
         for (int status : { 200, 401, 403, 404, 410, kResponseTooLarge })
             ExpectTrue(FailureOf(status) == FetchResult::Failed, StatusText(status).c_str());
@@ -1411,6 +1530,12 @@ namespace
         { "APeriodKeepsTheHeaderThatTheManifestHasForIt", APeriodKeepsTheHeaderThatTheManifestHasForIt },
         { "EveryPeriodOfATimelineHasAnInitSegmentAndSegments", EveryPeriodOfATimelineHasAnInitSegmentAndSegments },
         { "OnlyTheLastSegmentOfAPeriodWithoutATimelineIsEstimated", OnlyTheLastSegmentOfAPeriodWithoutATimelineIsEstimated },
+        { "ANewerListOfABroadcastKeepsTheNumbersOfItsSegments", ANewerListOfABroadcastKeepsTheNumbersOfItsSegments },
+        { "AListWithoutTheNextSegmentStartsAfterIt", AListWithoutTheNextSegmentStartsAfterIt },
+        { "AListAfterAGapLeavesANumberOut", AListAfterAGapLeavesANumberOut },
+        { "AListThatEndsEarlierKeepsItsNumbers", AListThatEndsEarlierKeepsItsNumbers },
+        { "QualitiesOfABroadcastAreComparedByTheTimesOfTheirCommonSegments", QualitiesOfABroadcastAreComparedByTheTimesOfTheirCommonSegments },
+        { "AnUpdateKeepsWhatIsKnownOfThePeriodsThatAreLeft", AnUpdateKeepsWhatIsKnownOfThePeriodsThatAreLeft },
         { "SamplesMoveToWhereTheirPeriodPlays", SamplesMoveToWhereTheirPeriodPlays },
         { "MediaFromBeforeItsPeriodIsCutFromAudioAndOnlyDecodedAsVideo", MediaFromBeforeItsPeriodIsCutFromAudioAndOnlyDecodedAsVideo },
         { "MediaFromAfterItsPeriodIsCut", MediaFromAfterItsPeriodIsCut },

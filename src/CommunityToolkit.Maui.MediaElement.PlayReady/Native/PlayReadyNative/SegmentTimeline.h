@@ -44,31 +44,76 @@ struct TrackPeriod
     bool isLastSegmentEstimated = false;   // the manifest does not list the segments, so the last one can be missing
 };
 
+// Segments have a number, which they keep: the buffer, the seeks and the quality switch all use it. In a broadcast, new segments come at
+// the end and old ones leave at the start, so that the first one has a number other than 0.
 struct SegmentTimeline
 {
     std::vector<std::wstring> urls;
     // In units of 100 ns: the start of every segment, and the end of the last one
     std::vector<int64_t> boundaries;
     std::vector<TrackPeriod> periods;
+    int first = 0;
 
     int Count() const { return (int)urls.size(); }
 
-    // The start of segment `index`, or the end of the media for the index after the last one
-    int64_t StartOf(int index) const { return boundaries[(size_t)index]; }
+    // The number after the last segment
+    int End() const { return first + Count(); }
+
+    bool Has(int segment) const { return segment >= first && segment < End(); }
+
+    const std::wstring& UrlOf(int segment) const { return urls[(size_t)(segment - first)]; }
+
+    // The start of a segment, or the end of the media for End()
+    int64_t StartOf(int segment) const { return boundaries[(size_t)(segment - first)]; }
 
     // The segment that contains `time`: the first or the last one for a time outside the media
     int IndexAt(int64_t time) const
     {
         const auto next = std::upper_bound(boundaries.begin(), boundaries.end(), time);
-        return std::clamp((int)(next - boundaries.begin()) - 1, 0, Count() - 1);
+        return first + std::clamp((int)(next - boundaries.begin()) - 1, 0, Count() - 1);
     }
 
-    // The first segment that starts at `time` or later, or Count() when none does
+    // The first segment that starts at `time` or later, or End() when none does
     int FirstFrom(int64_t time) const
     {
         const auto next = std::lower_bound(boundaries.begin(), boundaries.end(), time);
-        return (std::min)((int)(next - boundaries.begin()), Count());
+        return first + (std::min)((int)(next - boundaries.begin()), Count());
     }
+
+    // The segment that starts nearest to `time`, or End() when the end of the media is nearer
+    int NearestTo(int64_t time) const
+    {
+        const int segment = IndexAt(time);
+        return time - StartOf(segment) > StartOf(segment + 1) - time ? segment + 1 : segment;
+    }
+
+    // Numbers the segments of a newer list as `previous` does, up to `next`, the next one to fetch. What follows can change: a broadcast can
+    // still cut a segment short for an advertisement.
+    void ContinueNumbersOf(const SegmentTimeline& previous, int next)
+    {
+        // The start of a segment that both lists have, as near to `next` as possible
+        const int64_t nextTime = previous.StartOf(std::clamp(next, previous.first, previous.End()));
+        const int64_t time = std::clamp(nextTime, StartOf(first), StartOf(End() - 1));
+        const bool isAfterAGap = time - previous.StartOf(previous.End()) > (StartOf(first + 1) - StartOf(first)) / 2;
+        // A number is left out for the gap: the buffer counts as unbroken where the numbers are
+        const int newFirst = isAfterAGap ? previous.End() + 1 : previous.NearestTo(time) - (NearestTo(time) - first);
+        for (TrackPeriod& period : periods) period.firstSegment += newFirst - first;
+        first = newFirst;
+    }
+
+    // Whether the segments that both lists have start at the same times, in the same Periods. One of two qualities of a broadcast can have
+    // a newer segment than the other.
+    bool HasSameSegments(const SegmentTimeline& other) const
+    {
+        const int from = (std::max)(first, other.first), to = (std::min)(End(), other.End());
+        for (int segment = from; segment < to; segment++)
+        {
+            if (StartOf(segment) != other.StartOf(segment) || StartOfPeriodOf(segment) != other.StartOfPeriodOf(segment)) return false;
+        }
+        return from < to;
+    }
+
+    int64_t StartOfPeriodOf(int segment) const { return periods[(size_t)PeriodOf(segment)].start; }
 
     int PeriodOf(int segment) const
     {
@@ -82,7 +127,7 @@ struct SegmentTimeline
     bool IsEstimated(int segment) const
     {
         const int period = PeriodOf(segment);
-        const bool isLast = segment + 1 == Count() || PeriodOf(segment + 1) != period;
+        const bool isLast = segment + 1 == End() || PeriodOf(segment + 1) != period;
         return periods[(size_t)period].isLastSegmentEstimated && isLast && segment > periods[(size_t)period].firstSegment;
     }
 
@@ -123,5 +168,5 @@ struct SegmentTimeline
 // video: it is fetched up to where the video ends, and to its own end once the video is complete.
 static bool IsAudioBehindVideo(const SegmentTimeline& video, int nextVideo, const SegmentTimeline& audio, int nextAudio)
 {
-    return nextAudio < audio.Count() && (nextVideo >= video.Count() || audio.StartOf(nextAudio) < video.StartOf(nextVideo));
+    return nextAudio < audio.End() && (nextVideo >= video.End() || audio.StartOf(nextAudio) < video.StartOf(nextVideo));
 }

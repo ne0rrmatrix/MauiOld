@@ -1748,7 +1748,8 @@ static winrt::com_ptr<IMFStreamDescriptor> BuildStreamDescriptor(DWORD streamId,
 /// streaming build: deriving the presentation duration from the samples in hand would declare the track to be as long as
 /// the initial burst (~16s), and the media engine then treats every later position as past the end — the seek bar pins,
 /// the clock overshoots ("0:36 / 0:08"), and Play() after a Pause does nothing because the presentation already ended.</param>
-static winrt::com_ptr<CencMediaSource> BuildCencSource(std::vector<CencTrackFeed>&& tracks, bool streaming, uint64_t totalDuration100ns)
+/// <param name="isLive">Whether it is a broadcast, which has no duration.</param>
+static winrt::com_ptr<CencMediaSource> BuildCencSource(std::vector<CencTrackFeed>&& tracks, bool streaming, uint64_t totalDuration100ns, bool isLive = false)
 {
     auto source = winrt::make_self<CencMediaSource>();
     std::vector<winrt::com_ptr<IMFStreamDescriptor>> descriptors;
@@ -1775,7 +1776,7 @@ static winrt::com_ptr<CencMediaSource> BuildCencSource(std::vector<CencTrackFeed
     for (auto const& descriptor : descriptors) descriptorPointers.push_back(descriptor.get());
     winrt::check_hresult(MFCreatePresentationDescriptor((DWORD)descriptorPointers.size(), descriptorPointers.data(), source->m_pd.put()));
     for (DWORD i = 0; i < (DWORD)descriptorPointers.size(); i++) source->m_pd->SelectStream(i);
-    if (duration) source->m_pd->SetUINT64(MF_PD_DURATION, duration);
+    if (duration && !isLive) source->m_pd->SetUINT64(MF_PD_DURATION, duration);
     return source;
 }
 

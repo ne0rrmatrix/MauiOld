@@ -657,6 +657,7 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 		public int VideoTrackIndex;
 		public int SurfaceWidth;
 		public int SurfaceHeight;
+		public int IsLive;
 	}
 
 	static partial class Native
