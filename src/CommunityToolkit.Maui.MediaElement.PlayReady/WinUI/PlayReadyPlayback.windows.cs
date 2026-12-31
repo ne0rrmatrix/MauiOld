@@ -209,6 +209,12 @@ sealed partial class PlayReadyPlayback : IDisposable
 			// Playing is reported again once the media plays on
 			lastState = PlayReadyNativeState.Loading;
 			element.ReportStateChanged(PlayReadyPlaybackState.Buffering);
+
+			// The app can open other media from this event. Nothing would dispose the player that is created below then.
+			if (isDisposed)
+			{
+				return;
+			}
 		}
 
 		nativePlayer.Dispose();
