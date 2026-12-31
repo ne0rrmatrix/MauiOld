@@ -11,6 +11,9 @@ sealed record PlaybackScenario(string Name, string Description, Func<PlaybackSes
 	/// <summary>The stream it plays.</summary>
 	public TestVector Vector { get; init; } = new AxinomTestVector();
 
+	/// <summary>The streams that it plays at the same time as <see cref="Vector"/>.</summary>
+	public IReadOnlyList<TestVector> OtherVectors { get; init; } = [];
+
 	/// <summary>Whether it opens with the best quality of the video instead of the lowest.</summary>
 	public bool OpensBestQuality { get; init; }
 
@@ -78,11 +81,11 @@ static class PlaybackScenarios
 		new("qualitydown", "when the connection becomes slow, 1080p video becomes small enough to play on without standing still", ConnectionThatBecomesSlow_PlaysALowerQuality) { OpensBestQuality = true },
 		new("qualityaudio", "another audio track keeps the 1080p video", AnotherAudioTrack_KeepsTheQuality),
 		new("together", "six processes that open protected media at the same time all play it", SeveralProcesses_AllPlay, shortMediaSegmentCount),
-		new("two", "two protected videos with different keys play at the same time, and closing one does not disturb the other", session => OtherVideos_PlayAtTheSameTime(session, new MicrosoftTestVector(unrestrictedLicense))),
-		new("twoclear", "two videos that are not encrypted play at the same time, and closing one does not disturb the other", session => OtherVideos_PlayAtTheSameTime(session, CreateClearVideo())) { Vector = CreateClearVideo() },
-		new("twostored", "two videos with the same stored license play at the same time, and closing one leaves the license of the other", session => OtherVideos_PlayAtTheSameTime(session, new MicrosoftTestVector(storedLicense))) { Vector = new MicrosoftTestVector(storedLicense), HasOwnLicenseStore = true },
-		new("twohardware", "two videos for hardware DRM only play at the same time, and closing one does not disturb the other", session => OtherVideos_PlayAtTheSameTime(session, CreateHardwareDrmVideo(has288pVideo: true))) { Vector = CreateHardwareDrmVideo(has288pVideo: true) },
-		new("four", "four protected videos play at the same time, and closing three does not disturb the other", session => OtherVideos_PlayAtTheSameTime(session, new MicrosoftTestVector(unrestrictedLicense), new AxinomTestVector(hasSeveralKeys: true), new AxinomMultiFormatTestVector("Cbcs"))),
+		CreateSimultaneousScenario("two", "two protected videos with different keys play at the same time, and closing one does not disturb the other", new AxinomTestVector(), new MicrosoftTestVector(unrestrictedLicense)),
+		CreateSimultaneousScenario("twoclear", "two videos that are not encrypted play at the same time, and closing one does not disturb the other", CreateClearVideo(), CreateClearVideo()),
+		CreateSimultaneousScenario("twostored", "two videos with the same stored license play at the same time, and closing one leaves the license of the other", new MicrosoftTestVector(storedLicense), new MicrosoftTestVector(storedLicense)) with { HasOwnLicenseStore = true },
+		CreateSimultaneousScenario("twohardware", "two videos for hardware DRM only play at the same time, and closing one does not disturb the other", CreateHardwareDrmVideo(has288pVideo: true), CreateHardwareDrmVideo(has288pVideo: true)),
+		CreateSimultaneousScenario("four", "four protected videos play at the same time, and closing three does not disturb the other", new AxinomTestVector(), new MicrosoftTestVector(unrestrictedLicense), new AxinomTestVector(hasSeveralKeys: true), new AxinomMultiFormatTestVector("Cbcs")),
 		new(cbcsScenarioName, "media encrypted with cbcs gets a license and plays 8 s", ProtectedMedia_GetsALicenseAndPlays) { Vector = new AxinomMultiFormatTestVector("Cbcs") },
 		new("cbcsseek", "media encrypted with cbcs: a seek to 10 min fetches the segments that contain it and plays on", SeekFarAhead_FetchesTheSegmentsOfBothTracksThatContainIt) { Vector = new AxinomMultiFormatTestVector("Cbcs") },
 		new("cbcsquality", "media encrypted with cbcs: the video becomes 1080p without standing still", FastConnection_PlaysTheBestQuality) { Vector = new AxinomMultiFormatTestVector("Cbcs") },
@@ -146,6 +149,9 @@ static class PlaybackScenarios
 		// Assert
 		await session.PlaySmoothlyToAsync(8_000, TimeSpan.FromSeconds(48), "playback never reached 8 s");
 	}
+
+	static PlaybackScenario CreateSimultaneousScenario(string name, string description, TestVector vector, params IReadOnlyList<TestVector> otherVectors) =>
+		new(name, description, session => OtherVideos_PlayAtTheSameTime(session, otherVectors)) { Vector = vector, OtherVectors = otherVectors };
 
 	static async Task OtherVideos_PlayAtTheSameTime(PlaybackSession session, params IReadOnlyList<TestVector> otherVectors)
 	{

@@ -34,15 +34,18 @@ public class PlayReadyPlaybackWindowsTests : WinMediaTestBase
 
 	static readonly AxinomTestVector testVector = new();
 
-	static async Task RequireTestServersAsync()
+	static async Task RequireTestServersAsync(params IReadOnlyList<TestVector> vectors)
 	{
 		DeviceTestCapabilities.SkipIfDeclaredMissing(DeviceTestCapabilities.PlayReadyTestServers);
 		string? unavailableReason = null;
 		try
 		{
 			using var httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
-			using var response = await httpClient.GetAsync(testVector.ManifestUrl);
-			response.EnsureSuccessStatusCode();
+			foreach (var vector in vectors)
+			{
+				using var response = await httpClient.GetAsync(vector.ManifestUrl);
+				response.EnsureSuccessStatusCode();
+			}
 		}
 		catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
 		{
@@ -67,15 +70,13 @@ public class PlayReadyPlaybackWindowsTests : WinMediaTestBase
 	}
 
 	// Its video goes up to 4096 x 1828, and becomes better than 1280 x 720 after some seconds on a fast connection
-	static UriMediaSource NewTestSourceWhoseLicenseAllows720p()
+	static readonly MicrosoftTestVector testVectorWhoseLicenseAllows720p = new("maxres:1280x720,allowunknownhd:true");
+
+	static UriMediaSource NewTestSourceWhoseLicenseAllows720p() => new()
 	{
-		var vector = new MicrosoftTestVector("maxres:1280x720,allowunknownhd:true");
-		return new UriMediaSource
-		{
-			Uri = vector.ManifestUrl,
-			DrmConfiguration = new DrmConfiguration { Scheme = DrmScheme.PlayReady, LicenseServerUrl = vector.LicenseServerUrl },
-		};
-	}
+		Uri = testVectorWhoseLicenseAllows720p.ManifestUrl,
+		DrmConfiguration = new DrmConfiguration { Scheme = DrmScheme.PlayReady, LicenseServerUrl = testVectorWhoseLicenseAllows720p.LicenseServerUrl },
+	};
 
 	Task RunInThePageAsync(MediaElement view, Func<Task> body, IProtectedMediaPlayerFactory? factory = null) => RunInThePageAsync([view], body, factory);
 
@@ -94,7 +95,7 @@ public class PlayReadyPlaybackWindowsTests : WinMediaTestBase
 			}
 		});
 		await RequireMediaPlayerAsync();
-		await RequireTestServersAsync();
+		await RequireTestServersAsync(testVector);
 
 		var handlers = new List<WinMediaHandler>();
 		foreach (var view in views)
@@ -172,8 +173,9 @@ public class PlayReadyPlaybackWindowsTests : WinMediaTestBase
 	{
 		// Arrange
 		SetupWindowsBuilder();
-		await RequireTestServersAsync();
-		PlayReadyMediaSource[] sources = [.. new TestVector[] { testVector, new MicrosoftTestVector("allowunknownhd:true") }.Select(vector => new PlayReadyMediaSource
+		TestVector[] vectors = [testVector, new MicrosoftTestVector("allowunknownhd:true")];
+		await RequireTestServersAsync(vectors);
+		PlayReadyMediaSource[] sources = [.. vectors.Select(vector => new PlayReadyMediaSource
 		{
 			ManifestUrl = vector.ManifestUrl,
 			LicenseServerUrl = vector.LicenseServerUrl,
@@ -311,6 +313,7 @@ public class PlayReadyPlaybackWindowsTests : WinMediaTestBase
 	public async Task ProtectedMediaPlaysOnWhenItsLicenseDoesNotAllowTheBetterQualities()
 	{
 		// Arrange
+		await RequireTestServersAsync(testVectorWhoseLicenseAllows720p);
 		var view = NewMediaElement(view =>
 		{
 			view.ShouldAutoPlay = true;

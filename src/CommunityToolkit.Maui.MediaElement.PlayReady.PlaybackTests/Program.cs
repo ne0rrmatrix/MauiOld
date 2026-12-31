@@ -57,7 +57,7 @@ static class Program
 	{
 		// A test server that is down says nothing about this code, so it must not fail the build
 		var unreachableVectors = new HashSet<string>(StringComparer.Ordinal);
-		foreach (var vector in scenarios.Select(s => s.Vector).DistinctBy(v => v.Name))
+		foreach (var vector in scenarios.SelectMany(GetVectors).DistinctBy(v => v.Name))
 		{
 			if (!await CanReachAsync(vector))
 			{
@@ -69,7 +69,7 @@ static class Program
 		var results = new List<(string Name, string Result, bool HasFailed)>();
 		foreach (var scenario in scenarios)
 		{
-			if (unreachableVectors.Contains(scenario.Vector.Name))
+			if (GetVectors(scenario).Any(v => unreachableVectors.Contains(v.Name)))
 			{
 				results.Add((scenario.Name, "SKIPPED", false));
 				continue;
@@ -121,6 +121,8 @@ static class Program
 		Console.WriteLine($"{passedCount} of {results.Count} PlayReady playback scenarios passed");
 		return (int)(results.Any(r => r.HasFailed) ? ScenarioExitCode.Failed : ScenarioExitCode.Passed);
 	}
+
+	static IEnumerable<TestVector> GetVectors(PlaybackScenario scenario) => [scenario.Vector, .. scenario.OtherVectors];
 
 	static async Task<ScenarioExitCode> RunScenarioAsync(PlaybackScenario scenario)
 	{
