@@ -950,6 +950,23 @@ namespace
         ExpectTrue(!canCreate({ { L"i0", second, 0, 0 }, { L"i1", second, 0, 1 } }, refused), "Periods that start at the same time");
     }
 
+    void OnlyTheLastSegmentOfAPeriodWithoutATimelineIsEstimated()
+    {
+        // Arrange
+        const std::vector<int64_t> boundaries{ 0, second, 2 * second, 3 * second, 4 * second, 5 * second, 6 * second };
+        SegmentTimeline timeline;
+
+        // Act
+        const bool wasCreated = SegmentTimeline::TryCreate(NewNativeTrack({ { L"i0", 0, 0, 0, 0, nullptr, 1 }, { L"i1", 2 * second, 0, 2, 0, nullptr, 0 },
+            { L"i2", 4 * second, 0, 4, 0, nullptr, 1 }, { L"i3", 5 * second, 0, 5, 0, nullptr, 1 } }, L"a\nb\nc\nd\ne\nf", boundaries), timeline);
+
+        // Assert
+        ExpectTrue(wasCreated, "the timeline");
+        ExpectTrue(!timeline.IsEstimated(0) && timeline.IsEstimated(1), "the last segment of the first Period");
+        ExpectTrue(!timeline.IsEstimated(2) && !timeline.IsEstimated(3), "the manifest lists the segments of the second Period");
+        ExpectTrue(!timeline.IsEstimated(4) && !timeline.IsEstimated(5), "the only segment of a Period");
+    }
+
     // ── The timeline of the presentation ─────────────────────────────────────────────────────────────────────────────
 
     std::shared_ptr<const cenc::InitInfo> NewFormat(cenc::TrackKind kind, uint64_t timescale)
@@ -1371,6 +1388,7 @@ namespace
         { "ATimelineNeedsAUrlForEverySegmentAndAscendingTimes", ATimelineNeedsAUrlForEverySegmentAndAscendingTimes },
         { "APeriodKeepsTheHeaderThatTheManifestHasForIt", APeriodKeepsTheHeaderThatTheManifestHasForIt },
         { "EveryPeriodOfATimelineHasAnInitSegmentAndSegments", EveryPeriodOfATimelineHasAnInitSegmentAndSegments },
+        { "OnlyTheLastSegmentOfAPeriodWithoutATimelineIsEstimated", OnlyTheLastSegmentOfAPeriodWithoutATimelineIsEstimated },
         { "SamplesMoveToWhereTheirPeriodPlays", SamplesMoveToWhereTheirPeriodPlays },
         { "MediaFromBeforeItsPeriodIsCutFromAudioAndOnlyDecodedAsVideo", MediaFromBeforeItsPeriodIsCutFromAudioAndOnlyDecodedAsVideo },
         { "MediaFromAfterItsPeriodIsCut", MediaFromAfterItsPeriodIsCut },

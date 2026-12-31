@@ -1410,6 +1410,8 @@ struct FetchedTrack
     std::vector<std::shared_ptr<const cenc::InitInfo>> formats;   // what the init segment of each Period says, null until it is needed
     std::shared_ptr<const cenc::InitInfo> encryptedFormat;        // the first encrypted one: the others must have its scheme
     HRESULT licenseError = S_OK;                                  // why the license for the segment fetched last was refused
+    bool isSegmentMissing = false;                                // whether the server answered 404 to the segment fetched last
+    std::set<int> missingSegments;                                // the estimated ones that the server does not have
 
     FetchedTrack() = default;
     FetchedTrack(cenc::TrackKind trackKind, SegmentTimeline timeline)
@@ -1515,6 +1517,8 @@ FetchResult PlaybackSession::FindEncryptedFormat(FetchedTrack& track, const std:
 FetchResult PlaybackSession::FetchSegment(FetchedTrack& track, int segment, const std::function<bool()>& cancel, std::vector<cenc::Sample>& samples)
 {
     track.licenseError = S_OK;
+    track.isSegmentMissing = false;
+    if (track.missingSegments.count(segment)) return FetchResult::Fetched;
     const int periodIndex = track.segments.PeriodOf(segment);
     const FetchResult result = FetchFormat(track, periodIndex, cancel);
     if (result != FetchResult::Fetched) return result;
@@ -1523,6 +1527,8 @@ FetchResult PlaybackSession::FetchSegment(FetchedTrack& track, int segment, cons
     if (status != 200 || bytes.empty())
     {
         if (!cancel()) LogLine(std::string("[cenc] ") + track.Name() + " segment " + std::to_string(segment) + " failed (" + StatusText(status) + ")");
+        constexpr int kNotFound = 404;
+        track.isSegmentMissing = status == kNotFound;
         return FailureOf(status);
     }
     const TrackPeriod& period = track.segments.periods[(size_t)periodIndex];
@@ -1532,6 +1538,16 @@ FetchResult PlaybackSession::FetchSegment(FetchedTrack& track, int segment, cons
     uint64_t decodeTicks = (uint64_t)MFllMulDiv(mediaTime, (LONGLONG)format->timescale, 10'000'000, 0);
     cenc::ParseSegment(bytes, *format, samples, decodeTicks);
     cenc::PlaceOnTimeline(samples, format, segment, period.start, period.end, period.timeOffset);
+    return FetchResult::Fetched;
+}
+
+// The result of the last attempt to fetch `segment`. An estimated segment that the server does not have is no failure: the media ends,
+// or goes on with the next Period, where the segment before it ends.
+static FetchResult AcceptMissingEstimatedSegment(FetchedTrack& track, int segment, FetchResult result)
+{
+    if (result != FetchResult::Failed || !track.isSegmentMissing || !track.segments.IsEstimated(segment)) return result;
+    LogLine(std::string("[cenc] ") + track.Name() + " segment " + std::to_string(segment) + " does not exist: the segment before it is the last one");
+    track.missingSegments.insert(segment);
     return FetchResult::Fetched;
 }
 
@@ -1613,7 +1629,8 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
     while (nextVideoSegment < (std::min)(video.segments.Count(), kInitialBurstSegments))
     {
         std::vector<cenc::Sample> more;
-        burstResult = retryWhileOpening([&]() { return FetchSegment(video, nextVideoSegment, stopFetch, more); });
+        burstResult = AcceptMissingEstimatedSegment(video, nextVideoSegment,
+            retryWhileOpening([&]() { return FetchSegment(video, nextVideoSegment, stopFetch, more); }));
         if (StopRequested()) return false;
         if (burstResult != FetchResult::Fetched) break;
         std::move(more.begin(), more.end(), std::back_inserter(videoSamples));
@@ -1621,7 +1638,8 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
         while (haveAudio && IsAudioBehindVideo(video.segments, nextVideoSegment, audio.segments, nextAudioSegment))
         {
             std::vector<cenc::Sample> moreAudio;
-            const FetchResult audioResult = retryWhileOpening([&]() { return FetchSegment(audio, nextAudioSegment, stopFetch, moreAudio); });
+            const FetchResult audioResult = AcceptMissingEstimatedSegment(audio, nextAudioSegment,
+                retryWhileOpening([&]() { return FetchSegment(audio, nextAudioSegment, stopFetch, moreAudio); }));
             if (StopRequested()) return false;
             if (audioResult == FetchResult::Unsupported || audioResult == FetchResult::NoConnection)
             {
@@ -1825,7 +1843,7 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
             // Fetches a segment and the licenses for it. While the network is down, what is buffered plays, and then the media waits.
             auto fetchForPlayback = [&](FetchedTrack& track, int segment, const std::function<bool()>& cancel, std::vector<cenc::Sample>& samples)
             {
-                return FetchWithRetries([&]()
+                const FetchResult lastResult = FetchWithRetries([&]()
                 {
                     const FetchResult result = samples.empty() ? FetchSegment(track, segment, cancel, samples) : FetchResult::Fetched;
                     return result == FetchResult::Fetched ? EnsureKeysOf(track, samples) : result;
@@ -1836,6 +1854,7 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
                     const uint64_t waitingSinceMs = m_waitingSinceMs.load(std::memory_order_acquire);
                     return waitingSinceMs != 0 && AwakeMs() - waitingSinceMs >= kLongestWaitMs;
                 });
+                return AcceptMissingEstimatedSegment(track, segment, lastResult);
             };
             // The rest of the media cannot be played, which is a failure, not its end: ending the streams would report it as played to
             // the end. What is buffered plays first, and `cancel` tells when a seek or another quality can still help. Returns whether it failed.
@@ -2031,7 +2050,10 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
                     }
                     else
                     {
-                        const FetchResult result = fetchForPlayback(video, nextVideo, cancelVideoFetch, more);
+                        FetchResult result = fetchForPlayback(video, nextVideo, cancelVideoFetch, more);
+                        // A seek past the last picture of a Period shows that picture, which is in the segment before the missing one
+                        if (seeking && video.missingSegments.count(nextVideo))
+                            result = fetchForPlayback(video, nextVideo - 1, cancelVideoFetch, more);
                         if (aborting()) break;
                         // Cancelled mid-flight because a NEWER seek landed: drop this segment and let the loop top retarget.
                         if (hasNewerSeek()) continue;

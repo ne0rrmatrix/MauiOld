@@ -18,6 +18,7 @@ struct CtmPlayReadyPeriod
     int32_t        firstSegment;        // the index in the track of its first segment
     int32_t        psshLength;
     const uint8_t* pssh;                // the PlayReady header that the manifest has for it, in a pssh box, or null
+    int32_t        isLastSegmentEstimated;   // 1 when the manifest does not list the segments, so that the last one can be missing
 };
 
 struct CtmPlayReadyTrack
@@ -40,6 +41,7 @@ struct TrackPeriod
     int firstSegment = 0;
     std::vector<uint8_t> pssh;          // the PlayReady header that the manifest has for it, in a pssh box, or empty
     int64_t end = INT64_MAX;            // where the next Period starts; the last one plays its segments to their end
+    bool isLastSegmentEstimated = false;   // the manifest does not list the segments, so the last one can be missing
 };
 
 struct SegmentTimeline
@@ -75,6 +77,15 @@ struct SegmentTimeline
         return period;
     }
 
+    // Whether the segment can be missing on the server: the managed side counted the segments of the Period from its duration, which
+    // packagers round. The only segment of a Period is not: without it there is nothing to play.
+    bool IsEstimated(int segment) const
+    {
+        const int period = PeriodOf(segment);
+        const bool isLast = segment + 1 == Count() || PeriodOf(segment + 1) != period;
+        return periods[(size_t)period].isLastSegmentEstimated && isLast && segment > periods[(size_t)period].firstSegment;
+    }
+
     static bool TryCreate(const CtmPlayReadyTrack& track, SegmentTimeline& timeline)
     {
         timeline = {};
@@ -90,6 +101,7 @@ struct SegmentTimeline
             if (period.psshLength < 0 || (period.psshLength > 0 && !period.pssh)) return false;
             if (i > 0) timeline.periods.back().end = period.start;
             timeline.periods.push_back({ period.initUrl, period.start, period.timeOffset, period.firstSegment, { period.pssh, period.pssh + period.psshLength } });
+            timeline.periods.back().isLastSegmentEstimated = period.isLastSegmentEstimated != 0;
         }
         return timeline.Count() == track.segmentCount && std::is_sorted(timeline.boundaries.begin(), timeline.boundaries.end());
     }

@@ -87,6 +87,7 @@ public class DashManifestWindowsTests
 		Assert.Equal(new Uri("https://cdn.example/movies/42/audio/128000/init.mp4"), GetInitUrl(audio));
 		Assert.Equal(new Uri("https://cdn.example/movies/42/audio/128000/seg-0.m4s"), GetSegmentUrl(audio, 0));
 		Assert.Equal(23, audio.SegmentCount);
+		Assert.True(audio.Periods[0].IsLastSegmentEstimated);
 	}
 
 	[Fact]
@@ -115,6 +116,7 @@ public class DashManifestWindowsTests
 
 		// Assert
 		Assert.Equal(5, parsed.VideoTracks[0].SegmentCount);
+		Assert.False(parsed.VideoTracks[0].Periods[0].IsLastSegmentEstimated);
 		Assert.Equal(new Uri("https://cdn.example/movies/42/chunk_9.m4s"), GetSegmentUrl(parsed.VideoTracks[0], 4));
 		Assert.Empty(parsed.AudioTracks);
 	}

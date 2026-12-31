@@ -110,6 +110,7 @@ static class PlaybackScenarios
 		new("periodsseek", "seeks into another Period and back play on from there", SeekIntoAnotherPeriodAndBack_PlaysOnFromThere) { Vector = movieWithAdvertisement },
 		new("periodsquality", "the video of media with several Periods becomes 1080p without standing still", FastConnection_PlaysTheBestQuality) { Vector = movieWithAdvertisement },
 		new("fragments", "segments with several fragments: a seek into the last fragment of a segment plays on from there, and the media ends", SeekIntoTheLastFragmentOfASegment_PlaysOnFromThere) { Vector = new SeveralFragmentsTestVector() },
+		new("missinglast", "Periods whose last segment does not exist play one after the other, and the media ends, also after a seek past its last picture", PeriodsWithoutTheirLastSegment_PlayAndEnd) { Vector = new MissingLastSegmentTestVector() },
 		new("networkblip", "a network that is down for 15 s, less than what is buffered, is not noticed", NetworkThatIsDownWhileTheBufferLasts_IsNotNoticed),
 		new("networkstall", "a network that is down until the buffer has run dry stops the media, which plays on from there afterwards", NetworkThatIsDownLongerThanTheBufferLasts_StopsTheMediaUntilItIsBack),
 		new("networksilent", "media without sound also stands still while it waits for the network, and skips nothing", NetworkThatIsDownLongerThanTheBufferLasts_StopsTheMediaUntilItIsBack) { Vector = new AxinomKeyPerPeriodTestVector(unrestrictedLicense, has288pVideo: true, unrestrictedLicense, licenseConfigurationOfAudio: null) },
@@ -582,6 +583,25 @@ static class PlaybackScenarios
 		PlaybackSession.AssertTrue(session.Position < target + TimeSpan.FromSeconds(4), $"it plays at {session.Position.TotalSeconds:F1} s after the seek to {target.TotalSeconds} s");
 		await session.WaitForEndAsync(session.Duration - session.Position + TimeSpan.FromSeconds(4));
 		session.AssertLastSegmentsWereFetched();
+	}
+
+	static async Task PeriodsWithoutTheirLastSegment_PlayAndEnd(PlaybackSession session)
+	{
+		// Arrange
+		await session.PlayFromStartAsync();
+
+		// Act & Assert
+		await session.WaitForPositionAsync((long)(MissingLastSegmentTestVector.PeriodSeconds * 1000) + 3_000, "it did not play on in the second Period");
+		await session.WaitForEndAsync(TimeSpan.FromSeconds(30));
+
+		// Act
+		await session.SeekAndWaitAsync(TimeSpan.FromSeconds(10));
+		session.Player.Play();
+		await session.WaitUntilAsync(s => s.State is (int)PlayReadyNativeState.Playing && s.PositionMs > 12_000, TimeSpan.FromSeconds(20), "it did not play on after the seek back");
+		await session.SeekAndWaitAsync(session.Duration - TimeSpan.FromMilliseconds(50));
+
+		// Assert
+		await session.WaitForEndAsync(TimeSpan.FromSeconds(30));
 	}
 
 	static async Task SeekIntoAnotherPeriodAndBack_PlaysOnFromThere(PlaybackSession session)

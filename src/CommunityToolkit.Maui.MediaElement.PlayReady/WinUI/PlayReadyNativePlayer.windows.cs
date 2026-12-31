@@ -297,6 +297,7 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 				FirstSegment = firstSegment,
 				PsshLength = period.PlayReadyPssh.Length,
 				Pssh = CopyToNativeMemory<byte>(period.PlayReadyPssh),
+				IsLastSegmentEstimated = period.IsLastSegmentEstimated ? 1 : 0,
 			};
 			firstSegment += period.SegmentStarts.Count;
 		}
@@ -623,6 +624,7 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 		public int FirstSegment;
 		public int PsshLength;
 		public nint Pssh;
+		public int IsLastSegmentEstimated;
 	}
 
 	/// <summary>Blittable mirror of the native <c>CtmPlayReadyTrack</c>: the URLs in one string, one on each line, and the start of each segment

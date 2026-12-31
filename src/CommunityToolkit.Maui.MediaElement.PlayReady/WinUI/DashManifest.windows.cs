@@ -449,6 +449,7 @@ sealed class DashManifest
 			SegmentTimes = segmentTimes,
 			SegmentStarts = segmentTimes.ConvertAll(ToPresentationTime),
 			SegmentsEnd = ToPresentationTime(endTime),
+			IsLastSegmentEstimated = template.Element(ns + "SegmentTimeline") is null,
 			Start = period.Start,
 			TimeOffset = period.Start - TimeSpan.FromSeconds(timeOffset / (double)timescale),
 			PlayReadyPssh = PlayReadyPsshReader.Read(adaptationSet, representation, ns),

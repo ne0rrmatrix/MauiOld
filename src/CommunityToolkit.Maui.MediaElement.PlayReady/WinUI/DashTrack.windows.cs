@@ -21,6 +21,12 @@ sealed record DashTrackPeriod
 	/// <summary>When the last segment ends in the presentation.</summary>
 	public required TimeSpan SegmentsEnd { get; init; }
 
+	/// <summary>
+	/// Whether the number of segments was calculated from the duration of the media and of a segment. The packager rounds both, so the last segment
+	/// can be missing.
+	/// </summary>
+	public bool IsLastSegmentEstimated { get; init; }
+
 	/// <summary>When the Period starts in the presentation.</summary>
 	public TimeSpan Start { get; init; }
 
