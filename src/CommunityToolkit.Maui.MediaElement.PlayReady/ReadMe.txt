@@ -59,6 +59,7 @@ var source = new UriMediaSource
 
 // Sent with the request for the manifest and with every segment request, to every server that the manifest names. When one of them
 // belongs to another company, such as a server for advertisements, sign the URLs instead of sending a token.
+// When the request for the manifest is redirected to another server, that server gets every header except Authorization.
 source.HttpHeaders["Authorization"] = "Bearer " + accessToken;
 
 mediaElement.Source = source;

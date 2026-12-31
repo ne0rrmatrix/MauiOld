@@ -128,6 +128,48 @@ public class PlayReadyPlayerElementWindowsTests : WinMediaTestBase
 	});
 
 	[Fact]
+	public Task ARedirectedManifestSendsTheTokenOfTheAppToNoOtherServer() => RunWithElementAsync(async element =>
+	{
+		// Arrange: the video never arrives, so nothing plays
+		var releaseSource = new TaskCompletionSource();
+		await using var otherServer = new WinMediaHttpServer
+		{
+			Handler = request => request.Path switch
+			{
+				"/a/b/movie.mpd" => WinMediaResponse.Text(clearManifestWithCaptions, "application/dash+xml"),
+				"/a/b/video/init.mp4" => new WinMediaResponse { ReleaseTask = releaseSource.Task },
+				_ => WinMediaResponse.NotFound()
+			},
+		}.Start();
+		var redirectedUrl = otherServer.UriFor("a/b/movie.mpd");
+		await using var server = new WinMediaHttpServer
+		{
+			Handler = _ => new WinMediaResponse { StatusCode = 302, ReasonPhrase = "Found", Headers = [("Location", redirectedUrl.AbsoluteUri)] },
+		}.Start();
+		var headers = new Dictionary<string, string> { ["authorization"] = "Bearer media-token", ["X-Playback-Session"] = "42" };
+		var source = NewSource(server.UriFor("movie.mpd")) with { MediaRequestHeaders = headers };
+		bool HasRequested(string path) => otherServer.Requests.Any(r => r.Path == path);
+		await AssertionExtensions.AssertEventually(() => PlayReadyMediaPlayerWindowsTests.FindButton(element, "CCSelectionButton") is not null, 5000, 50, "The template of the controls never loaded.");
+
+		try
+		{
+			// Act
+			await element.OpenAsync(source, CancellationToken.None);
+			await AssertionExtensions.AssertEventually(() => HasRequested("/a/b/video/init.mp4"), 30000, 50, "The video was never requested beside the manifest.");
+			PlayReadyMediaPlayerWindowsTests.SelectTrack(Assert.Single(await PlayReadyMediaPlayerWindowsTests.OpenTrackMenuAsync(element.Overlay, "CCSelectionButton")));
+			await AssertionExtensions.AssertEventually(() => HasRequested("/a/b/captions/init.mp4"), 5000, 50, "The captions were never requested beside the manifest.");
+
+			// Assert
+			Assert.Equal("Bearer media-token", Assert.Single(server.Requests).Header("Authorization"));
+			Assert.All(otherServer.Requests, request => Assert.Equal(("42", null), (request.Header("X-Playback-Session"), request.Header("Authorization"))));
+		}
+		finally
+		{
+			releaseSource.SetResult();
+		}
+	});
+
+	[Fact]
 	public Task SkippingForwardAgainWhileTheFirstSeekIsPendingMovesTwoSteps() => RunWithElementAsync(async element =>
 	{
 		// Arrange: the video never arrives, so no seek is applied and nothing plays

@@ -259,7 +259,7 @@ sealed partial class PlayReadyPlayerElement : Grid, IDisposable
 			Duration = manifest.Duration,
 			LicenseServerUrl = source.LicenseServerUrl,
 			LicenseRequestHeaders = source.LicenseRequestHeaders.ToDictionary(),
-			SegmentRequestHeaders = source.MediaRequestHeaders.ToDictionary(),
+			SegmentRequestHeaders = GetSegmentRequestHeaders(source, manifest.Url),
 		};
 		playback = new PlayReadyPlayback(request, manifest.AudioTracks, manifest.CaptionTracks, this, Overlay) { IsLooping = IsLooping };
 		playback.SetVolume(Volume);
@@ -345,6 +345,15 @@ sealed partial class PlayReadyPlayerElement : Grid, IDisposable
 	{
 		ReportStateChanged(PlayReadyPlaybackState.Failed);
 		MediaFailed?.Invoke(this, message);
+	}
+
+	// A token is for the server that the app names. HttpClient and the native component also leave it out when they follow a redirect.
+	static Dictionary<string, string> GetSegmentRequestHeaders(PlayReadyMediaSource source, Uri manifestUrl)
+	{
+		var isOnTheSameServer = Uri.Compare(source.ManifestUrl, manifestUrl, UriComponents.SchemeAndServer, UriFormat.UriEscaped, StringComparison.OrdinalIgnoreCase) is 0;
+		return source.MediaRequestHeaders
+			.Where(header => isOnTheSameServer || !string.Equals(header.Key, "Authorization", StringComparison.OrdinalIgnoreCase))
+			.ToDictionary();
 	}
 
 	static async Task<DashManifest> LoadManifestAsync(PlayReadyMediaSource source, CancellationToken token)

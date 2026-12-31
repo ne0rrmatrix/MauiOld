@@ -31,6 +31,9 @@ sealed class DashManifest
 	// The duration is Zero when the manifest does not state it, which only the last Period may do
 	sealed record Period(XElement Element, Uri BaseUrl, TimeSpan Start, TimeSpan Duration, bool IsLast);
 
+	/// <summary>The address that the manifest came from, after any redirect.</summary>
+	public required Uri Url { get; init; }
+
 	/// <summary>The qualities of the video, from the lowest bandwidth to the highest. The first one opens.</summary>
 	public required IReadOnlyList<DashTrack> VideoTracks { get; init; }
 
@@ -47,8 +50,14 @@ sealed class DashManifest
 	/// <exception cref="InvalidOperationException">The manifest is not valid.</exception>
 	public static async Task<DashManifest> LoadAsync(Uri mpdUri, HttpClient http, CancellationToken token)
 	{
-		var xml = await http.GetStringAsync(mpdUri, token).ConfigureAwait(false);
-		var root = ParseMpd(xml);
+		using var response = await http.GetAsync(mpdUri, token).ConfigureAwait(false);
+		response.EnsureSuccessStatusCode();
+
+		// The segments are beside the manifest that a redirect led to, not beside the address that the app has
+		var url = response.RequestMessage?.RequestUri ?? mpdUri;
+
+		// A stream, not a string: XML states its own encoding, and HttpClient refuses the charset 'utf8' that some servers name
+		var root = ParseMpd(await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false));
 		var ns = root.Name.Namespace;
 
 		if ((string?)root.Attribute("type") is "dynamic")
@@ -56,7 +65,7 @@ sealed class DashManifest
 			throw new NotSupportedException("Live DASH streams are not supported.");
 		}
 
-		var periods = GetPeriods(root, ResolveBaseUrl(mpdUri, root, ns), ns);
+		var periods = GetPeriods(root, ResolveBaseUrl(url, root, ns), ns);
 		var setsByPeriod = periods.ConvertAll(p => p.Element.Elements(ns + "AdaptationSet").ToList());
 		var videoByPeriod = SelectPlayableVideo(setsByPeriod.ConvertAll(sets => GetVideoRepresentations(sets, ns)), ns);
 		var adaptationSets = periods.Select((p, i) => (Period: p, Sets: setsByPeriod[i], Video: videoByPeriod[i])).ToList();
@@ -66,6 +75,7 @@ sealed class DashManifest
 
 		return new DashManifest
 		{
+			Url = url,
 			VideoTracks = JoinVideoTracks(adaptationSets.ConvertAll(p => BuildVideoTracks(p.Video, ns, p.Period)), mainIndex),
 			AudioTracks = JoinAudioTracks(adaptationSets.ConvertAll(p => BuildAudioTracks(GetAudioSets(p.Sets, p.Video[0], ns), ns, p.Period)), mainIndex),
 			CaptionTracks = JoinCaptionTracks(adaptationSets.ConvertAll(p => BuildPlayableTracks("caption", GetFirstRepresentations(p.Sets, ns)
@@ -159,12 +169,12 @@ sealed class DashManifest
 
 	static int CountEarlierSameLabels(List<DashTrackPeriod> tracks, int index) => tracks.Take(index).Count(t => t.Label == tracks[index].Label);
 
-	static XElement ParseMpd(string xml)
+	static XElement ParseMpd(Stream xml)
 	{
 		XElement? root = null;
 		try
 		{
-			root = XDocument.Parse(xml).Root;
+			root = XDocument.Load(xml).Root;
 		}
 		catch (XmlException)
 		{

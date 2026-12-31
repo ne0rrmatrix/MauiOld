@@ -680,6 +680,21 @@ public class DashManifestWindowsTests
 		Assert.Equal(["sub-en"], parsed.CaptionTracks.Select(FormatPeriods));
 	}
 
+	[Fact]
+	public async Task AManifestWithTheCharsetUtf8WithoutADashLoads()
+	{
+		// Arrange
+		var manifest = """<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S"><Period><AdaptationSet contentType="video" codecs="avc1.640028"><Representation id="v"><SegmentTemplate duration="4" initialization="i.mp4" media="$Number$.m4s" /></Representation></AdaptationSet></Period></MPD>""";
+		await using var server = new WinMediaHttpServer { Handler = _ => WinMediaResponse.Text(manifest, "application/dash+xml; charset=utf8") }.Start();
+		using var httpClient = new HttpClient();
+
+		// Act
+		var loaded = await DashManifest.LoadAsync(server.UriFor("movie.mpd"), httpClient, CancellationToken.None);
+
+		// Assert
+		Assert.Equal(2, loaded.VideoTracks[0].SegmentCount);
+	}
+
 	const string psshOfSet = "AAAAIXBzc2gAAAAAmgTweZhAQoarkuZb4IhflQAAAAEB";
 	const string psshOfRepresentation = "AAAAIXBzc2gAAAAAmgTweZhAQoarkuZb4IhflQAAAAEC";
 	const string widevinePssh = "AAAAIXBzc2gAAAAA7e+LqXnWSs6jyCfc1R0h7QAAAAEB";
