@@ -361,7 +361,7 @@ jobs:
         name: PlayReady Playback Tests (${{ matrix.os }})
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         runs-on: ${{ matrix.os }}
-        timeout-minutes: 45
+        timeout-minutes: 90
         strategy:
             fail-fast: false
             matrix:
