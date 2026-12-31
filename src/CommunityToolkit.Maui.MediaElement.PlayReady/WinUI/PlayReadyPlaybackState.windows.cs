@@ -6,23 +6,23 @@ namespace CommunityToolkit.Maui.PlayReady;
 enum PlayReadyPlaybackState
 {
 	/// <summary>No media is open.</summary>
-	None,
+	None = 0,
 
 	/// <summary>The media opens.</summary>
-	Opening,
+	Opening = 1,
 
 	/// <summary>The media should play, but waits for the part that comes next.</summary>
-	Buffering,
+	Buffering = 2,
 
 	/// <summary>The media plays.</summary>
-	Playing,
+	Playing = 3,
 
 	/// <summary>The media is paused.</summary>
-	Paused,
+	Paused = 4,
 
 	/// <summary>The media was stopped, or has ended.</summary>
-	Stopped,
+	Stopped = 5,
 
 	/// <summary>The media failed, and does not play any more.</summary>
-	Failed,
+	Failed = 6,
 }
