@@ -112,39 +112,52 @@ sealed partial class MultiPeriodTestVector : TestVector
 		var periods = string.Concat(Periods.Select((period, i) => $"""
 			<Period id="{i}" duration="PT{period.Duration}S">
 			  <BaseURL>{i}/</BaseURL>
-			  <AdaptationSet contentType="video" mimeType="video/mp4" codecs="{period.Source.VideoCodec}">
-			    {CreateProtection(period)}
-			    {string.Concat(period.Source.Qualities.Select(q => CreateRepresentation(period, q.Name, $"""width="{q.Height * 16 / 9}" height="{q.Height}" """, q.Bandwidth, isAudio: false)))}
-			  </AdaptationSet>
-			  <AdaptationSet contentType="audio" mimeType="audio/mp4" codecs="mp4a.40.2" lang="en">
-			    {CreateProtection(period)}
-			    {CreateRepresentation(period, period.Source.AudioName, string.Empty, 128_000, isAudio: true)}
-			  </AdaptationSet>
+			  {CreateAdaptationSets(period, GetSegments(period, isAudio: false), GetSegments(period, isAudio: true))}
 			</Period>
 			"""));
 		return $"""<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:cenc="urn:mpeg:cenc:2013" type="static">{periods}</MPD>""";
 	}
 
-	string CreateProtection(PeriodCut period) => period.Source.IsEncrypted
-		? $"""<ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc" cenc:default_KID="{(IsHevc ? "9fd385d5-f389-48b5-b7c3-b1863ee10888" : "4060a865-8878-4267-9cbf-91ae5bae1e72")}" />"""
-		: string.Empty;
-
-	static string CreateRepresentation(PeriodCut period, string name, string attributes, int bandwidth, bool isAudio)
+	/// <summary>The video and the audio of a Period, with only the given segments of its source.</summary>
+	/// <param name="hasTimeline">Whether the manifest lists the segments, or only says how long each one is.</param>
+	public static string CreateAdaptationSets(PeriodCut period, (int First, int Count) video, (int First, int Count) audio, bool hasTimeline = true)
 	{
-		var (first, count) = GetSegments(period, isAudio);
-		var (timescale, duration) = isAudio ? (period.Source.AudioSampleRate, period.Source.AudioSegmentDuration) : (24, 24 * videoSegmentSeconds);
-		var extension = period.Source == PeriodSource.ClearWithOtherAudio ? isAudio ? "m4a" : "m4v" : "m4s";
-		var initExtension = extension is "m4s" ? "mp4" : extension;
-		var initUrl = string.Format(CultureInfo.InvariantCulture, period.Source.SegmentPath, name, period.Source.InitName);
-		var segmentUrl = string.Format(CultureInfo.InvariantCulture, period.Source.SegmentPath, name, "$Number$");
 		return $"""
-			<Representation id="{name}" bandwidth="{bandwidth}" {attributes}>
-			  <SegmentTemplate timescale="{timescale}" presentationTimeOffset="{period.From * timescale}" startNumber="{first + 1}" initialization="{initUrl}.{initExtension}" media="{segmentUrl}.{extension}">
-			    <SegmentTimeline><S t="{(long)first * duration}" d="{duration}" r="{count - 1}" /></SegmentTimeline>
-			  </SegmentTemplate>
-			</Representation>
+			<AdaptationSet contentType="video" mimeType="video/mp4" codecs="{period.Source.VideoCodec}">
+			  {CreateProtection(period)}
+			  {string.Concat(period.Source.Qualities.Select(q => CreateRepresentation(q.Name, $"""width="{q.Height * 16 / 9}" height="{q.Height}" """, q.Bandwidth, isAudio: false)))}
+			</AdaptationSet>
+			<AdaptationSet contentType="audio" mimeType="audio/mp4" codecs="mp4a.40.2" lang="en">
+			  {CreateProtection(period)}
+			  {CreateRepresentation(period.Source.AudioName, string.Empty, 128_000, isAudio: true)}
+			</AdaptationSet>
 			""";
+
+		string CreateRepresentation(string name, string attributes, int bandwidth, bool isAudio)
+		{
+			var (first, count) = isAudio ? audio : video;
+			var (timescale, duration) = isAudio ? (period.Source.AudioSampleRate, period.Source.AudioSegmentDuration) : (24, 24 * videoSegmentSeconds);
+			var extension = period.Source == PeriodSource.ClearWithOtherAudio ? isAudio ? "m4a" : "m4v" : "m4s";
+			var initExtension = extension is "m4s" ? "mp4" : extension;
+			var initUrl = string.Format(CultureInfo.InvariantCulture, period.Source.SegmentPath, name, period.Source.InitName);
+			var segmentUrl = string.Format(CultureInfo.InvariantCulture, period.Source.SegmentPath, name, "$Number$");
+			var timeline = (hasTimeline, count) switch
+			{
+				(false, _) => string.Empty,
+				(true, 0) => "<SegmentTimeline />",
+				_ => $"""<SegmentTimeline><S t="{(long)first * duration}" d="{duration}" r="{count - 1}" /></SegmentTimeline>""",
+			};
+			return $"""
+				<Representation id="{name}" bandwidth="{bandwidth}" {attributes}>
+				  <SegmentTemplate timescale="{timescale}" presentationTimeOffset="{period.From * timescale}" startNumber="{first + 1}" {(hasTimeline ? string.Empty : $"duration=\"{duration}\"")} initialization="{initUrl}.{initExtension}" media="{segmentUrl}.{extension}">{timeline}</SegmentTemplate>
+				</Representation>
+				""";
+		}
 	}
+
+	static string CreateProtection(PeriodCut period) => period.Source.IsEncrypted
+		? $"""<ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc" cenc:default_KID="{(period.Source == PeriodSource.ProtectedHevc ? "9fd385d5-f389-48b5-b7c3-b1863ee10888" : "4060a865-8878-4267-9cbf-91ae5bae1e72")}" />"""
+		: string.Empty;
 
 	[GeneratedRegex(@"^(?<period>[0-9]+)/(?<file>.+)_(?<number>[0-9]+)\.(?<extension>m4s|m4a|m4v)$")]
 	private static partial Regex SegmentNameRegex();

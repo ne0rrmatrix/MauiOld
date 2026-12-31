@@ -11,7 +11,8 @@ enum SegmentEventKind { Started, Done, Aborted }
 enum NetworkFault { ConnectionLost, NeverAnswered }
 
 /// <summary>One segment request the native feeder made, as the proxy saw it.</summary>
-sealed record SegmentEvent(long Ms, string Track, int Number, SegmentEventKind Kind, long RequestId);
+/// <param name="Status">The HTTP status of a request that is done.</param>
+sealed record SegmentEvent(long Ms, string Track, int Number, SegmentEventKind Kind, long RequestId, int Status = 0);
 
 /// <summary>
 /// A localhost reverse proxy for the test vector: its manifest has relative segment URLs, which come back here.
@@ -187,8 +188,10 @@ sealed class SegmentProxy : IAsyncDisposable
 				await Task.Delay(VideoDelayMs, stopping.Token);
 			}
 
-			var body = await GetUpstreamAsync(name);
-			context.Response.StatusCode = body is null ? 404 : 200;
+			var errorStatus = Vector.FindErrorStatus(name);
+			var body = errorStatus is null ? await GetUpstreamAsync(name) : null;
+			var status = body is null ? errorStatus ?? 404 : 200;
+			context.Response.StatusCode = status;
 
 			// The native HTTP client (Windows.Web.Http) caches responses without cache headers: a segment fetched again would
 			// then never reach this proxy, and the log would miss it
@@ -203,7 +206,7 @@ sealed class SegmentProxy : IAsyncDisposable
 			context.Response.Close();
 			if (track is not null)
 			{
-				events.Enqueue(new(NowMs, track, number, SegmentEventKind.Done, requestId));
+				events.Enqueue(new(NowMs, track, number, SegmentEventKind.Done, requestId, status));
 			}
 		}
 		catch (Exception)
@@ -264,7 +267,8 @@ sealed class SegmentProxy : IAsyncDisposable
 
 	async Task<byte[]?> GetUpstreamAsync(string name)
 	{
-		if (cache.TryGetValue(name, out var cached))
+		var cacheKey = Vector.GetCacheKey(name);
+		if (cache.TryGetValue(cacheKey, out var cached))
 		{
 			return cached;
 		}
@@ -272,6 +276,11 @@ sealed class SegmentProxy : IAsyncDisposable
 		if (name is manifestName && Vector.ManifestOverride is byte[] manifest)
 		{
 			return manifest;
+		}
+
+		if (Vector.FindContent(name) is byte[] content)
+		{
+			return content;
 		}
 
 		var body = new MemoryStream();
@@ -288,7 +297,7 @@ sealed class SegmentProxy : IAsyncDisposable
 
 		var bytes = body.ToArray();
 		Vector.Edit(name, bytes);
-		cache[name] = bytes;
+		cache[cacheKey] = bytes;
 		return bytes;
 	}
 

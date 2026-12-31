@@ -27,8 +27,17 @@ abstract class TestVector
 	/// <summary>The manifest that the player reads, when it is not the one at <see cref="ManifestUrl"/>.</summary>
 	public virtual byte[]? ManifestOverride => null;
 
+	/// <summary>The content of a small file besides the manifest that the test makes itself, or <see langword="null"/> for any other file.</summary>
+	public virtual byte[]? FindContent(string name) => null;
+
 	/// <summary>Where the file is that the player requests as <paramref name="name"/>, or the files that are joined to make it.</summary>
 	public virtual IReadOnlyList<Uri> GetUpstreamUrls(string name) => [new(ManifestUrl, name)];
+
+	/// <summary>Files with the same key are the same: the proxy downloads them once.</summary>
+	public virtual string GetCacheKey(string name) => name;
+
+	/// <summary>The HTTP status of a file that the server does not give now, or <see langword="null"/> when it does.</summary>
+	public virtual int? FindErrorStatus(string name) => null;
 
 	/// <summary>Changes a downloaded file before the player gets it.</summary>
 	public virtual void Edit(string name, Span<byte> content)

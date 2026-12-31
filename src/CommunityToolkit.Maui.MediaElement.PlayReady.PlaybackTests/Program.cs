@@ -32,6 +32,11 @@ static class Program
 			return (int)ScenarioExitCode.Passed;
 		}
 
+		if (args is ["serve", ..])
+		{
+			return await ServeBroadcastAsync(hasTimeline: args.Contains("timeline"));
+		}
+
 		var scenarios = new List<PlaybackScenario>();
 		foreach (var name in args is [] or ["all"] ? PlaybackScenarios.All.Select(s => s.Name) : args)
 		{
@@ -48,6 +53,15 @@ static class Program
 		return scenarios is [var onlyScenario]
 			? (int)await RunScenarioAsync(onlyScenario)
 			: await RunEachScenarioInItsOwnProcessAsync(scenarios);
+	}
+
+	// Offers the test broadcast to another player, for example the Sample app, until the program is stopped
+	static async Task<int> ServeBroadcastAsync(bool hasTimeline)
+	{
+		await using var proxy = new SegmentProxy(new BroadcastTestVector { HasTimeline = hasTimeline });
+		Console.WriteLine($"{proxy.BaseUrl}manifest.mpd");
+		await Task.Delay(Timeout.Infinite);
+		return (int)ScenarioExitCode.Passed;
 	}
 
 	// The native component keeps some of what Windows needs for protected media until its process ends: a fresh process per scenario keeps them
