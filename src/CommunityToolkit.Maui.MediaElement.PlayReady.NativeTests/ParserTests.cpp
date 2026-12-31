@@ -1209,6 +1209,44 @@ namespace
         ExpectTrue(!stream->IsStarved(), "the media has ended");
     }
 
+    void ABetterVideoReplacesTheBufferOnlyWhilePlaybackIsBeforeItsSegment()
+    {
+        for (const bool isInTime : { true, false })
+        {
+            // Arrange: segments 0 to 3 of two samples each, of which segment 1 or segment 2 plays
+            auto stream = winrt::make_self<CencMediaStream>();
+            for (int segment : { 0, 1, 2, 3 }) stream->AppendSamples(NewBufferedSegment(segment, segment * 2 * second));
+            stream->m_next = isInTime ? 3 : 4;
+
+            // Act
+            const bool isBefore = stream->IsNextSampleBefore(2);
+            const bool hasSwitched = stream->SwitchVideoRepresentation(NewBufferedSegment(2, 4 * second), true);
+
+            // Assert
+            ExpectTrue(isBefore == isInTime, "whether playback is before the segment");
+            ExpectTrue(hasSwitched == isInTime, "whether it switched");
+            ExpectEqual(isInTime ? 6 : 8, stream->m_samples.size(), "samples in the buffer");
+            ExpectEqual(isInTime ? 3 : 4, stream->m_next, "the next sample");
+        }
+    }
+
+    void AnEmptyBufferTakesAnotherVideoAtItsEnd()
+    {
+        // Arrange
+        auto stream = winrt::make_self<CencMediaStream>();
+        stream->AppendSamples(NewBufferedSegment(0, 0));
+        stream->m_next = stream->m_samples.size();
+
+        // Act
+        const bool isBefore = stream->IsNextSampleBefore(1);
+        const bool hasSwitched = stream->SwitchVideoRepresentation(NewBufferedSegment(1, 2 * second), false);
+
+        // Assert
+        ExpectTrue(!isBefore, "nothing is buffered before the segment");
+        ExpectTrue(hasSwitched, "whether it switched");
+        ExpectEqual(4, stream->m_samples.size(), "samples in the buffer");
+    }
+
     void APictureStallsOnlyWhenItShouldMoveForLongerThanTheTimeout()
     {
         const auto runFor = [](PictureStall& stall, uint64_t& nowMs, uint64_t durationMs, bool shouldMove, uint32_t frames)
@@ -1346,6 +1384,8 @@ namespace
         { "AFileThatTheServerDoesNotHaveIsAskedForFourTimes", AFileThatTheServerDoesNotHaveIsAskedForFourTimes },
         { "AResultThatNoOtherAttemptChangesIsNotRepeated", AResultThatNoOtherAttemptChangesIsNotRepeated },
         { "AStreamIsStarvedOnlyWhileMoreIsToCome", AStreamIsStarvedOnlyWhileMoreIsToCome },
+        { "ABetterVideoReplacesTheBufferOnlyWhilePlaybackIsBeforeItsSegment", ABetterVideoReplacesTheBufferOnlyWhilePlaybackIsBeforeItsSegment },
+        { "AnEmptyBufferTakesAnotherVideoAtItsEnd", AnEmptyBufferTakesAnotherVideoAtItsEnd },
         { "APictureStallsOnlyWhenItShouldMoveForLongerThanTheTimeout", APictureStallsOnlyWhenItShouldMoveForLongerThanTheTimeout },
     };
 }

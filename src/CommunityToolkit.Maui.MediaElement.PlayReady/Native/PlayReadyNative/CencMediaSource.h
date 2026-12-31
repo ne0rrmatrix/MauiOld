@@ -1249,10 +1249,14 @@ struct CencMediaStream : winrt::implements<CencMediaStream, IMFMediaStream>
     /// m_next unconditionally — what this used to do — deleted every buffered sample under the playhead and refilled
     /// from the feeder's stale cursor, which is what punched a multi-second hole in the video while audio kept running:
     /// the frozen frame.) Already delivered samples remain owned by Media Foundation.
-    void SwitchVideoRepresentation(std::vector<cenc::Sample>&& replacement)
+    ///
+    /// Returns false, and changes nothing, when `mustBeAhead` is set and playback has reached the segment meanwhile: the splice
+    /// would throw away the video that is still buffered after it.
+    bool SwitchVideoRepresentation(std::vector<cenc::Sample>&& replacement, bool mustBeAhead)
     {
         std::lock_guard<std::mutex> g(m_mx);
-        if (m_shutdown || replacement.empty()) return;
+        if (m_shutdown || replacement.empty()) return true;
+        if (mustBeAhead && !IsNextSampleBeforeLocked(replacement.front().segment)) return false;
         const size_t at = SpliceLocked(std::move(replacement));
         // Only the sample delivered NEXT may be flagged discontinuous. When the splice lands ahead of the playhead the
         // next sample is still old-representation continuous video; flagging it would make the decoder drop frames all
@@ -1261,6 +1265,20 @@ struct CencMediaStream : winrt::implements<CencMediaStream, IMFMediaStream>
         m_complete = false;
 
         ReleaseStarvedLocked();
+        return true;
+    }
+
+    /// Whether something that plays before segment `segment` is still to be delivered.
+    bool IsNextSampleBefore(int segment)
+    {
+        std::lock_guard<std::mutex> g(m_mx);
+        return IsNextSampleBeforeLocked(segment);
+    }
+
+    // Segment numbers, not times: the first frames of a segment can be presented before its keyframe
+    bool IsNextSampleBeforeLocked(int segment) const
+    {
+        return m_next < m_samples.size() && m_samples[m_next].segment < segment;
     }
 
     /// No more samples are coming (the fetcher finished, or gave up). After this, running dry is a real end of stream —

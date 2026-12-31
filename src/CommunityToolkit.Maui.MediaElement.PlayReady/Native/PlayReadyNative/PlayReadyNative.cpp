@@ -1923,6 +1923,11 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
                 CtmVideoSwitchRequest requestedRepresentation;
                 FetchedTrack requestedVideo;
                 int switchSegment = nextVideo;
+                bool mustArriveInTime = false;
+                // The connection became too slow for the better video before its first segment arrived. The buffer is worth more, and
+                // while this switch is pending no smaller video can be requested.
+                const auto isSwitchTooLate = [&]() { return mustArriveInTime && !videoStream->IsNextSampleBefore(switchSegment); };
+                const std::function<bool()> cancelSwitch = [&]() { return cancelFetch() || isSwitchTooLate(); };
                 const auto acknowledgeSwitch = [&](bool wasLost)
                 {
                     seenSwitch = requestedSwitch;
@@ -1945,13 +1950,16 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
                     // while the replacement downloads.
                     constexpr int64_t kKeptMs = 8000;
                     if (!requestedRepresentation.keepsBuffer && videoStream->Ahead() > 0)
+                    {
                         switchSegment = (std::min)(nextVideo, video.segments.FirstFrom((videoStream->NextSampleTimeMs() + kKeptMs) * 10000));
+                        mustArriveInTime = true;
+                    }
                     // Windows is told at the start whether the video is encrypted
                     const auto isDecryptable = [&]() { return !requestedVideo.encryptedFormat || video.encryptedFormat; };
                     const bool hasSameSegments = requestedVideo.segments.Count() == video.segments.Count() &&
                                                  requestedVideo.segments.periods.size() == video.segments.periods.size();
                     const FetchResult formatResult = hasSameSegments
-                        ? FetchFormat(requestedVideo, requestedVideo.segments.PeriodOf(switchSegment), cancelFetch)
+                        ? FetchFormat(requestedVideo, requestedVideo.segments.PeriodOf(switchSegment), cancelSwitch)
                         : FetchResult::Unsupported;
                     if (formatResult == FetchResult::Fetched && isDecryptable())
                     {
@@ -1966,7 +1974,8 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
                     else
                     {
                         LogLine(std::string("[cenc-feed] representation switch rejected: ") +
-                                (hasSameSegments ? "its init segment cannot be used" : "it has other segments"));
+                                (isSwitchTooLate() ? "its init segment came too late" :
+                                 hasSameSegments ? "its init segment cannot be used" : "it has other segments"));
                         acknowledgeSwitch(formatResult == FetchResult::NoConnection);
                     }
                 }
@@ -1994,7 +2003,7 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
                     std::vector<cenc::Sample> more;
                     if (switching)
                     {
-                        FetchResult result = FetchSegment(requestedVideo, switchSegment, cancelFetch, more);
+                        FetchResult result = FetchSegment(requestedVideo, switchSegment, cancelSwitch, more);
                         if (result == FetchResult::Fetched) result = EnsureKeysOf(requestedVideo, more, false);
                         if (aborting()) break;
                         // The switch stays pending: the seek comes first
@@ -2003,12 +2012,19 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
                         {
                             LogLine("[cenc-feed] representation switch rejected: segment " + std::to_string(switchSegment) +
                                     (result == FetchResult::Fetched ? " does not start with a keyframe" :
-                                     result == FetchResult::NoLicense ? " has a key whose license was refused" : " cannot be used"));
+                                     result == FetchResult::NoLicense ? " has a key whose license was refused" :
+                                     isSwitchTooLate() ? " came too late" : " cannot be used"));
                             acknowledgeSwitch(result == FetchResult::NoConnection);
                             continue;
                         }
+                        const bool replacesBuffer = switchSegment < nextVideo;
+                        if (!videoStream->SwitchVideoRepresentation(std::move(more), replacesBuffer))
+                        {
+                            LogLine("[cenc-feed] representation switch rejected: segment " + std::to_string(switchSegment) + " came too late");
+                            acknowledgeSwitch(true);
+                            continue;
+                        }
                         video = std::move(requestedVideo);
-                        videoStream->SwitchVideoRepresentation(std::move(more));
                         m_activeVideoRepresentation.store(requestedRepresentation.index, std::memory_order_release);
                         nextVideo = switchSegment;
                         acknowledgeSwitch(false);
