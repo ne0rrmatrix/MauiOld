@@ -832,6 +832,41 @@ public class ProtectedMediaWindowsTests : WinMediaTestBase
 		Assert.DoesNotContain(new WinProtectedMediaCall(shouldAutoPlay ? nameof(IProtectedMediaPlayer.Pause) : nameof(IProtectedMediaPlayer.Play)), calls);
 	}
 
+	[Fact]
+	public async Task ProtectedMediaPlaysAgainAfterASpeedOfZero()
+	{
+		// Arrange
+		var (view, _, player) = await ConnectProtectedAsync(new WinFakeProtectedMediaPlayerFactory());
+		var play = new WinProtectedMediaCall(nameof(IProtectedMediaPlayer.Play));
+
+		await InvokeOnMainThreadAsync(() =>
+		{
+			view.Speed = 0;
+			player.TakeCalls();
+
+			// Act
+			view.Speed = 2;
+
+			// Assert
+			Assert.Equal([new(nameof(IProtectedMediaPlayer.SetSpeed), 2.0), play], player.TakeCalls());
+
+			// Act
+			view.Speed = 1.5;
+
+			// Assert
+			Assert.DoesNotContain(play, player.TakeCalls());
+
+			// Act
+			view.Speed = 0;
+			player.TakeCalls();
+			view.Play();
+
+			// Assert
+			Assert.Equal([new(nameof(IProtectedMediaPlayer.SetSpeed), 1.0), play], player.TakeCalls());
+			Assert.Equal(1, view.Speed);
+		});
+	}
+
 	[Theory]
 	[InlineData(true, true, true)]
 	[InlineData(true, false, false)]

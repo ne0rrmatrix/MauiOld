@@ -75,6 +75,9 @@ partial class MediaManager : IDisposable
 	// that: the Play() is repeated once the new media has opened. UI thread only.
 	bool isPlayRequested;
 
+	// A protected media player has no speed of 0: the MediaElement pauses it instead, and plays it again at the next speed
+	bool isProtectedMediaPausedBySpeed;
+
 	// The requests to keep display active are cumulative, this bool makes sure it only gets requested once
 	bool displayActiveRequested;
 
@@ -176,6 +179,13 @@ partial class MediaManager : IDisposable
 
 		if (protectedMediaPlayer is not null)
 		{
+			// As the MediaPlayer does for other media, a Play at a Speed of 0 plays at the normal speed
+			if (isProtectedMediaPausedBySpeed)
+			{
+				isProtectedMediaPausedBySpeed = false;
+				MediaElement.Speed = 1;
+			}
+
 			protectedMediaPlayer.Play();
 		}
 		else
@@ -365,14 +375,20 @@ partial class MediaManager : IDisposable
 	{
 		if (protectedMediaPlayer is not null)
 		{
-			if (IsZero<double>(MediaElement.Speed))
+			var wasPausedBySpeed = isProtectedMediaPausedBySpeed;
+			isProtectedMediaPausedBySpeed = IsZero<double>(MediaElement.Speed);
+			if (isProtectedMediaPausedBySpeed)
 			{
 				protectedMediaPlayer.Pause();
+				return;
 			}
-			else
+
+			protectedMediaPlayer.SetSpeed(MediaElement.Speed);
+			if (wasPausedBySpeed)
 			{
-				protectedMediaPlayer.SetSpeed(MediaElement.Speed);
+				MediaElement.Play();
 			}
+
 			return;
 		}
 
@@ -1357,7 +1373,8 @@ partial class MediaManager : IDisposable
 		newPlayer.SetAreTransportControlsShown(MediaElement.ShouldShowPlaybackControls);
 
 		// As the MediaPlayer's AutoPlay does for unprotected media; a Speed of 0 pauses, as PlatformUpdateSpeed does
-		if (!IsZero<double>(MediaElement.Speed))
+		isProtectedMediaPausedBySpeed = IsZero<double>(MediaElement.Speed);
+		if (!isProtectedMediaPausedBySpeed)
 		{
 			newPlayer.SetSpeed(MediaElement.Speed);
 		}
