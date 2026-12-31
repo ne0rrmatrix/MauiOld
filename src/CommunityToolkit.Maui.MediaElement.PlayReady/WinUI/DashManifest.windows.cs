@@ -136,11 +136,14 @@ sealed class DashManifest
 			throw new NotSupportedException("DASH media that has audio in only some of its Periods is not supported.");
 		}
 
-		return tracksByPeriod[mainIndex].ConvertAll(track =>
-			new DashTrack(track, [.. tracksByPeriod.Select((tracks, i) => i == mainIndex ? track : FindTrack(tracks, track))]));
+		var mainTracks = tracksByPeriod[mainIndex];
+		return [.. mainTracks.Select((track, trackIndex) =>
+			new DashTrack(track, [.. tracksByPeriod.Select((tracks, i) => i == mainIndex ? track : FindTrack(tracks, track, CountEarlierSameLabels(mainTracks, trackIndex)))]))];
 
-		static DashTrackPeriod FindTrack(List<DashTrackPeriod> tracks, DashTrackPeriod wanted) =>
-			tracks.Find(t => t.Label == wanted.Label)
+		// Without labels, the main audio and an audio description of the same language have the same one: only their order tells them apart
+		static DashTrackPeriod FindTrack(List<DashTrackPeriod> tracks, DashTrackPeriod wanted, int sameLabelCount) =>
+			tracks.Where(t => t.Label == wanted.Label).ElementAtOrDefault(sameLabelCount)
+			?? tracks.Find(t => t.Label == wanted.Label)
 			?? tracks.Find(t => t.Language is not null && string.Equals(t.Language, wanted.Language, StringComparison.OrdinalIgnoreCase))
 			?? tracks[0];
 	}
@@ -148,9 +151,11 @@ sealed class DashManifest
 	// An advertisement often has no captions: a caption track then has nothing to show there
 	static List<DashTrack> JoinCaptionTracks(List<List<DashTrackPeriod>> tracksByPeriod) =>
 		[.. tracksByPeriod
-			.SelectMany(tracks => tracks.Select((track, i) => (Track: track, SameLabelCount: tracks.Take(i).Count(t => t.Label == track.Label))))
+			.SelectMany(tracks => tracks.Select((track, i) => (Track: track, SameLabelCount: CountEarlierSameLabels(tracks, i))))
 			.GroupBy(t => (t.Track.Label, t.SameLabelCount), t => t.Track)
 			.Select(sameTrack => new DashTrack(sameTrack.First(), [.. sameTrack]))];
+
+	static int CountEarlierSameLabels(List<DashTrackPeriod> tracks, int index) => tracks.Take(index).Count(t => t.Label == tracks[index].Label);
 
 	static XElement ParseMpd(string xml)
 	{

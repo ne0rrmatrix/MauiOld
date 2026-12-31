@@ -529,6 +529,36 @@ public class DashManifestWindowsTests
 	}
 
 	[Fact]
+	public async Task AudioTracksWithTheSameNameGoOnInTheOtherPeriodsInTheirOrder()
+	{
+		// Arrange: the main audio and an audio description without labels, and an advertisement that has only one of them
+		const string template = """<SegmentTemplate duration="4" initialization="$RepresentationID$.mp4" media="$Number$.m4s" />""";
+		static string NewPeriod(int seconds, string audioSets) => $"""
+			<Period duration="PT{seconds}S">
+			  <AdaptationSet contentType="video">{template}<Representation id="v" /></AdaptationSet>
+			  {audioSets}
+			</Period>
+			""";
+		static string NewAudioSet(string id) => $"""<AdaptationSet contentType="audio" lang="en">{template}<Representation id="{id}" /></AdaptationSet>""";
+		var manifest = $"""
+			<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT36S">
+			  {NewPeriod(8, NewAudioSet("main1") + NewAudioSet("description1"))}
+			  {NewPeriod(4, NewAudioSet("ad"))}
+			  {NewPeriod(16, NewAudioSet("main2") + NewAudioSet("description2"))}
+			  {NewPeriod(8, NewAudioSet("main3") + NewAudioSet("description3"))}
+			</MPD>
+			""";
+
+		// Act
+		var parsed = await LoadAsync(manifest);
+
+		// Assert
+		Assert.Equal(["main1, ad, main2, main3", "description1, ad, description2, description3"], parsed.AudioTracks.Select(FormatPeriods));
+	}
+
+	static string FormatPeriods(DashTrack track) => string.Join(", ", track.Periods.Select(p => Path.GetFileNameWithoutExtension(p.InitUrl.AbsolutePath)));
+
+	[Fact]
 	public async Task TheTracksOfTheLongestPeriodGoOnInTheOthersWithWhatIsMostLikeThem()
 	{
 		// Arrange
@@ -561,8 +591,6 @@ public class DashManifestWindowsTests
 		Assert.Equal(["ad-en, en", "ad-de, fr"], parsed.AudioTracks.Select(FormatPeriods));
 		Assert.Equal(["Stereo", System.Globalization.CultureInfo.GetCultureInfo("fr").DisplayName], parsed.AudioTracks.Select(t => t.Label));
 		Assert.Equal(["sub-en"], parsed.CaptionTracks.Select(FormatPeriods));
-
-		static string FormatPeriods(DashTrack track) => string.Join(", ", track.Periods.Select(p => Path.GetFileNameWithoutExtension(p.InitUrl.AbsolutePath)));
 	}
 
 	const string psshOfSet = "AAAAIXBzc2gAAAAAmgTweZhAQoarkuZb4IhflQAAAAEB";
