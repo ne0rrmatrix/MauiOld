@@ -353,9 +353,9 @@ jobs:
                     if-no-files-found: ignore
                     retention-days: 14
     
-    # Plays PlayReady-protected media with the native player of CommunityToolkit.Maui.MediaElement.PlayReady: Axinom's public test vector,
-    # with a license from Axinom's test license server, so it needs the network. When Axinom cannot be reached the tests are skipped
-    # with a warning. windows-11-arm is the only CI coverage of the package's ARM64 native component. Tag builds skip it, as they skip
+    # Plays PlayReady-protected media with the native player of CommunityToolkit.Maui.MediaElement.PlayReady, from the public test
+    # servers of Axinom, Microsoft, Akamai, EZDRM and the DASH Industry Forum, so it needs the network. The tests of a server that cannot
+    # be reached are skipped with a warning. windows-11-arm is the only CI coverage of the package's ARM64 native component. Tag builds skip it, as they skip
     # the device tests.
     playready_playback_tests:
         name: PlayReady Playback Tests (${{ matrix.os }})

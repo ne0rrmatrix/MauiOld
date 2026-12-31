@@ -16,7 +16,8 @@ namespace CommunityToolkit.Maui.Core;
 /// <item><description><b>Android:</b> Widevine, and PlayReady on devices that support it (most phones support only Widevine), through
 /// ExoPlayer: DASH and HLS. Without <see cref="LicenseServerUrl"/> the license server that the content names is used.
 /// Video that needs a secure decoder (Widevine L1) is only shown in a SurfaceView: set MediaElement.AndroidViewType to
-/// <c>AndroidViewType.SurfaceView</c> for it.</description></item>
+/// <c>AndroidViewType.SurfaceView</c> for it. One license is requested for the media: when its tracks have several keys, the license
+/// must contain them all, and media whose keys change while it plays is not supported.</description></item>
 /// <item><description><b>iOS / Mac Catalyst:</b> FairPlay Streaming through <c>AVContentKeySession</c>: HLS, with
 /// <see cref="LicenseServerUrl"/> and <see cref="FairPlayCertificateUrl"/>. FairPlay does not play in the iOS simulator.</description></item>
 /// </list>

@@ -31,6 +31,8 @@ public sealed partial class UriMediaSource : MediaSource
 	/// </summary>
 	/// <remarks>
 	/// Use this to provide authentication tokens (e.g. <c>Authorization: Bearer &lt;token&gt;</c>) or other custom HTTP headers.
+	/// They can be sent to every server that the media names, such as one for advertisements in a DASH manifest: when that is a server of
+	/// another company, sign the URLs instead of sending a token.
 	/// Mutating the contents of the returned dictionary triggers a source update on the underlying platform player.
 	/// </remarks>
 	public IDictionary<string, string> HttpHeaders { get; } = new ObservableDictionary<string, string>();

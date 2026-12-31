@@ -1,12 +1,12 @@
 <#
 .SYNOPSIS
-Builds and runs the PlayReady playback tests: the public PlayReady test vectors of Axinom, Microsoft and EZDRM played by the native player
+Builds and runs the PlayReady playback tests: public test media, most of it protected with PlayReady, played by the native player
 of CommunityToolkit.Maui.MediaElement.PlayReady.
 
 .DESCRIPTION
 Needs Windows 10 version 2004 or later with Media Foundation (on Windows Server: Install-WindowsFeature Server-Media-Foundation),
 the .NET MAUI workload, Visual Studio 2022 or later with the C++ tools that build the native component, and access to the
-servers of Axinom, Microsoft, EZDRM and the DASH Industry Forum. The tests of a server that cannot be reached are skipped with a warning and do not fail the script.
+servers of Axinom, Microsoft, Akamai, EZDRM and the DASH Industry Forum. The tests of a server that cannot be reached are skipped with a warning and do not fail the script.
 
 Each scenario runs in its own process and is stopped after 4 minutes. To see a test fail without a fix, set
 CTM_PLAYREADY_NATIVE_DLL to a native DLL built before the fix, but with the same CtmPlayReadyOpenDesc.
