@@ -13,7 +13,7 @@ sealed partial class PlayReadyPlayback : IDisposable
 	readonly IReadOnlyList<DashTrack> captionTracks;
 	readonly AdaptiveVideoQuality videoQuality;
 	readonly PlayReadyPlayerElement element;
-	readonly HttpClient captionHttpClient = new();
+	readonly HttpClient captionHttpClient = DownloadClient.Create(TimeSpan.FromSeconds(30));
 	readonly DrmTransportOverlay transportControls;
 	readonly DispatcherTimer snapshotTimer;
 	readonly GraphicsDeviceRecovery graphicsDeviceRecovery = new();

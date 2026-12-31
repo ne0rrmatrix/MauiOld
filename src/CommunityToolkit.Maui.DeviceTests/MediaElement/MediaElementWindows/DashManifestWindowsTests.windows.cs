@@ -156,6 +156,8 @@ public class DashManifestWindowsTests
 	[InlineData("""type="static" """, $"""<Period start="PT5S">{h264Set}</Period><Period start="PT4S">{h264Set}</Period>""", "do not start one after the other")]
 	[InlineData("""type="static" """, """<Period><AdaptationSet contentType="video"><Representation id="v"><SegmentTemplate duration="4" initialization="i.mp4" media="https://cdn.example.com:443x/$Number$.m4s" /></Representation></AdaptationSet></Period>""", "'https://cdn.example.com:443x/$Number$.m4s'")]
 	[InlineData("""type="static" """, """<Period><AdaptationSet contentType="video"><Representation id="v"><SegmentTemplate duration="4" initialization="http://[i]/i.mp4" media="$Number$.m4s" /></Representation></AdaptationSet></Period>""", "'http://[i]/i.mp4'")]
+	[InlineData("""type="static" """, """<Period><AdaptationSet contentType="video"><Representation id="v"><SegmentTemplate initialization="i.mp4" media="$Number$.m4s"><SegmentTimeline><S t="0" d="1" r="2147483646" /></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period>""", "more than 1000000 segments")]
+	[InlineData("""type="static" """, """<Period><AdaptationSet contentType="video"><Representation id="v"><SegmentTemplate timescale="10000000" duration="1" initialization="i.mp4" media="$Number$.m4s" /></Representation></AdaptationSet></Period>""", "more than 1000000 segments")]
 	public async Task AnInvalidManifestFailsWithAMessageThatSaysWhy(string attributes, string periods, string expectedMessagePart)
 	{
 		// Arrange
@@ -587,6 +589,30 @@ public class DashManifestWindowsTests
 		Assert.Equal(new Uri("https://cdn.example/movies/42/7.m4s"), GetSegmentUrl(track, 0));
 		Assert.Equal(expectedCount, track.SegmentCount);
 		Assert.Equal(TimeSpan.FromSeconds(12), track.SegmentsEnd);
+	}
+
+	[Fact]
+	public async Task ATrackOfTheMenusWithoutSegmentsInAPeriodIsLeftOutThere()
+	{
+		// Arrange
+		const string emptyTemplate = """<SegmentTemplate initialization="$RepresentationID$.mp4" media="$Number$.m4s"><SegmentTimeline /></SegmentTemplate>""";
+		const string template = """<SegmentTemplate duration="4" initialization="$RepresentationID$.mp4" media="$Number$.m4s" />""";
+		static string NewPeriod(string id, string templateOfCaptions, string templateOfDescription) => $"""
+			<Period id="{id}" duration="PT8S">
+			  <AdaptationSet contentType="video">{template}<Representation id="v{id}" /></AdaptationSet>
+			  <AdaptationSet contentType="audio" label="Main">{template}<Representation id="a{id}" /></AdaptationSet>
+			  <AdaptationSet contentType="audio" label="Description">{templateOfDescription}<Representation id="d{id}" /></AdaptationSet>
+			  <AdaptationSet contentType="text" codecs="wvtt">{templateOfCaptions}<Representation id="c{id}" /></AdaptationSet>
+			</Period>
+			""";
+
+		// Act
+		var parsed = await LoadAsync($"""<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static">{NewPeriod("1", template, template)}{NewPeriod("2", emptyTemplate, emptyTemplate)}</MPD>""");
+
+		// Assert
+		Assert.Equal("v1, v2", FormatPeriods(Assert.Single(parsed.VideoTracks)));
+		Assert.Equal(["a1, a2", "d1, a2"], parsed.AudioTracks.Select(FormatPeriods));
+		Assert.Equal("c1", FormatPeriods(Assert.Single(parsed.CaptionTracks)));
 	}
 
 	[Fact]

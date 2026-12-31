@@ -100,6 +100,17 @@ public class CaptionTrackReaderWindowsTests : WinMediaTestBase
 	}
 
 	[Fact]
+	public void ASegmentThatClaimsBillionsOfSamplesIsRefused()
+	{
+		// Arrange: the samples have no sizes of their own, so nothing else limits their number
+		var timing = WebVttSegmentReader.ReadTiming(NewInitializationSegment());
+		byte[] segment = [.. Box("moof", Box("traf", Box("tfhd", UInt32(0x020000, 1)), Box("trun", UInt32(0, uint.MaxValue)))), .. Box("mdat")];
+
+		// Act & Assert
+		Assert.Throws<InvalidDataException>(() => WebVttSegmentReader.ReadCues(segment, timing));
+	}
+
+	[Fact]
 	public async Task TheCaptionAtThePositionIsShownAndTheNextSegmentIsLoadedAhead()
 	{
 		// Arrange

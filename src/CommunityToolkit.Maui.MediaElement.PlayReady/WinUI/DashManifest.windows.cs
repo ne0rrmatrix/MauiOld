@@ -15,6 +15,9 @@ sealed class DashManifest
 	const string roleSchemeUri = "urn:mpeg:dash:role:2011";
 	const string emptyRemotePeriodUri = "urn:mpeg:dash:resolve-to-zero:2013";
 
+	// More than eleven days of segments of one second. A manifest that asks for billions would use up the memory.
+	const int maximumSegmentCount = 1_000_000;
+
 	// In the order of preference: every PlayReady license server can issue a license for cenc, but only newer ones for cbcs
 	static readonly string[] supportedEncryptionSchemes = ["cenc", "cbcs"];
 
@@ -64,11 +67,9 @@ sealed class DashManifest
 		return new DashManifest
 		{
 			VideoTracks = JoinVideoTracks(adaptationSets.ConvertAll(p => BuildVideoTracks(p.Video, ns, p.Period)), mainIndex),
-			AudioTracks = JoinAudioTracks(adaptationSets.ConvertAll(p => GetAudioSets(p.Sets, p.Video[0], ns)
-				.Select((a, index) => BuildTrack("audio", a.Set, a.Representation, ns, p.Period, index)).ToList()), mainIndex),
-			CaptionTracks = JoinCaptionTracks(adaptationSets.ConvertAll(p => GetFirstRepresentations(p.Sets, ns)
-				.Where(a => HasCodec(a.Set, a.Representation, "wvtt") && !IsEncrypted(a.Set, a.Representation, ns) && HasAddressableSegments(a.Set, a.Representation, ns))
-				.Select((a, index) => BuildTrack("caption", a.Set, a.Representation, ns, p.Period, index)).ToList())),
+			AudioTracks = JoinAudioTracks(adaptationSets.ConvertAll(p => BuildAudioTracks(GetAudioSets(p.Sets, p.Video[0], ns), ns, p.Period)), mainIndex),
+			CaptionTracks = JoinCaptionTracks(adaptationSets.ConvertAll(p => BuildPlayableTracks("caption", GetFirstRepresentations(p.Sets, ns)
+				.Where(a => HasCodec(a.Set, a.Representation, "wvtt") && !IsEncrypted(a.Set, a.Representation, ns) && HasAddressableSegments(a.Set, a.Representation, ns)), ns, p.Period))),
 			Duration = periods[^1].Duration > TimeSpan.Zero ? periods[^1].Start + periods[^1].Duration : TimeSpan.Zero,
 		};
 	}
@@ -261,6 +262,34 @@ sealed class DashManifest
 			&& from.Elements(ns + "SupplementalProperty")
 				.Where(p => (string?)p.Attribute("schemeIdUri") is setSwitchingSchemeUri)
 				.Any(p => ((string?)p.Attribute("value") ?? string.Empty).Split(',', StringSplitOptions.TrimEntries).Contains(id, StringComparer.Ordinal));
+	}
+
+	// Media whose sound cannot play fails, with the reason of the first track
+	static List<DashTrackPeriod> BuildAudioTracks(List<(XElement Set, XElement Representation)> audioSets, XNamespace ns, Period period)
+	{
+		var tracks = BuildPlayableTracks("audio", audioSets, ns, period);
+		return tracks.Count > 0 || audioSets.Count is 0
+			? tracks
+			: [BuildTrack("audio", audioSets[0].Set, audioSets[0].Representation, ns, period)];
+	}
+
+	// A track that is only offered in a menu is left out when it cannot play, for example without segments in this Period, instead of failing the media
+	static List<DashTrackPeriod> BuildPlayableTracks(string kind, IEnumerable<(XElement Set, XElement Representation)> sets, XNamespace ns, Period period)
+	{
+		List<DashTrackPeriod> tracks = [];
+		foreach (var (set, representation) in sets)
+		{
+			try
+			{
+				tracks.Add(BuildTrack(kind, set, representation, ns, period, tracks.Count));
+			}
+			catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException)
+			{
+				System.Diagnostics.Trace.WriteLine($"[playready] a track of the {kind} is left out: {ex.Message}");
+			}
+		}
+
+		return tracks;
 	}
 
 	// The scheme that the manifest names, or null when it names none, also for media that is not encrypted
@@ -491,7 +520,9 @@ sealed class DashManifest
 				throw new InvalidOperationException($"{kind} SegmentTemplate has neither SegmentTimeline nor duration");
 			}
 
-			return ([.. GetRepeatedTimes(periodStart, segmentDuration, CountUntil(periodEnd, periodStart, segmentDuration))], periodEnd);
+			var segmentCount = CountUntil(periodEnd, periodStart, segmentDuration);
+			ThrowIfTooMany(segmentCount);
+			return ([.. GetRepeatedTimes(periodStart, segmentDuration, segmentCount)], periodEnd);
 		}
 
 		List<long> timelineTimes = [];
@@ -511,11 +542,20 @@ sealed class DashManifest
 			var count = repeatCount >= 0
 				? repeatCount + 1L
 				: CountUntil((long?)runs.ElementAtOrDefault(i + 1)?.Attribute("t") ?? periodEnd, time, duration);
+			ThrowIfTooMany(timelineTimes.Count + count);
 			timelineTimes.AddRange(GetRepeatedTimes(time, duration, count));
 			time += count * duration;
 		}
 
 		return (timelineTimes, time);
+
+		void ThrowIfTooMany(long segmentCount)
+		{
+			if (segmentCount > maximumSegmentCount)
+			{
+				throw new InvalidOperationException($"The {kind} has more than {maximumSegmentCount} segments");
+			}
+		}
 
 		static long CountUntil(long end, long start, long duration) => Math.Max(0, (end - start + duration - 1) / duration);
 

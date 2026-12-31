@@ -351,7 +351,7 @@ sealed partial class PlayReadyPlayerElement : Grid, IDisposable
 	{
 		try
 		{
-			using var httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+			using var httpClient = DownloadClient.Create(TimeSpan.FromSeconds(30));
 			foreach (var (name, value) in source.MediaRequestHeaders)
 			{
 				httpClient.DefaultRequestHeaders.TryAddWithoutValidation(name, value);

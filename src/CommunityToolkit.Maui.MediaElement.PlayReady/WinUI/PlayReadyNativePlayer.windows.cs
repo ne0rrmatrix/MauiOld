@@ -105,7 +105,7 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 	const string acquireLicenseSoapAction = "\"http://schemas.microsoft.com/DRM/2007/03/protocols/AcquireLicense\"";
 
 	// Less than the 30 s that the native component waits for a license, so that it asks a server that does not answer again
-	static readonly HttpClient licenseHttpClient = new() { Timeout = TimeSpan.FromSeconds(15) };
+	static readonly HttpClient licenseHttpClient = DownloadClient.Create(TimeSpan.FromSeconds(15));
 
 	readonly string dataRoot;
 

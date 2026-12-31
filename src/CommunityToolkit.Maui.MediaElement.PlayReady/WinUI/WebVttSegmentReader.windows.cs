@@ -93,6 +93,12 @@ static partial class WebVttSegmentReader
 			var flags = ReadFlags(run);
 			var fields = run[4..];
 			var sampleCount = ReadUInt32(ref fields);
+			if (sampleCount > fromMovieFragment.Length)
+			{
+				// Without a size for each sample, nothing else would end the loop below
+				throw new InvalidDataException("A segment of the captions has more samples than bytes.");
+			}
+
 			sampleOffset = (flags & 0x1) is 0 ? sampleOffset : (int)ReadUInt32(ref fields);
 			fields = (flags & 0x4) is 0 ? fields : fields[4..];
 
