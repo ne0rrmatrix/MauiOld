@@ -64,7 +64,7 @@ namespace
     {
         std::vector<cenc::Sample> samples;
         uint64_t decodeTicks = 0;
-        cenc::ParseSegment(segment, info, samples, decodeTicks);
+        cenc::TryParseSegment(segment, info, samples, decodeTicks);
         CheckSamples(samples, info, segment.size());
 
         cenc::PlaceOnTimeline(samples, std::make_shared<cenc::InitInfo>(info), 0, 20'000'000, 40'000'000, -10'000'000);

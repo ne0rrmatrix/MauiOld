@@ -11,6 +11,7 @@ namespace
 {
     struct ParsedSegment
     {
+        bool isReadable = false;
         int sampleCount = 0;
         std::vector<cenc::Sample> samples;
         uint64_t nextDecodeTicks = 0;
@@ -20,7 +21,8 @@ namespace
     {
         ParsedSegment parsed;
         parsed.nextDecodeTicks = decodeTicks;
-        parsed.sampleCount = cenc::ParseSegment(segment, info, parsed.samples, parsed.nextDecodeTicks);
+        parsed.isReadable = cenc::TryParseSegment(segment, info, parsed.samples, parsed.nextDecodeTicks);
+        parsed.sampleCount = (int)parsed.samples.size();
         return parsed;
     }
 
@@ -460,6 +462,25 @@ namespace
 
         // Assert
         ExpectEqual(1, parsed.samples.size(), "samples");
+    }
+
+    void OnlyASegmentWithAFragmentThatCanBeReadIsReadable()
+    {
+        // Arrange
+        auto tfhd = CreateTfhd(defaultBaseIsMoof | tfhdHasDuration, { 1024 });
+        auto fragment = CreateFragment(tfhd, trunHasSizes, 2, { 2, 2 }, { 9, 9, 9, 9 });
+        const std::string errorPage = "<html><body>The session has expired</body></html>";
+
+        // Act
+        const auto isReadable = [&](const Bytes& segment) { return ParseSegment(segment, CreateAudioTrack()).isReadable; };
+
+        // Assert
+        ExpectTrue(isReadable(fragment), "a fragment");
+        ExpectTrue(isReadable(CreateFragment(tfhd, trunHasSizes, 0, {}, {})), "a fragment without samples");
+        ExpectTrue(isReadable(Join({ fragment, Bytes(fragment.begin(), fragment.end() - 1) })), "a whole fragment before one that was cut off");
+        ExpectTrue(!isReadable(Bytes(fragment.begin(), fragment.end() - 1)), "a fragment that was cut off");
+        ExpectTrue(!isReadable(Bytes(errorPage.begin(), errorPage.end())), "an error page");
+        ExpectTrue(!isReadable(CreateBox("styp", Bytes(8, 0))), "a segment without a fragment");
     }
 
     // ── Segments from the network that would read past their bytes or exhaust memory ─────────────────────────────────
@@ -1358,6 +1379,7 @@ namespace
         { "EveryFragmentOfASegmentIsRead", EveryFragmentOfASegmentIsRead },
         { "EveryRunOfAFragmentIsReadWithItsIvs", EveryRunOfAFragmentIsReadWithItsIvs },
         { "AFragmentThatCannotBeReadEndsTheSegmentBeforeIt", AFragmentThatCannotBeReadEndsTheSegmentBeforeIt },
+        { "OnlyASegmentWithAFragmentThatCanBeReadIsReadable", OnlyASegmentWithAFragmentThatCanBeReadIsReadable },
         { "RunsThatRepeatTheSameBytesAreNotCopiedAgainAndAgain", RunsThatRepeatTheSameBytesAreNotCopiedAgainAndAgain },
         { "TheSampleLimitCountsTheFragmentsOfASegmentTogether", TheSampleLimitCountsTheFragmentsOfASegmentTogether },
         { "ATfhdThatAnnouncesFieldsPastItsEndRejectsTheSegment", ATfhdThatAnnouncesFieldsPastItsEndRejectsTheSegment },

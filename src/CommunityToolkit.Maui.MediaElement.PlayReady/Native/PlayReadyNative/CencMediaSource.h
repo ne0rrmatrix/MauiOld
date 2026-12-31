@@ -875,11 +875,12 @@ static bool TryParseFragment(const std::vector<uint8_t>& seg, const Box& moof, c
     return true;
 }
 
-// Parse one media segment and append its samples; returns how many. A segment has one fragment (moof + mdat) or several, as low-latency
-// encoders write them. runningDecodeTicks tracks decode time across fragments and segments.
-static int ParseSegment(const std::vector<uint8_t>& seg, const InitInfo& info, std::vector<Sample>& out, uint64_t& runningDecodeTicks)
+// Parse one media segment and append its samples; returns whether it has any fragment that can be read, which can be without samples.
+// A segment has one fragment (moof + mdat) or several, as low-latency encoders write them. runningDecodeTicks tracks decode time across
+// fragments and segments.
+static bool TryParseSegment(const std::vector<uint8_t>& seg, const InitInfo& info, std::vector<Sample>& out, uint64_t& runningDecodeTicks)
 {
-    const size_t countBefore = out.size();
+    bool hasReadableFragment = false;
     SegmentUsage usage;
     Box moof{};
     bool haveMoof = false, isReadable = true;
@@ -889,10 +890,11 @@ static int ParseSegment(const std::vector<uint8_t>& seg, const InitInfo& info, s
         else if (b.type == fourcc("mdat") && haveMoof && isReadable)
         {
             isReadable = TryParseFragment(seg, moof, info, out, runningDecodeTicks, usage);
+            hasReadableFragment = hasReadableFragment || isReadable;
             haveMoof = false;
         }
     });
-    return (int)(out.size() - countBefore);
+    return hasReadableFragment;
 }
 
 // `ticks` of the media timescale in units of 100 ns, at most kMaxMediaTicks: the time comes from the network, and it must not wrap

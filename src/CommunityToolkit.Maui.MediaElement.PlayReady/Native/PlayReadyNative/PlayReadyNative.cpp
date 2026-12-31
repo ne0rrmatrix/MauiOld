@@ -1548,7 +1548,13 @@ FetchResult PlaybackSession::FetchSegment(FetchedTrack& track, int segment, cons
     // Only counts for a segment that doesn't say when it starts
     const int64_t mediaTime = (std::max)(track.segments.StartOf(segment) - period.timeOffset, 0LL);
     uint64_t decodeTicks = (uint64_t)MFllMulDiv(mediaTime, (LONGLONG)format->timescale, 10'000'000, 0);
-    cenc::ParseSegment(bytes, *format, samples, decodeTicks);
+    if (!cenc::TryParseSegment(bytes, *format, samples, decodeTicks))
+    {
+        // Such as an error page with the status 200. Taken for media without samples, the rest of the media would count as played.
+        LogLine(std::string("[cenc] ") + track.Name() + " segment " + std::to_string(segment) + " is not a readable segment (" + std::to_string(bytes.size()) + " bytes)");
+        samples.clear();
+        return FetchResult::Failed;
+    }
     cenc::PlaceOnTimeline(samples, format, segment, period.start, period.end, period.timeOffset);
     return FetchResult::Fetched;
 }
