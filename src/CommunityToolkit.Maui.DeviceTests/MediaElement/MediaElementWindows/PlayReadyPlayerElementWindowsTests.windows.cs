@@ -128,6 +128,56 @@ public class PlayReadyPlayerElementWindowsTests : WinMediaTestBase
 	});
 
 	[Fact]
+	public Task SkippingForwardAgainWhileTheFirstSeekIsPendingMovesTwoSteps() => RunWithElementAsync(async element =>
+	{
+		// Arrange: the video never arrives, so no seek is applied and nothing plays
+		var releaseSource = new TaskCompletionSource();
+		await using var server = new WinMediaHttpServer
+		{
+			Handler = request => request.Path switch
+			{
+				"/movie.mpd" => WinMediaResponse.Text(clearManifestWithCaptions.Replace("PT8S", "PT3M", StringComparison.Ordinal), "application/dash+xml"),
+				"/video/init.mp4" => new WinMediaResponse { ReleaseTask = releaseSource.Task },
+				_ => WinMediaResponse.NotFound()
+			},
+		}.Start();
+		AppBarButton FindButton(string name) => Assert.IsType<AppBarButton>(PlayReadyMediaPlayerWindowsTests.FindButton(element, name));
+		await AssertionExtensions.AssertEventually(() => PlayReadyMediaPlayerWindowsTests.FindButton(element, "SkipForwardButton") is not null, 5000, 50, "The template of the controls never loaded.");
+
+		try
+		{
+			await element.OpenAsync(NewSource(server.UriFor("movie.mpd")), CancellationToken.None);
+			await AssertionExtensions.AssertEventually(() => server.Requests.Any(r => r.Path is "/video/init.mp4"), 30000, 50, "The video was never requested.");
+
+			// Act
+			WinMediaAutomation.Invoke(FindButton("SkipForwardButton"));
+			WinMediaAutomation.Invoke(FindButton("SkipForwardButton"));
+
+			// Assert
+			await AssertionExtensions.AssertEventually(() => element.Position == TimeSpan.FromSeconds(60), 5000, 50, "The second step did not start where the first one goes.");
+
+			// Act
+			element.Seek(element.Position + TimeSpan.FromSeconds(10));
+			element.Seek(element.Position + TimeSpan.FromSeconds(10));
+
+			// Assert
+			Assert.Equal(TimeSpan.FromSeconds(80), element.Position);
+
+			// Act
+			WinMediaAutomation.Invoke(FindButton("SkipBackwardButton"));
+
+			// Assert
+			await AssertionExtensions.AssertEventually(() => element.Position == TimeSpan.FromSeconds(70), 5000, 50, "The step back did not start where the last seek goes.");
+			await Task.Delay(300);
+			Assert.Equal(TimeSpan.FromSeconds(70), element.Position);
+		}
+		finally
+		{
+			releaseSource.SetResult();
+		}
+	});
+
+	[Fact]
 	public Task AnOpeningEndsWhenTheElementOpensOtherMedia() => RunWithElementAsync(async element =>
 	{
 		// Arrange
