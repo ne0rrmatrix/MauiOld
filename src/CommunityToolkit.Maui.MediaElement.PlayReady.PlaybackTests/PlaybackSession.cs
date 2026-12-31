@@ -46,7 +46,7 @@ sealed partial class PlaybackSession : IDisposable
 	public static async Task<PlaybackSession> OpenAsync(SegmentProxy proxy, int? segmentLimit, bool opensBestQuality, bool isLicenseServerBehindProxy)
 	{
 		using var http = new HttpClient();
-		var manifest = await DashManifest.LoadAsync(new Uri(proxy.BaseUrl + "manifest.mpd"), http, CancellationToken.None);
+		var manifest = await DashManifest.LoadAsync(new Uri(proxy.BaseUrl + "manifest.mpd"), http, null, CancellationToken.None);
 		var videoTracks = manifest.VideoTracks;
 		var audioTracks = manifest.AudioTracks;
 		if (segmentLimit is int count)
@@ -285,7 +285,7 @@ sealed partial class PlaybackSession : IDisposable
 		Proxy.GetSegmentEvents().Where(e => e.Track == track && e.Kind is SegmentEventKind.Done).Select(e => e.Number).DefaultIfEmpty(-1).Max();
 
 	/// <summary>The number of the first segment of a track. A <see cref="MultiPeriodTestVector"/> counts on from it in the later Periods.</summary>
-	public int FirstNumber => Proxy.Vector is MultiPeriodTestVector ? 1 : Video.Periods[0].StartNumber;
+	public int FirstNumber => Proxy.Vector is MultiPeriodTestVector ? 1 : checked((int)Video.Periods[0].StartNumber);
 
 	public int GetLastNumber(DashTrack track) => FirstNumber + track.SegmentCount - 1;
 

@@ -238,11 +238,12 @@ sealed partial class PlayReadyPlayerElement : Grid, IDisposable
 
 		using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
 		openCancellation = cancellation;
+		var mediaRequestHeaders = new MediaRequestHeaders(source.ManifestUrl, source.MediaRequestHeaders);
 		DashManifest manifest;
 		try
 		{
 			// Resumes on the UI thread: the playback uses XAML objects
-			manifest = await LoadManifestAsync(source, cancellation.Token);
+			manifest = await LoadManifestAsync(source, mediaRequestHeaders, cancellation.Token);
 			cancellation.Token.ThrowIfCancellationRequested();
 		}
 		finally
@@ -259,7 +260,7 @@ sealed partial class PlayReadyPlayerElement : Grid, IDisposable
 			Duration = manifest.Duration,
 			LicenseServerUrl = source.LicenseServerUrl,
 			LicenseRequestHeaders = source.LicenseRequestHeaders.ToDictionary(),
-			SegmentRequestHeaders = GetSegmentRequestHeaders(source, manifest.Url),
+			SegmentRequestHeaders = mediaRequestHeaders.GetHeadersFor(manifest.Url),
 		};
 		playback = new PlayReadyPlayback(request, manifest.AudioTracks, manifest.CaptionTracks, this, Overlay) { IsLooping = IsLooping };
 		playback.SetVolume(Volume);
@@ -347,26 +348,12 @@ sealed partial class PlayReadyPlayerElement : Grid, IDisposable
 		MediaFailed?.Invoke(this, message);
 	}
 
-	// A token is for the server that the app names. HttpClient and the native component also leave it out when they follow a redirect.
-	static Dictionary<string, string> GetSegmentRequestHeaders(PlayReadyMediaSource source, Uri manifestUrl)
-	{
-		var isOnTheSameServer = Uri.Compare(source.ManifestUrl, manifestUrl, UriComponents.SchemeAndServer, UriFormat.UriEscaped, StringComparison.OrdinalIgnoreCase) is 0;
-		return source.MediaRequestHeaders
-			.Where(header => isOnTheSameServer || !string.Equals(header.Key, "Authorization", StringComparison.OrdinalIgnoreCase))
-			.ToDictionary();
-	}
-
-	static async Task<DashManifest> LoadManifestAsync(PlayReadyMediaSource source, CancellationToken token)
+	static async Task<DashManifest> LoadManifestAsync(PlayReadyMediaSource source, MediaRequestHeaders headers, CancellationToken token)
 	{
 		try
 		{
 			using var httpClient = DownloadClient.Create(TimeSpan.FromSeconds(30));
-			foreach (var (name, value) in source.MediaRequestHeaders)
-			{
-				httpClient.DefaultRequestHeaders.TryAddWithoutValidation(name, value);
-			}
-
-			return await DashManifest.LoadAsync(source.ManifestUrl, httpClient, token);
+			return await DashManifest.LoadAsync(source.ManifestUrl, httpClient, headers, token);
 		}
 		catch (NotSupportedException ex)
 		{

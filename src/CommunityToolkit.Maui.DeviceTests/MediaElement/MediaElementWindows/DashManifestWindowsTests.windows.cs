@@ -35,7 +35,7 @@ public class DashManifestWindowsTests
 	{
 		using var handler = new ManifestHandler(manifest);
 		using var httpClient = new HttpClient(handler);
-		var loaded = await DashManifest.LoadAsync(manifestUri, httpClient, CancellationToken.None);
+		var loaded = await DashManifest.LoadAsync(manifestUri, httpClient, null, CancellationToken.None);
 
 		Assert.Equal(manifestUri, Assert.Single(handler.RequestedUris));
 		return loaded;
@@ -689,7 +689,7 @@ public class DashManifestWindowsTests
 		using var httpClient = new HttpClient();
 
 		// Act
-		var loaded = await DashManifest.LoadAsync(server.UriFor("movie.mpd"), httpClient, CancellationToken.None);
+		var loaded = await DashManifest.LoadAsync(server.UriFor("movie.mpd"), httpClient, null, CancellationToken.None);
 
 		// Assert
 		Assert.Equal(2, loaded.VideoTracks[0].SegmentCount);

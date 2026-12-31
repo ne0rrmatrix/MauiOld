@@ -10,7 +10,7 @@ sealed record DashTrackPeriod
 	public required DashUrlTemplate SegmentUrlTemplate { get; init; }
 
 	/// <summary>The <c>$Number$</c> of the first segment.</summary>
-	public required int StartNumber { get; init; }
+	public required long StartNumber { get; init; }
 
 	/// <summary>The <c>$Time$</c> of each segment, in the units of the manifest's timescale.</summary>
 	public required List<long> SegmentTimes { get; init; }
@@ -50,33 +50,37 @@ sealed record DashTrackPeriod
 	/// <summary>The name in the transport controls' menu.</summary>
 	public required string Label { get; init; }
 
-	public Uri GetSegmentUrl(int index) => SegmentUrlTemplate.GetUrl((long)StartNumber + index, SegmentTimes[index]);
+	public Uri GetSegmentUrl(int index) => SegmentUrlTemplate.GetUrl(StartNumber + index, SegmentTimes[index]);
 }
 
 /// <summary>
 /// A video quality, an audio track or a caption track, from the start of the media to its end. Each track has its own segments: those of the
 /// audio often start at other times than those of the video.
 /// </summary>
-/// <param name="mainPeriod">The one of <paramref name="periods"/> that the track is named after.</param>
-/// <param name="periods">The parts of the track, in the order in which they play.</param>
+/// <param name="mainPeriod">
+/// The part that the track is named after. A broadcast can offer it no longer: it is then not one of <paramref name="periods"/>.
+/// </param>
+/// <param name="periods">The parts of the track, in the order in which they play. The captions of a broadcast can have none at the moment.</param>
 sealed class DashTrack(DashTrackPeriod mainPeriod, IReadOnlyList<DashTrackPeriod> periods)
 {
+	public DashTrackPeriod MainPeriod { get; } = mainPeriod;
+
 	public IReadOnlyList<DashTrackPeriod> Periods { get; } = periods;
 
 	/// <summary>When each segment starts, in ascending order.</summary>
 	public List<TimeSpan> SegmentStarts { get; } = [.. periods.SelectMany(p => p.SegmentStarts)];
 
 	/// <summary>When the last segment ends.</summary>
-	public TimeSpan SegmentsEnd => Periods[^1].SegmentsEnd;
+	public TimeSpan SegmentsEnd => Periods.Count > 0 ? Periods[^1].SegmentsEnd : TimeSpan.Zero;
 
-	public int Bandwidth => mainPeriod.Bandwidth;
+	public int Bandwidth => MainPeriod.Bandwidth;
 
-	public int Width => mainPeriod.Width;
+	public int Width => MainPeriod.Width;
 
-	public int Height => mainPeriod.Height;
+	public int Height => MainPeriod.Height;
 
 	/// <summary>The name of the track in the transport controls' menu.</summary>
-	public string Label => mainPeriod.Label;
+	public string Label => MainPeriod.Label;
 
 	public int SegmentCount => SegmentStarts.Count;
 

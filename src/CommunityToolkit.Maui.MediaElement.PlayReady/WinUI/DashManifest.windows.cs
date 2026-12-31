@@ -18,6 +18,9 @@ sealed class DashManifest
 	// More than eleven days of segments of one second. A manifest that asks for billions would use up the memory.
 	const int maximumSegmentCount = 1_000_000;
 
+	// A broadcast that does not say how long it keeps its segments keeps them all, which can be weeks
+	static readonly TimeSpan longestUnstatedWindow = TimeSpan.FromHours(6);
+
 	// In the order of preference: every PlayReady license server can issue a license for cenc, but only newer ones for cbcs
 	static readonly string[] supportedEncryptionSchemes = ["cenc", "cbcs"];
 
@@ -28,8 +31,33 @@ sealed class DashManifest
 
 	sealed record VideoCodec(string Name, string[] SampleEntries);
 
+	// What the server of a broadcast has at the moment, counted from the origin of the times. A broadcast that has ended has no Now.
+	sealed record LiveOffer(TimeSpan Origin, TimeSpan Start, TimeSpan? Now);
+
 	// The duration is Zero when the manifest does not state it, which only the last Period may do
-	sealed record Period(XElement Element, Uri BaseUrl, TimeSpan Start, TimeSpan Duration, bool IsLast);
+	sealed record Period(XElement Element, Uri BaseUrl, TimeSpan Start, TimeSpan Duration, bool IsLast, LiveOffer? Offer)
+	{
+		// Whether all its segments exist
+		public bool HasEnded => Offer?.Now is not TimeSpan now || (Duration > TimeSpan.Zero && Start + Duration <= now);
+
+		public TimeSpan OfferedDuration
+		{
+			get
+			{
+				if (Offer is null)
+				{
+					return Duration;
+				}
+
+				var end = HasEnded ? Start + Duration : Offer.Now ?? Start;
+				return end - (Start > Offer.Start ? Start : Offer.Start);
+			}
+		}
+	}
+
+	// The start of each segment and the end of the last one, in units of the timescale. FirstIndex counts the segments before the first one, which
+	// are not in the Period or no longer offered.
+	sealed record SegmentList(List<long> Times, long End, long FirstIndex, uint Timescale, long TimeOffset);
 
 	/// <summary>The address that the manifest came from, after any redirect.</summary>
 	public required Uri Url { get; init; }
@@ -46,45 +74,185 @@ sealed class DashManifest
 	/// <summary>The presentation duration, <see cref="TimeSpan.Zero"/> when the manifest has none.</summary>
 	public TimeSpan Duration { get; init; }
 
+	/// <summary>What the server of a broadcast offers at the moment, or <see langword="null"/> for other media.</summary>
+	public DashLiveWindow? Live { get; init; }
+
+	// The video of a broadcast goes on in the codec that it started in: Windows does not change the decoder during playback
+	string? VideoCodecName { get; init; }
+
 	/// <exception cref="NotSupportedException">The player cannot play the media; the message says why.</exception>
 	/// <exception cref="InvalidOperationException">The manifest is not valid.</exception>
-	public static async Task<DashManifest> LoadAsync(Uri mpdUri, HttpClient http, CancellationToken token)
+	public static async Task<DashManifest> LoadAsync(Uri mpdUri, HttpClient http, MediaRequestHeaders? headers, CancellationToken token)
 	{
-		using var response = await http.GetAsync(mpdUri, token).ConfigureAwait(false);
-		response.EnsureSuccessStatusCode();
+		var document = await DashManifestDocument.DownloadAsync(mpdUri, http, headers, token).ConfigureAwait(false);
+		return document.IsLive
+			? throw new NotSupportedException("Live DASH streams are not supported.")
+			: Create(document, null, null);
+	}
 
-		// The segments are beside the manifest that a redirect led to, not beside the address that the app has
-		var url = response.RequestMessage?.RequestUri ?? mpdUri;
-
-		// A stream, not a string: XML states its own encoding, and HttpClient refuses the charset 'utf8' that some servers name
-		var root = ParseMpd(await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false));
-		var ns = root.Name.Namespace;
-
-		if ((string?)root.Attribute("type") is "dynamic")
+	/// <summary>Reads what a broadcast offers at <paramref name="now"/>.</summary>
+	/// <param name="document">The newest manifest of the broadcast. When the broadcast ends, it becomes one that is not live.</param>
+	/// <param name="now">The time of the server.</param>
+	/// <param name="previous">What the broadcast offered before, whose tracks and times go on, or <see langword="null"/> when it opens.</param>
+	/// <exception cref="NotSupportedException">The player cannot play the media; the message says why.</exception>
+	/// <exception cref="InvalidOperationException">The manifest is not valid, or the broadcast has not started yet or is over.</exception>
+	public static DashManifest CreateLive(DashManifestDocument document, DateTimeOffset now, DashManifest? previous)
+	{
+		if (previous?.Live is DashLiveWindow window)
 		{
-			throw new NotSupportedException("Live DASH streams are not supported.");
+			return Create(document, GetOffer(document, now, window.Origin, window.Start), previous);
 		}
 
-		var periods = GetPeriods(root, ResolveBaseUrl(url, root, ns), ns);
+		// The first reading finds the oldest segment, from which the times then count
+		var offer = GetOffer(document, now, TimeSpan.Zero, null);
+		var first = Create(document, offer, null);
+		if (first.Live is not DashLiveWindow offered || offered.End <= offer.Start)
+		{
+			throw new InvalidOperationException("The broadcast is over.");
+		}
+
+		var origin = first.VideoTracks.Concat(first.AudioTracks).Min(t => t.SegmentStarts[0]);
+		return Create(document, GetOffer(document, now, origin, null), null);
+	}
+
+	internal static DateTimeOffset? ParseTime(string? value) =>
+		DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var time) ? time : null;
+
+	internal static TimeSpan? ParseIsoDuration(string? value)
+	{
+		if (value is null)
+		{
+			return null;
+		}
+
+		try
+		{
+			return XmlConvert.ToTimeSpan(value.Trim());
+		}
+		catch (Exception ex) when (ex is FormatException or OverflowException)
+		{
+			return null;
+		}
+	}
+
+	static LiveOffer GetOffer(DashManifestDocument document, DateTimeOffset now, TimeSpan origin, TimeSpan? previousStart)
+	{
+		// A broadcast that has ended stays as it is
+		if (!document.IsLive)
+		{
+			return new(origin, previousStart ?? TimeSpan.Zero, null);
+		}
+
+		var availabilityStart = ParseTime((string?)document.Root.Attribute("availabilityStartTime"))
+			?? throw new InvalidOperationException("The MPD of a live stream has no availabilityStartTime");
+		var position = now - availabilityStart - origin;
+		var start = position - (ParseIsoDuration((string?)document.Root.Attribute("timeShiftBufferDepth")) ?? longestUnstatedWindow);
+		return new(origin, previousStart > start ? previousStart.Value : start, position);
+	}
+
+	static DashManifest Create(DashManifestDocument document, LiveOffer? offer, DashManifest? previous)
+	{
+		var root = document.Root;
+		var ns = root.Name.Namespace;
+		var periods = GetPeriods(root, ResolveBaseUrl(document.Url, root, ns), ns, offer);
 		var setsByPeriod = periods.ConvertAll(p => p.Element.Elements(ns + "AdaptationSet").ToList());
-		var videoByPeriod = SelectPlayableVideo(setsByPeriod.ConvertAll(sets => GetVideoRepresentations(sets, ns)), ns);
-		var adaptationSets = periods.Select((p, i) => (Period: p, Sets: setsByPeriod[i], Video: videoByPeriod[i])).ToList();
+		var allVideoByPeriod = setsByPeriod.ConvertAll(sets => GetVideoRepresentations(sets, ns));
+		var videoCodec = SelectVideoCodec(allVideoByPeriod, previous?.VideoCodecName);
+		var adaptationSets = periods.Select((p, i) =>
+		{
+			var video = SelectPlayableVideo(allVideoByPeriod[i], videoCodec, ns);
+			return (Period: p, Sets: setsByPeriod[i], Video: video, Audio: GetAudioSets(setsByPeriod[i], video[0], ns));
+		}).ToList();
+
+		if (offer is not null)
+		{
+			adaptationSets.RemoveAll(p => !HasSegmentsInEveryTrack(p.Video.Take(1), p.Audio, ns, p.Period, isOnlyPeriod: adaptationSets.Count is 1));
+			if (adaptationSets.Count is 0)
+			{
+				throw new InvalidOperationException("The broadcast has no segments yet.");
+			}
+		}
 
 		// The tracks are those of the longest Period: the others are often advertisements
-		var mainIndex = periods.IndexOf(periods.MaxBy(p => p.Duration) ?? periods[0]);
+		var main = adaptationSets.MaxBy(p => p.Period.OfferedDuration);
+		var mainIndex = adaptationSets.IndexOf(main);
 
+		var videoByPeriod = adaptationSets.ConvertAll(p => BuildVideoTracks(p.Video, ns, p.Period));
+		var audioByPeriod = adaptationSets.ConvertAll(p => BuildAudioTracks(p.Audio, ns, p.Period));
+		var captionsByPeriod = adaptationSets.ConvertAll(p => BuildPlayableTracks("caption", GetFirstRepresentations(p.Sets, ns)
+			.Where(a => HasCodec(a.Set, a.Representation, "wvtt") && !IsEncrypted(a.Set, a.Representation, ns) && HasAddressableSegments(a.Set, a.Representation, ns)), ns, p.Period));
+
+		var videoTracks = JoinVideoTracks(videoByPeriod, GetMainPeriods(previous?.VideoTracks) ?? videoByPeriod[mainIndex]);
+		var audioTracks = JoinAudioTracks(audioByPeriod, GetMainPeriods(previous?.AudioTracks) ?? audioByPeriod[mainIndex]);
+		var newestPeriod = adaptationSets[^1].Period;
 		return new DashManifest
 		{
-			Url = url,
-			VideoTracks = JoinVideoTracks(adaptationSets.ConvertAll(p => BuildVideoTracks(p.Video, ns, p.Period)), mainIndex),
-			AudioTracks = JoinAudioTracks(adaptationSets.ConvertAll(p => BuildAudioTracks(GetAudioSets(p.Sets, p.Video[0], ns), ns, p.Period)), mainIndex),
-			CaptionTracks = JoinCaptionTracks(adaptationSets.ConvertAll(p => BuildPlayableTracks("caption", GetFirstRepresentations(p.Sets, ns)
-				.Where(a => HasCodec(a.Set, a.Representation, "wvtt") && !IsEncrypted(a.Set, a.Representation, ns) && HasAddressableSegments(a.Set, a.Representation, ns)), ns, p.Period))),
-			Duration = periods[^1].Duration > TimeSpan.Zero ? periods[^1].Start + periods[^1].Duration : TimeSpan.Zero,
+			Url = document.Url,
+			VideoTracks = videoTracks,
+			AudioTracks = audioTracks,
+			CaptionTracks = JoinCaptionTracks(captionsByPeriod, GetMainPeriods(previous?.CaptionTracks)),
+			Duration = offer is null && newestPeriod.Duration > TimeSpan.Zero ? newestPeriod.Start + newestPeriod.Duration : TimeSpan.Zero,
+			Live = offer is null ? null : GetLiveWindow(root, offer, newestPeriod, videoTracks, audioTracks),
+			VideoCodecName = videoCodec.Name,
+		};
+
+		static List<DashTrackPeriod>? GetMainPeriods(IReadOnlyList<DashTrack>? tracks) => tracks?.Select(t => t.MainPeriod).ToList();
+	}
+
+	// A Period that has just started has no segments yet, or not in every language. It joins when the choice between its tracks is a final one.
+	// A server can also leave an old Period in the manifest after its segments are gone.
+	static bool HasSegmentsInEveryTrack(IEnumerable<(XElement Set, XElement Representation)> video, List<(XElement Set, XElement Representation)> audio, XNamespace ns, Period period, bool isOnlyPeriod)
+	{
+		return video.All(v => HasSegments("video", v))
+			&& (isOnlyPeriod && audio.Count > 0 ? audio.Exists(a => HasSegments("audio", a)) : audio.TrueForAll(a => HasSegments("audio", a)));
+
+		// Building the track throws the exception that says why its segments cannot be addressed
+		bool HasSegments(string kind, (XElement Set, XElement Representation) track) =>
+			!HasAddressableSegments(track.Set, track.Representation, ns)
+			|| GetSegmentTemplate(track.Set, track.Representation, ns) is not XElement template
+			|| GetSegments(kind, template, ns, period).Times.Count > 0;
+	}
+
+	static DashLiveWindow GetLiveWindow(XElement root, LiveOffer offer, Period newestPeriod, List<DashTrack> videoTracks, List<DashTrack> audioTracks)
+	{
+		List<DashTrack> tracks = [.. videoTracks, .. audioTracks];
+		var start = tracks.Max(t => t.SegmentStarts[0]);
+		var end = tracks.Min(t => t.SegmentsEnd);
+		var segmentDuration = GetNewestSegmentDuration(videoTracks[0]);
+
+		// A manifest without a delay leaves it to the player: with less than three segments, one that is late stops the media
+		var minimumBuffer = ParseIsoDuration((string?)root.Attribute("minBufferTime")) ?? TimeSpan.Zero;
+		var delay = ParseIsoDuration((string?)root.Attribute("suggestedPresentationDelay"))
+			?? (minimumBuffer > 3 * segmentDuration ? minimumBuffer : 3 * segmentDuration);
+		var livePosition = end - (2 * segmentDuration);
+		if (offer.Now is TimeSpan now && now - delay < livePosition)
+		{
+			livePosition = now - delay;
+		}
+
+		// The manifest can list the last segments later than its media ends
+		var isEnded = offer.Now is null
+			|| (newestPeriod is { IsLast: true, HasEnded: true } && end + segmentDuration > newestPeriod.Start + newestPeriod.Duration);
+
+		return new DashLiveWindow
+		{
+			Origin = offer.Origin,
+			Start = start,
+			End = end,
+			LivePosition = livePosition > start ? livePosition : start,
+			SegmentDuration = segmentDuration,
+			IsEnded = isEnded,
 		};
 	}
 
-	static List<Period> GetPeriods(XElement root, Uri baseUrl, XNamespace ns)
+	// The last segment before an advertisement can be much shorter than the others
+	static TimeSpan GetNewestSegmentDuration(DashTrack track)
+	{
+		List<TimeSpan> boundaries = [.. track.SegmentStarts.TakeLast(3), track.SegmentsEnd];
+		return boundaries.Zip(boundaries.Skip(1), (start, end) => end - start).Max();
+	}
+
+	static List<Period> GetPeriods(XElement root, Uri baseUrl, XNamespace ns, LiveOffer? offer)
 	{
 		// A remote Period without content is what a server without an advertisement to insert leaves behind
 		var elements = root.Elements(ns + "Period")
@@ -100,15 +268,24 @@ sealed class DashManifest
 			throw new NotSupportedException("DASH media with a remote Period (xlink:href) is not supported.");
 		}
 
+		var origin = offer?.Origin ?? TimeSpan.Zero;
 		var starts = new List<TimeSpan>();
 		for (var i = 0; i < elements.Count; i++)
 		{
-			starts.Add(ParseIsoDuration((string?)elements[i].Attribute("start"))
-				?? (i is 0 ? TimeSpan.Zero : starts[i - 1] + GetDuration(elements[i - 1]))
-				?? throw new InvalidOperationException("MPD has a Period without a start after one without a duration"));
+			var start = ParseIsoDuration((string?)elements[i].Attribute("start")) - origin
+				?? (i is 0 ? -origin : starts[i - 1] + GetDuration(elements[i - 1]));
+
+			// A broadcast can announce a Period before it knows when that starts
+			if (start is null && offer is not null)
+			{
+				elements.RemoveRange(i, elements.Count - i);
+				break;
+			}
+
+			starts.Add(start ?? throw new InvalidOperationException("MPD has a Period without a start after one without a duration"));
 		}
 
-		var mediaEnd = ParseIsoDuration((string?)root.Attribute("mediaPresentationDuration"))
+		var mediaEnd = ParseIsoDuration((string?)root.Attribute("mediaPresentationDuration")) - origin
 			?? starts[^1] + GetDuration(elements[^1])
 			?? starts[^1];
 		var periods = new List<Period>();
@@ -121,36 +298,43 @@ sealed class DashManifest
 				throw new InvalidOperationException("MPD has Periods that do not start one after the other");
 			}
 
-			periods.Add(new(elements[i], ResolveBaseUrl(baseUrl, elements[i], ns), starts[i], duration, isLast));
+			periods.Add(new(elements[i], ResolveBaseUrl(baseUrl, elements[i], ns), starts[i], duration, isLast, offer));
 		}
 
-		return periods;
+		return offer is null ? periods : GetOfferedPeriods(periods, offer);
 
 		static TimeSpan? GetDuration(XElement period) => ParseIsoDuration((string?)period.Attribute("duration"));
 	}
 
-	// Each quality of the main Period goes on in the other Periods in the same size, or else in the best quality that needs no more bandwidth
-	static List<DashTrack> JoinVideoTracks(List<List<DashTrackPeriod>> qualitiesByPeriod, int mainIndex)
+	static List<Period> GetOfferedPeriods(List<Period> periods, LiveOffer offer)
 	{
-		return qualitiesByPeriod[mainIndex].ConvertAll(quality =>
-			new DashTrack(quality, [.. qualitiesByPeriod.Select((qualities, i) => i == mainIndex ? quality : FindQuality(qualities, quality))]));
+		var startedPeriods = periods.FindAll(p => offer.Now is null || p.Start < offer.Now);
+		return startedPeriods.Count > 0
+			? [.. startedPeriods.Where((p, i) => i == startedPeriods.Count - 1 || p.Start + p.Duration > offer.Start)]
+			: throw new InvalidOperationException("The broadcast has not started yet.");
+	}
+
+	// Each quality goes on in every Period in the same size, or else in the best quality that needs no more bandwidth
+	static List<DashTrack> JoinVideoTracks(List<List<DashTrackPeriod>> qualitiesByPeriod, List<DashTrackPeriod> wantedQualities)
+	{
+		return wantedQualities.ConvertAll(wanted => new DashTrack(wanted, qualitiesByPeriod.ConvertAll(qualities => FindQuality(qualities, wanted))));
 
 		static DashTrackPeriod FindQuality(List<DashTrackPeriod> qualities, DashTrackPeriod wanted) =>
-			qualities.Where(q => q.Height > 0 && q.Height == wanted.Height).MinBy(q => Math.Abs((long)q.Bandwidth - wanted.Bandwidth))
+			qualities.Find(q => ReferenceEquals(q, wanted))
+			?? qualities.Where(q => q.Height > 0 && q.Height == wanted.Height).MinBy(q => Math.Abs((long)q.Bandwidth - wanted.Bandwidth))
 			?? qualities.LastOrDefault(q => q.Bandwidth <= wanted.Bandwidth)
 			?? qualities[0];
 	}
 
-	static List<DashTrack> JoinAudioTracks(List<List<DashTrackPeriod>> tracksByPeriod, int mainIndex)
+	static List<DashTrack> JoinAudioTracks(List<List<DashTrackPeriod>> tracksByPeriod, List<DashTrackPeriod> wantedTracks)
 	{
-		if (tracksByPeriod.Any(t => t.Count is 0) && tracksByPeriod.Any(t => t.Count > 0))
+		if (tracksByPeriod.Any(t => t.Count is 0) && (wantedTracks.Count > 0 || tracksByPeriod.Any(t => t.Count > 0)))
 		{
 			throw new NotSupportedException("DASH media that has audio in only some of its Periods is not supported.");
 		}
 
-		var mainTracks = tracksByPeriod[mainIndex];
-		return [.. mainTracks.Select((track, trackIndex) =>
-			new DashTrack(track, [.. tracksByPeriod.Select((tracks, i) => i == mainIndex ? track : FindTrack(tracks, track, CountEarlierSameLabels(mainTracks, trackIndex)))]))];
+		return [.. wantedTracks.Select((wanted, i) =>
+			new DashTrack(wanted, tracksByPeriod.ConvertAll(tracks => FindTrack(tracks, wanted, CountEarlierSameLabels(wantedTracks, i)))))];
 
 		// Without labels, the main audio and an audio description of the same language have the same one: only their order tells them apart
 		static DashTrackPeriod FindTrack(List<DashTrackPeriod> tracks, DashTrackPeriod wanted, int sameLabelCount) =>
@@ -160,31 +344,18 @@ sealed class DashManifest
 			?? tracks[0];
 	}
 
-	// An advertisement often has no captions: a caption track then has nothing to show there
-	static List<DashTrack> JoinCaptionTracks(List<List<DashTrackPeriod>> tracksByPeriod) =>
-		[.. tracksByPeriod
+	// An advertisement often has no captions: a caption track then has nothing to show there. Without wanted tracks, those of every Period count.
+	static List<DashTrack> JoinCaptionTracks(List<List<DashTrackPeriod>> tracksByPeriod, List<DashTrackPeriod>? wantedTracks)
+	{
+		var sameTracks = tracksByPeriod
 			.SelectMany(tracks => tracks.Select((track, i) => (Track: track, SameLabelCount: CountEarlierSameLabels(tracks, i))))
-			.GroupBy(t => (t.Track.Label, t.SameLabelCount), t => t.Track)
-			.Select(sameTrack => new DashTrack(sameTrack.First(), [.. sameTrack]))];
+			.ToLookup(t => (t.Track.Label, t.SameLabelCount), t => t.Track);
+		return wantedTracks is null
+			? [.. sameTracks.Select(sameTrack => new DashTrack(sameTrack.First(), [.. sameTrack]))]
+			: [.. wantedTracks.Select((wanted, i) => new DashTrack(wanted, [.. sameTracks[(wanted.Label, CountEarlierSameLabels(wantedTracks, i))]]))];
+	}
 
 	static int CountEarlierSameLabels(List<DashTrackPeriod> tracks, int index) => tracks.Take(index).Count(t => t.Label == tracks[index].Label);
-
-	static XElement ParseMpd(Stream xml)
-	{
-		XElement? root = null;
-		try
-		{
-			root = XDocument.Load(xml).Root;
-		}
-		catch (XmlException)
-		{
-			// An HLS playlist, for example, is not XML
-		}
-
-		return root?.Name.LocalName is "MPD"
-			? root
-			: throw new NotSupportedException("It is not a DASH manifest. HLS and Smooth Streaming are not supported.");
-	}
 
 	static List<(XElement Set, XElement Representation)> GetVideoRepresentations(IEnumerable<XElement> adaptationSets, XNamespace ns)
 	{
@@ -198,9 +369,9 @@ sealed class DashManifest
 			: throw new InvalidOperationException("MPD has no video Representation");
 	}
 
-	// The representations of each Period that the native player can play. A manifest often offers the same video in several codecs, in any
-	// order, and an advertisement in fewer of them than the movie. Windows does not change the decoder during playback.
-	static List<List<(XElement Set, XElement Representation)>> SelectPlayableVideo(List<List<(XElement Set, XElement Representation)>> videoByPeriod, XNamespace ns)
+	// A manifest often offers the same video in several codecs, in any order, and an advertisement in fewer of them than the movie. Windows does
+	// not change the decoder during playback.
+	static VideoCodec SelectVideoCodec(List<List<(XElement Set, XElement Representation)>> videoByPeriod, string? wantedCodecName)
 	{
 		var unsupportedVideo = videoByPeriod.Find(video => !supportedVideoCodecs.Any(codec => HasVideo(video, codec)));
 		if (unsupportedVideo is not null)
@@ -208,18 +379,21 @@ sealed class DashManifest
 			throw new NotSupportedException($"The video is encoded as {JoinCodecs(unsupportedVideo)}. Only {JoinNames(supportedVideoCodecs.Select(c => c.Name))} are supported.");
 		}
 
-		var commonCodec = supportedVideoCodecs.FirstOrDefault(codec => videoByPeriod.TrueForAll(video => HasVideo(video, codec)))
+		return supportedVideoCodecs.FirstOrDefault(codec => (wantedCodecName is null || codec.Name == wantedCodecName) && videoByPeriod.TrueForAll(video => HasVideo(video, codec)))
 			?? throw new NotSupportedException($"The Periods have no video codec in common: {string.Join(" and ", videoByPeriod.Select(JoinCodecs).Distinct())}.");
-		return videoByPeriod.ConvertAll(video => SelectMainVideo(SelectPlayableEncryption(video.FindAll(v => IsEncodedAs(v, commonCodec)), ns), ns));
 
 		static bool HasVideo(List<(XElement Set, XElement Representation)> video, VideoCodec codec) => video.Exists(v => IsEncodedAs(v, codec));
-
-		// A representation that does not name its codec counts as H.264: the native player reads the codec from the media
-		static bool IsEncodedAs((XElement Set, XElement Representation) video, VideoCodec codec) =>
-			GetCodecs(video.Set, video.Representation) is null
-				? codec == supportedVideoCodecs[0]
-				: Array.Exists(codec.SampleEntries, entry => HasCodec(video.Set, video.Representation, entry));
 	}
+
+	// The representations that the native player can play
+	static List<(XElement Set, XElement Representation)> SelectPlayableVideo(List<(XElement Set, XElement Representation)> video, VideoCodec codec, XNamespace ns) =>
+		SelectMainVideo(SelectPlayableEncryption(video.FindAll(v => IsEncodedAs(v, codec)), ns), ns);
+
+	// A representation that does not name its codec counts as H.264: the native player reads the codec from the media
+	static bool IsEncodedAs((XElement Set, XElement Representation) video, VideoCodec codec) =>
+		GetCodecs(video.Set, video.Representation) is null
+			? codec == supportedVideoCodecs[0]
+			: Array.Exists(codec.SampleEntries, entry => HasCodec(video.Set, video.Representation, entry));
 
 	static List<(XElement Set, XElement Representation)> SelectPlayableEncryption(List<(XElement Set, XElement Representation)> video, XNamespace ns)
 	{
@@ -451,21 +625,8 @@ sealed class DashManifest
 			throw new NotSupportedException($"The {kind} segments are addressed by '{media}'. Only a SegmentTemplate with $Number$ or $Time$ is supported.");
 		}
 
-		var timescale = (uint?)template.Attribute("timescale") ?? 1;
-		var timeOffset = (long?)template.Attribute("presentationTimeOffset") ?? 0;
-		var periodEnd = timeOffset + (long)Math.Round(period.Duration.TotalSeconds * timescale);
-		var (segmentTimes, endTime) = GetSegmentTimes(kind, template, ns, timeOffset, periodEnd);
-
-		// The manifest can list segments that are not in the Period, for example when an advertisement cuts the media in two
-		var skippedCount = Math.Max(0, segmentTimes.FindLastIndex(time => time <= timeOffset));
-		segmentTimes.RemoveRange(0, skippedCount);
-		if (!period.IsLast)
-		{
-			segmentTimes.RemoveAll(time => time >= periodEnd);
-			endTime = Math.Min(endTime, periodEnd);
-		}
-
-		if (segmentTimes.Count is 0)
+		var segments = GetSegments(kind, template, ns, period);
+		if (segments.Times.Count is 0)
 		{
 			throw new InvalidOperationException(period.Duration == TimeSpan.Zero
 				? $"The number of {kind} segments could not be determined: the MPD states no presentation duration."
@@ -474,23 +635,23 @@ sealed class DashManifest
 
 		var trackBase = ResolveBaseUrl(ResolveBaseUrl(period.BaseUrl, adaptationSet, ns), representation, ns);
 		var bandwidth = (int?)representation.Attribute("bandwidth") ?? 0;
-		var startNumber = ((int?)template.Attribute("startNumber") ?? 1) + skippedCount;
+		var startNumber = ((long?)template.Attribute("startNumber") ?? 1) + segments.FirstIndex;
 		var segmentUrlTemplate = NewUrlTemplate(media);
 
 		// The other segment URLs are only made when the media plays
-		_ = GetValidUrl(segmentUrlTemplate, media, startNumber, segmentTimes[0]);
+		_ = GetValidUrl(segmentUrlTemplate, media, startNumber, segments.Times[0]);
 
 		return new DashTrackPeriod
 		{
 			InitUrl = GetValidUrl(NewUrlTemplate(initialization), initialization),
 			SegmentUrlTemplate = segmentUrlTemplate,
 			StartNumber = startNumber,
-			SegmentTimes = segmentTimes,
-			SegmentStarts = segmentTimes.ConvertAll(ToPresentationTime),
-			SegmentsEnd = ToPresentationTime(endTime),
-			IsLastSegmentEstimated = template.Element(ns + "SegmentTimeline") is null,
+			SegmentTimes = segments.Times,
+			SegmentStarts = segments.Times.ConvertAll(ToPresentationTime),
+			SegmentsEnd = ToPresentationTime(segments.End),
+			IsLastSegmentEstimated = period.HasEnded && template.Element(ns + "SegmentTimeline") is null,
 			Start = period.Start,
-			TimeOffset = period.Start - TimeSpan.FromSeconds(timeOffset / (double)timescale),
+			TimeOffset = period.Start - ToTimeSpan(segments.TimeOffset, segments.Timescale),
 			PlayReadyPssh = PlayReadyPsshReader.Read(adaptationSet, representation, ns),
 			Bandwidth = bandwidth,
 			Width = GetSize("width"),
@@ -514,28 +675,66 @@ sealed class DashManifest
 		}
 
 		// A segment that starts before its Period plays from the start of the Period
-		TimeSpan ToPresentationTime(long time) => period.Start + TimeSpan.FromSeconds(Math.Max(0, time - timeOffset) / (double)timescale);
+		TimeSpan ToPresentationTime(long time) => period.Start + ToTimeSpan(Math.Max(0, time - segments.TimeOffset), segments.Timescale);
 
 		int GetSize(string attribute) => (int?)representation.Attribute(attribute) ?? (int?)adaptationSet.Attribute(attribute) ?? 0;
 	}
 
-	// The start of each segment and the end of the last one, in units of the timescale
-	static (List<long> Times, long End) GetSegmentTimes(string kind, XElement template, XNamespace ns, long periodStart, long periodEnd)
+	static SegmentList GetSegments(string kind, XElement template, XNamespace ns, Period period)
 	{
-		if (template.Element(ns + "SegmentTimeline") is not XElement timeline)
+		var timescale = (uint?)template.Attribute("timescale") ?? 1;
+		if (timescale is 0)
 		{
-			var segmentDuration = (long?)template.Attribute("duration") ?? 0;
-			if (segmentDuration <= 0)
-			{
-				throw new InvalidOperationException($"{kind} SegmentTemplate has neither SegmentTimeline nor duration");
-			}
-
-			var segmentCount = CountUntil(periodEnd, periodStart, segmentDuration);
-			ThrowIfTooMany(segmentCount);
-			return ([.. GetRepeatedTimes(periodStart, segmentDuration, segmentCount)], periodEnd);
+			throw new InvalidOperationException($"{kind} SegmentTemplate has the timescale 0");
 		}
 
-		List<long> timelineTimes = [];
+		var timeOffset = (long?)template.Attribute("presentationTimeOffset") ?? 0;
+		var periodEnd = timeOffset + ToUnits(period.Duration, timescale);
+		var offeredStart = period.Offer is LiveOffer offer && offer.Start > period.Start
+			? timeOffset + ToUnits(offer.Start - period.Start, timescale)
+			: timeOffset;
+		var availableEnd = period.HasEnded || period.Offer?.Now is not TimeSpan now
+			? periodEnd
+			: timeOffset + ToUnits(now - period.Start, timescale);
+
+		var (times, end, firstIndex) = template.Element(ns + "SegmentTimeline") is XElement timeline
+			? GetTimelineSegments(kind, timeline, ns, availableEnd, period.HasEnded)
+			: GetRegularSegments(kind, template, timeOffset, offeredStart, availableEnd, period.HasEnded);
+
+		// The manifest can list segments that are not in the Period, for example when an advertisement cuts the media in two
+		var skippedCount = Math.Max(0, times.FindLastIndex(time => time <= offeredStart));
+		times.RemoveRange(0, skippedCount);
+		if (!period.IsLast)
+		{
+			times.RemoveAll(time => time >= periodEnd);
+			end = Math.Min(end, periodEnd);
+		}
+
+		return new(times, end, firstIndex + skippedCount, timescale, timeOffset);
+	}
+
+	// Segments of the same duration, which the manifest does not list
+	static (List<long> Times, long End, long FirstIndex) GetRegularSegments(string kind, XElement template, long periodStart, long offeredStart, long availableEnd, bool isComplete)
+	{
+		var duration = (long?)template.Attribute("duration") ?? 0;
+		if (duration <= 0)
+		{
+			throw new InvalidOperationException($"{kind} SegmentTemplate has neither SegmentTimeline nor duration");
+		}
+
+		// A broadcast can have millions of them that its server has deleted
+		var count = CountSegments(periodStart, availableEnd, duration, isComplete);
+		var firstIndex = Math.Clamp((offeredStart - periodStart) / duration, 0, Math.Max(0, count - 1));
+		ThrowIfTooMany(kind, count - firstIndex);
+		return (
+			[.. GetRepeatedTimes(periodStart + (firstIndex * duration), duration, count - firstIndex)],
+			isComplete ? availableEnd : periodStart + (count * duration),
+			firstIndex);
+	}
+
+	static (List<long> Times, long End, long FirstIndex) GetTimelineSegments(string kind, XElement timeline, XNamespace ns, long availableEnd, bool isComplete)
+	{
+		List<long> times = [];
 		var time = 0L;
 		var runs = timeline.Elements(ns + "S").ToList();
 		for (var i = 0; i < runs.Count; i++)
@@ -549,49 +748,42 @@ sealed class DashManifest
 
 			// A negative repeat count lasts until the next run, or until the end of the period
 			var repeatCount = (int?)runs[i].Attribute("r") ?? 0;
+			var nextTime = (long?)runs.ElementAtOrDefault(i + 1)?.Attribute("t");
 			var count = repeatCount >= 0
 				? repeatCount + 1L
-				: CountUntil((long?)runs.ElementAtOrDefault(i + 1)?.Attribute("t") ?? periodEnd, time, duration);
-			ThrowIfTooMany(timelineTimes.Count + count);
-			timelineTimes.AddRange(GetRepeatedTimes(time, duration, count));
+				: CountSegments(time, nextTime ?? availableEnd, duration, isComplete || nextTime is not null);
+			ThrowIfTooMany(kind, times.Count + count);
+			times.AddRange(GetRepeatedTimes(time, duration, count));
 			time += count * duration;
 		}
 
-		return (timelineTimes, time);
-
-		void ThrowIfTooMany(long segmentCount)
-		{
-			if (segmentCount > maximumSegmentCount)
-			{
-				throw new InvalidOperationException($"The {kind} has more than {maximumSegmentCount} segments");
-			}
-		}
-
-		static long CountUntil(long end, long start, long duration) => Math.Max(0, (end - start + duration - 1) / duration);
-
-		static IEnumerable<long> GetRepeatedTimes(long start, long duration, long count)
-		{
-			for (var i = 0L; i < count; i++)
-			{
-				yield return start + (i * duration);
-			}
-		}
+		return (times, time, 0);
 	}
 
-	static TimeSpan? ParseIsoDuration(string? value)
+	// The last segment of complete media can be shorter than the others. Otherwise, one that does not fit is still being made.
+	static long CountSegments(long start, long end, long duration, bool isComplete) =>
+		Math.Max(0, (end - start + (isComplete ? duration - 1 : 0)) / duration);
+
+	static IEnumerable<long> GetRepeatedTimes(long start, long duration, long count)
 	{
-		if (value is null)
+		for (var i = 0L; i < count; i++)
 		{
-			return null;
-		}
-
-		try
-		{
-			return XmlConvert.ToTimeSpan(value.Trim());
-		}
-		catch (Exception ex) when (ex is FormatException or OverflowException)
-		{
-			return null;
+			yield return start + (i * duration);
 		}
 	}
+
+	static void ThrowIfTooMany(string kind, long segmentCount)
+	{
+		if (segmentCount > maximumSegmentCount)
+		{
+			throw new InvalidOperationException($"The {kind} has more than {maximumSegmentCount} segments");
+		}
+	}
+
+	// In whole numbers: a double cannot hold the units of a broadcast that counts from 1970
+	static long ToUnits(TimeSpan time, uint timescale) =>
+		checked((long)((((Int128)time.Ticks * timescale) + (TimeSpan.TicksPerSecond / 2)) / TimeSpan.TicksPerSecond));
+
+	static TimeSpan ToTimeSpan(long units, uint timescale) =>
+		new(checked((long)((Int128)units * TimeSpan.TicksPerSecond / timescale)));
 }
