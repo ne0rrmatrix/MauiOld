@@ -162,6 +162,31 @@ static uint64_t AwakeMs()
     return time / 10'000;
 }
 
+// Tells when the picture has stood still for too long although it should move
+class PictureStall
+{
+public:
+    explicit PictureStall(uint64_t nowMs) : m_lastProgressMs(nowMs), m_lastCheckMs(nowMs) {}
+
+    // Call it on every tick of the session, with the time of AwakeMs
+    bool HasStalled(uint64_t nowMs, bool shouldMove, uint32_t renderedFrames)
+    {
+        constexpr uint64_t kTimeoutMs = 15'000;
+        // Ticks are 80 ms apart. In Modern Standby the app stands still although Windows can count the PC as awake
+        constexpr uint64_t kLongestTickMs = 5'000;
+        const bool wasSuspended = nowMs - m_lastCheckMs > kLongestTickMs;
+        m_lastCheckMs = nowMs;
+        if (!shouldMove || wasSuspended || renderedFrames != m_renderedFrames) m_lastProgressMs = nowMs;
+        m_renderedFrames = renderedFrames;
+        return nowMs - m_lastProgressMs > kTimeoutMs;
+    }
+
+private:
+    uint64_t m_lastProgressMs;
+    uint64_t m_lastCheckMs;
+    uint32_t m_renderedFrames = 0;
+};
+
 static std::string HrText(HRESULT hr)
 {
     std::stringstream ss;
@@ -2197,10 +2222,8 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
         BOOL isConstricted = FALSE;
         // With hardware DRM, Windows can accept every license and then never show a picture, without an error: seen with audio encrypted
         // with cenc, also in Edge
-        constexpr auto kHardwareDrmStallTimeout = std::chrono::seconds(15);
-        uint32_t lastRenderedFrames = 0;
+        PictureStall pictureStall(AwakeMs());
         bool hasShownPicture = false;
-        auto lastProgress = std::chrono::steady_clock::now();
         // Until the media that the engine needs next has arrived: after the network was too slow or gone, and for a seek
         bool isWaiting = false;
         uint64_t missingSinceMs = 0;
@@ -2289,9 +2312,7 @@ bool PlaybackSession::RunCustomSourceAttempt(const std::wstring& dataFolder)
             // media that never starts reads all of its audio.
             const bool isAudioMissing = hasShownPicture && source->m_streams.size() > 1 && source->m_streams[1]->AheadDurationMs() <= 0;
             const bool shouldProgress = m_desiredPlay.load(std::memory_order_acquire) != 0 && aheadMs > 0 && !isAudioMissing && !isWaiting && !engine->IsEnded();
-            if (!isHardwareDrm || !shouldProgress || frames != lastRenderedFrames) lastProgress = std::chrono::steady_clock::now();
-            lastRenderedFrames = frames;
-            if (std::chrono::steady_clock::now() - lastProgress > kHardwareDrmStallTimeout)
+            if (pictureStall.HasStalled(AwakeMs(), isHardwareDrm && shouldProgress, frames))
             {
                 LogLine("[playready] hardware DRM shows no picture");
                 SurfaceSessionError(HRESULT_FROM_WIN32(ERROR_TIMEOUT));

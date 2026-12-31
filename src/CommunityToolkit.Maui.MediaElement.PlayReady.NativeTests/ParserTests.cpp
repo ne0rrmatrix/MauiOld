@@ -1209,6 +1209,29 @@ namespace
         ExpectTrue(!stream->IsStarved(), "the media has ended");
     }
 
+    void APictureStallsOnlyWhenItShouldMoveForLongerThanTheTimeout()
+    {
+        const auto runFor = [](PictureStall& stall, uint64_t& nowMs, uint64_t durationMs, bool shouldMove, uint32_t frames)
+        {
+            bool hasStalled = false;
+            for (const uint64_t endMs = nowMs + durationMs; nowMs < endMs;) hasStalled = stall.HasStalled(nowMs += 100, shouldMove, frames);
+            return hasStalled;
+        };
+
+        // Arrange
+        uint64_t nowMs = 1'000;
+        PictureStall stall(nowMs);
+
+        // Act & Assert
+        ExpectTrue(!runFor(stall, nowMs, 60'000, false, 0), "paused media does not stall");
+        ExpectTrue(!runFor(stall, nowMs, 14'000, true, 0), "it still has time");
+        ExpectTrue(!runFor(stall, nowMs, 14'000, true, 1), "a new frame is progress");
+        nowMs += 60'000;
+        ExpectTrue(!stall.HasStalled(nowMs, true, 1), "the PC slept");
+        ExpectTrue(!runFor(stall, nowMs, 14'000, true, 1), "it has the whole time again after the sleep");
+        ExpectTrue(runFor(stall, nowMs, 2'000, true, 1), "the picture stands still for too long");
+    }
+
     void VideoOfAnotherSizeIsDeliveredWithoutAFormatChange()
     {
         // Arrange: Windows can lose the first keyframe after a format change event, and the keyframe says its format itself
@@ -1323,6 +1346,7 @@ namespace
         { "AFileThatTheServerDoesNotHaveIsAskedForFourTimes", AFileThatTheServerDoesNotHaveIsAskedForFourTimes },
         { "AResultThatNoOtherAttemptChangesIsNotRepeated", AResultThatNoOtherAttemptChangesIsNotRepeated },
         { "AStreamIsStarvedOnlyWhileMoreIsToCome", AStreamIsStarvedOnlyWhileMoreIsToCome },
+        { "APictureStallsOnlyWhenItShouldMoveForLongerThanTheTimeout", APictureStallsOnlyWhenItShouldMoveForLongerThanTheTimeout },
     };
 }
 
