@@ -19,6 +19,11 @@ sealed class PlayReadyMediaPlayerFactory : IProtectedMediaPlayerFactory
 			throw new InvalidOperationException($"PlayReady needs the {nameof(DrmConfiguration.LicenseServerUrl)} of the {nameof(DrmConfiguration)}.");
 		}
 
+		if (!licenseServerUrl.IsAbsoluteUri || (licenseServerUrl.Scheme != Uri.UriSchemeHttps && licenseServerUrl.Scheme != Uri.UriSchemeHttp))
+		{
+			throw new InvalidOperationException($"The {nameof(DrmConfiguration.LicenseServerUrl)} of the {nameof(DrmConfiguration)} must be an absolute URL that starts with https:// or http://.");
+		}
+
 		var source = new PlayReadyMediaSource
 		{
 			ManifestUrl = request.Source,

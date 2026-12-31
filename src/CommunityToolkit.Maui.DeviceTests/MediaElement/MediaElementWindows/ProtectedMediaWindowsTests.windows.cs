@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using CommunityToolkit.Maui.Core;
+using CommunityToolkit.Maui.PlayReady;
 using CommunityToolkit.Maui.Primitives;
 using CommunityToolkit.Maui.Views;
 using FrameworkElement = Microsoft.UI.Xaml.FrameworkElement;
@@ -690,6 +691,34 @@ public class ProtectedMediaWindowsTests : WinMediaTestBase
 		await InvokeOnMainThreadAsync(() => host.ReportStateChanged(MediaElementState.Playing));
 
 		// Assert
+		Assert.Equal(MediaElementState.Failed, view.CurrentState);
+	}
+
+	[Theory]
+	[InlineData("license.example.com/AcquireLicense")]
+	[InlineData("ftp://license.example.com/AcquireLicense")]
+	public async Task APlayReadySourceWhoseLicenseServerUrlIsNoWebAddressFailsAndSaysWhatToChange(string licenseServerUrl)
+	{
+		// Arrange
+		SetupProtectedMediaBuilder(new PlayReadyMediaPlayerFactory());
+		await RequireMediaPlayerAsync();
+
+		var view = NewMediaElement(view => view.Source = new UriMediaSource
+		{
+			Uri = manifestUri,
+			DrmConfiguration = new DrmConfiguration { Scheme = DrmScheme.PlayReady, LicenseServerUrl = new Uri(licenseServerUrl, UriKind.RelativeOrAbsolute) },
+		});
+		var failures = RecordFailures(view);
+
+		// Act
+		await ConnectAsync(view);
+
+		await WaitUntilAsync(() => failures.Any(), "A license server URL that is no web address never raised MediaFailed.");
+
+		// Assert
+		var message = Assert.Single(failures).ErrorMessage;
+		Assert.Contains(nameof(DrmConfiguration.LicenseServerUrl), message, StringComparison.Ordinal);
+		Assert.Contains("https://", message, StringComparison.Ordinal);
 		Assert.Equal(MediaElementState.Failed, view.CurrentState);
 	}
 

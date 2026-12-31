@@ -359,6 +359,41 @@ public class PlayReadyMediaPlayerWindowsTests : WinMediaTestBase
 		Assert.Equal([1], selectedTracks);
 	});
 
+	[Fact]
+	public async Task AnExceptionOnTheThreadOfThePlayerIsAnErrorOfThePlayer()
+	{
+		// Arrange
+		var dataRoot = Directory.CreateTempSubdirectory("playready-test");
+		try
+		{
+			using var player = new PlayReadyNativePlayer(dataRoot.FullName);
+			var baseUrl = new Uri("https://segments.example/");
+			var period = new DashTrackPeriod
+			{
+				InitUrl = new Uri(baseUrl, "init.mp4"),
+				SegmentUrlTemplate = new DashUrlTemplate(baseUrl, "http://[$Number$]/a.m4s", "v", 1),
+				StartNumber = 1,
+				SegmentTimes = [0],
+				SegmentStarts = [TimeSpan.Zero],
+				SegmentsEnd = TimeSpan.FromSeconds(4),
+				Label = "Video",
+			};
+
+			// Act
+			player.Start(new PlayReadyOpenRequest { VideoTracks = [new DashTrack(period, [period])], LicenseServerUrl = new Uri("https://license.example/playready") });
+
+			// Assert
+			var snapshot = default(PlayReadyNativeSnapshot);
+			await AssertionExtensions.AssertEventually(() => player.TryGetSnapshot(out snapshot), 5000, 50, "The player never reported its error.");
+			Assert.Equal((int)PlayReadyNativeState.Error, snapshot.State);
+			Assert.False(string.IsNullOrEmpty(player.LastLicenseError));
+		}
+		finally
+		{
+			dataRoot.Delete(recursive: true);
+		}
+	}
+
 	// WinUI fits the buttons only of the controls of a MediaPlayerElement
 	[Fact]
 	public Task ControlsThatGetNarrowerKeepTheMostImportantButtonsInside() => RunWithControlsAsync(700, ["English"], ["English", "Commentary"], async controls =>

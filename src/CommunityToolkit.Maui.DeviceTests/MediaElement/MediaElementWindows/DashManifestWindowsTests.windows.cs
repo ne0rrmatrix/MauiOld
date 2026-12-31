@@ -152,6 +152,8 @@ public class DashManifestWindowsTests
 	[InlineData("""type="static" """, "", "no Period")]
 	[InlineData("""type="static" """, $"""<Period>{h264Set}</Period><Period>{h264Set}</Period>""", "a Period without a start")]
 	[InlineData("""type="static" """, $"""<Period start="PT5S">{h264Set}</Period><Period start="PT4S">{h264Set}</Period>""", "do not start one after the other")]
+	[InlineData("""type="static" """, """<Period><AdaptationSet contentType="video"><Representation id="v"><SegmentTemplate duration="4" initialization="i.mp4" media="https://cdn.example.com:443x/$Number$.m4s" /></Representation></AdaptationSet></Period>""", "'https://cdn.example.com:443x/$Number$.m4s'")]
+	[InlineData("""type="static" """, """<Period><AdaptationSet contentType="video"><Representation id="v"><SegmentTemplate duration="4" initialization="http://[i]/i.mp4" media="$Number$.m4s" /></Representation></AdaptationSet></Period>""", "'http://[i]/i.mp4'")]
 	public async Task AnInvalidManifestFailsWithAMessageThatSaysWhy(string attributes, string periods, string expectedMessagePart)
 	{
 		// Arrange

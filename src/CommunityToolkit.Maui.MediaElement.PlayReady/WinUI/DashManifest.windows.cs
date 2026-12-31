@@ -385,11 +385,17 @@ sealed class DashManifest
 
 		var trackBase = ResolveBaseUrl(ResolveBaseUrl(period.BaseUrl, adaptationSet, ns), representation, ns);
 		var bandwidth = (int?)representation.Attribute("bandwidth") ?? 0;
+		var startNumber = ((int?)template.Attribute("startNumber") ?? 1) + skippedCount;
+		var segmentUrlTemplate = NewUrlTemplate(media);
+
+		// The other segment URLs are only made when the media plays
+		_ = GetValidUrl(segmentUrlTemplate, media, startNumber, segmentTimes[0]);
+
 		return new DashTrackPeriod
 		{
-			InitUrl = NewUrlTemplate(initialization).GetUrl(),
-			SegmentUrlTemplate = NewUrlTemplate(media),
-			StartNumber = ((int?)template.Attribute("startNumber") ?? 1) + skippedCount,
+			InitUrl = GetValidUrl(NewUrlTemplate(initialization), initialization),
+			SegmentUrlTemplate = segmentUrlTemplate,
+			StartNumber = startNumber,
 			SegmentTimes = segmentTimes,
 			SegmentStarts = segmentTimes.ConvertAll(ToPresentationTime),
 			SegmentsEnd = ToPresentationTime(endTime),
@@ -404,6 +410,18 @@ sealed class DashManifest
 		};
 
 		DashUrlTemplate NewUrlTemplate(string urlTemplate) => new(trackBase, urlTemplate, (string?)representation.Attribute("id") ?? string.Empty, bandwidth);
+
+		Uri GetValidUrl(DashUrlTemplate urlTemplate, string attribute, long number = 0, long time = 0)
+		{
+			try
+			{
+				return urlTemplate.GetUrl(number, time);
+			}
+			catch (UriFormatException ex)
+			{
+				throw new InvalidOperationException($"The {kind} SegmentTemplate has '{attribute}', which does not give a valid URL: {ex.Message}", ex);
+			}
+		}
 
 		// A segment that starts before its Period plays from the start of the Period
 		TimeSpan ToPresentationTime(long time) => period.Start + TimeSpan.FromSeconds(Math.Max(0, time - timeOffset) / (double)timescale);

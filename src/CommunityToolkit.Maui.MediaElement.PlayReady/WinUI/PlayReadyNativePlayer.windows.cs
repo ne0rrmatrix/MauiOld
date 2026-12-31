@@ -214,15 +214,20 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 	{
 		var openRequest = request ?? throw new InvalidOperationException($"{nameof(RunNative)} started without a request.");
 
-		var bestVideo = openRequest.VideoTracks[^1];
-		var videoTrack = AllocateNativeTrack(openRequest.VideoTracks[openRequest.VideoTrackIndex]);
-		var audioTrack = AllocateNativeTrack(openRequest.AudioTrack);
-		var licUrl = Marshal.StringToHGlobalUni(openRequest.LicenseServerUrl.AbsoluteUri);
-		var headers = Marshal.StringToHGlobalUni(FormatHeaderLines(openRequest.SegmentRequestHeaders));
+		var videoTrack = default(NativeTrack);
+		var audioTrack = default(NativeTrack);
+		nint licUrl = 0;
+		nint headers = 0;
 
 		var self = GCHandle.Alloc(this);
 		try
 		{
+			var bestVideo = openRequest.VideoTracks[^1];
+			videoTrack = AllocateNativeTrack(openRequest.VideoTracks[openRequest.VideoTrackIndex]);
+			audioTrack = AllocateNativeTrack(openRequest.AudioTrack);
+			licUrl = Marshal.StringToHGlobalUni(openRequest.LicenseServerUrl.AbsoluteUri);
+			headers = Marshal.StringToHGlobalUni(FormatHeaderLines(openRequest.SegmentRequestHeaders));
+
 			var desc = new NativeOpenDesc
 			{
 				StructSize = (uint)sizeof(NativeOpenDesc),
@@ -250,8 +255,9 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 		{
 			// The player was disposed before its session ran
 		}
-		catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or MarshalDirectiveException)
+		catch (Exception ex)
 		{
+			// Nothing else catches an exception on this thread: it would end the app
 			startupError = ex.Message;
 		}
 		finally
@@ -275,6 +281,9 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 			return default;
 		}
 
+		// First, because a URL that is not valid throws, and nothing would free the memory allocated before it
+		var segmentUrls = string.Join('\n', track.Periods.SelectMany(p => Enumerable.Range(0, p.SegmentStarts.Count).Select(index => p.GetSegmentUrl(index).AbsoluteUri)));
+
 		var periods = new NativePeriod[track.Periods.Count];
 		var firstSegment = 0;
 		for (var i = 0; i < periods.Length; i++)
@@ -295,7 +304,7 @@ sealed unsafe partial class PlayReadyNativePlayer : IDisposable
 		return new NativeTrack
 		{
 			Periods = CopyToNativeMemory<NativePeriod>(periods),
-			SegmentUrls = Marshal.StringToHGlobalUni(string.Join('\n', track.Periods.SelectMany(p => Enumerable.Range(0, p.SegmentStarts.Count).Select(index => p.GetSegmentUrl(index).AbsoluteUri)))),
+			SegmentUrls = Marshal.StringToHGlobalUni(segmentUrls),
 			SegmentBoundaries = CopyToNativeMemory<long>([.. track.SegmentStarts.Select(start => start.Ticks), track.SegmentsEnd.Ticks]),
 			PeriodCount = periods.Length,
 			SegmentCount = track.SegmentCount,
